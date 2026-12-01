@@ -5,16 +5,19 @@
 use crate::HashMap;
 
 use mono_proto::latest::api::{
-    Bool, DialogFilter, DialogFilterConstructor, InputPeer, MessagesDialogFilters,
-    MessagesGetDialogFiltersRequest, MessagesUpdateDialogFilterRequest,
+    Bool, DialogFilter, DialogFilterConstructor, InputDialogPeer, InputDialogPeerConstructor,
+    InputPeer, InputPeerSelfConstructor, MessagesDialogFilters, MessagesGetDialogFiltersRequest,
+    MessagesGetPeerDialogsRequest, MessagesPeerDialogs, MessagesUpdateDialogFilterRequest,
     MessagesUpdateDialogFiltersOrderRequest, TextWithEntities, TextWithEntitiesConstructor, True,
     TrueConstructor, Vector, VectorConstructor,
 };
 use mono_proto_session::Snapshot;
 
 use crate::api_invoke;
-use crate::peers::{self, CachedPeer, input_peer_from_cached, vector_boxed_items};
-use crate::{FolderDto, MtprotoError};
+use crate::peers::{
+    self, CachedPeer, input_peer_from_cached, require_usable_peer, vector_boxed_items,
+};
+use crate::{ChatDto, FolderDto, MtprotoError, media::MediaIndex};
 
 pub fn folder_title(title: &TextWithEntities) -> String {
     match title {
@@ -33,28 +36,78 @@ pub fn flag(value: &Option<Box<True>>) -> bool {
     value.is_some()
 }
 
-pub fn get_folders(
+fn load_filters(
     snapshot: &mut Snapshot,
     api_id: i32,
-    peers: &HashMap<i64, CachedPeer>,
-) -> Result<Vec<FolderDto>, MtprotoError> {
-    let response: MessagesDialogFilters =
-        api_invoke::invoke_api(snapshot, api_id, MessagesGetDialogFiltersRequest {})?;
-    let MessagesDialogFilters::MessagesDialogFilters(filters) = response else {
+) -> Result<Box<Vector<Box<DialogFilter>>>, MtprotoError> {
+    let MessagesDialogFilters::MessagesDialogFilters(filters) =
+        api_invoke::invoke_api(snapshot, api_id, MessagesGetDialogFiltersRequest {})?
+    else {
         return Err(MtprotoError::Message(
             "unexpected messages.dialogFilters".into(),
         ));
     };
+    Ok(filters.filters)
+}
+
+fn filter_peer_id(peer: &InputPeer, self_id: Option<i64>) -> Option<i64> {
+    match peers::chat_id_from_input_peer(peer) {
+        Some(0) => self_id.filter(|id| *id > 0),
+        value => value,
+    }
+}
+
+fn filter_inputs(
+    filters: &Vector<Box<DialogFilter>>,
+    self_id: Option<i64>,
+) -> HashMap<i64, InputPeer> {
+    let mut out = HashMap::default();
+    for filter in vector_boxed_items(filters) {
+        let (pins, includes, excludes) = match filter {
+            DialogFilter::DialogFilter(f) => {
+                (&*f.pinned_peers, &*f.include_peers, Some(&*f.exclude_peers))
+            }
+            DialogFilter::DialogFilterChatlist(f) => (&*f.pinned_peers, &*f.include_peers, None),
+            _ => continue,
+        };
+        for peer in vector_boxed_items(pins)
+            .chain(vector_boxed_items(includes))
+            .chain(excludes.into_iter().flat_map(vector_boxed_items))
+        {
+            if let Some(id) = filter_peer_id(peer, self_id) {
+                out.insert(id, peer.clone());
+            }
+        }
+    }
+    out
+}
+
+pub fn get_folders(
+    snapshot: &mut Snapshot,
+    api_id: i32,
+    _peers: &HashMap<i64, CachedPeer>,
+) -> Result<Vec<FolderDto>, MtprotoError> {
+    get_folders_for_user(snapshot, api_id, None)
+}
+
+pub fn get_folders_for_user(
+    snapshot: &mut Snapshot,
+    api_id: i32,
+    self_id: Option<i64>,
+) -> Result<Vec<FolderDto>, MtprotoError> {
+    let filters = load_filters(snapshot, api_id)?;
+    let ids = |items| {
+        vector_boxed_items(items)
+            .filter_map(|peer| filter_peer_id(peer, self_id))
+            .collect::<Vec<_>>()
+    };
     let mut out = Vec::new();
-    for filter in vector_boxed_items(&filters.filters) {
+    for filter in vector_boxed_items(&filters) {
         match filter {
             DialogFilter::DialogFilter(f) => {
-                let _ = peers;
-                let pinned_chat_ids =
-                    collect_input_peer_ids(vector_boxed_items(&f.pinned_peers).cloned());
-                let include = collect_input_peer_ids(vector_boxed_items(&f.include_peers).cloned());
-                let exclude_chat_ids =
-                    collect_input_peer_ids(vector_boxed_items(&f.exclude_peers).cloned());
+                let pinned_chat_ids = ids(&f.pinned_peers);
+                let include = ids(&f.include_peers);
+                let exclude_chat_ids = ids(&f.exclude_peers);
                 out.push(FolderDto {
                     id: f.id,
                     title: folder_title(&f.title),
@@ -91,9 +144,8 @@ pub fn get_folders(
                 });
             }
             DialogFilter::DialogFilterChatlist(f) => {
-                let pinned_chat_ids =
-                    collect_input_peer_ids(vector_boxed_items(&f.pinned_peers).cloned());
-                let include = collect_input_peer_ids(vector_boxed_items(&f.include_peers).cloned());
+                let pinned_chat_ids = ids(&f.pinned_peers);
+                let include = ids(&f.include_peers);
                 out.push(FolderDto {
                     id: f.id,
                     title: folder_title(&f.title),
@@ -131,25 +183,132 @@ pub fn folder_flag(on: bool) -> Option<Box<True>> {
     on.then(|| Box::new(True::True(TrueConstructor {})))
 }
 
-pub fn folder_input_peers(peers: &HashMap<i64, CachedPeer>, ids: &[i64]) -> Vector<Box<InputPeer>> {
-    let items: Vec<Box<InputPeer>> = ids
+fn folder_input_peers(
+    peers: &HashMap<i64, CachedPeer>,
+    inputs: &HashMap<i64, InputPeer>,
+    self_id: Option<i64>,
+    ids: &[i64],
+) -> Result<Vector<Box<InputPeer>>, MtprotoError> {
+    let items = ids
         .iter()
-        .filter_map(|id| {
-            peers
-                .get(id)
-                .map(|cached| Box::new(input_peer_from_cached(cached)))
+        .map(|id| {
+            let input = if *id > 0 && self_id == Some(*id) {
+                InputPeer::InputPeerSelf(InputPeerSelfConstructor {})
+            } else if let Some(input) = inputs.get(id) {
+                input.clone()
+            } else {
+                input_peer_from_cached(peers::require_usable_peer(peers, *id)?)
+            };
+            Ok(Box::new(input))
         })
-        .collect();
-    Vector::Vector(VectorConstructor {
+        .collect::<Result<Vec<_>, MtprotoError>>()?;
+    Ok(Vector::Vector(VectorConstructor {
         field_0: items.len() as u32,
         field_1: items,
-    })
+    }))
+}
+
+pub fn get_folder_dialogs(
+    snapshot: &mut Snapshot,
+    api_id: i32,
+    self_id: Option<i64>,
+    peers: &mut HashMap<i64, CachedPeer>,
+    media: &mut MediaIndex,
+    channel_pts: &mut HashMap<i64, i32>,
+    ids: &[i64],
+) -> Result<Vec<ChatDto>, MtprotoError> {
+    let filters = load_filters(snapshot, api_id)?;
+    let inputs = filter_inputs(&filters, self_id);
+    let mut out = Vec::new();
+    for chunk in ids.chunks(100) {
+        let inputs = chunk.iter().filter_map(|id| inputs.get(id).cloned());
+        out.extend(fetch_peer_dialogs(
+            snapshot,
+            api_id,
+            peers,
+            media,
+            channel_pts,
+            inputs,
+        )?);
+    }
+    out.retain(|chat| ids.contains(&chat.id));
+    Ok(out)
+}
+
+pub fn get_exact_dialog(
+    snapshot: &mut Snapshot,
+    api_id: i32,
+    self_id: Option<i64>,
+    peers: &mut HashMap<i64, CachedPeer>,
+    media: &mut MediaIndex,
+    channel_pts: &mut HashMap<i64, i32>,
+    id: i64,
+) -> Result<Vec<ChatDto>, MtprotoError> {
+    let input = if self_id == Some(id) {
+        InputPeer::InputPeerSelf(InputPeerSelfConstructor {})
+    } else {
+        input_peer_from_cached(require_usable_peer(peers, id)?)
+    };
+    let mut rows = fetch_peer_dialogs(snapshot, api_id, peers, media, channel_pts, [input])?;
+    rows.retain(|chat| chat.id == id);
+    Ok(rows)
+}
+
+fn fetch_peer_dialogs(
+    snapshot: &mut Snapshot,
+    api_id: i32,
+    peers: &mut HashMap<i64, CachedPeer>,
+    media: &mut MediaIndex,
+    channel_pts: &mut HashMap<i64, i32>,
+    inputs: impl IntoIterator<Item = InputPeer>,
+) -> Result<Vec<ChatDto>, MtprotoError> {
+    let items = inputs
+        .into_iter()
+        .map(|peer| {
+            Box::new(InputDialogPeer::InputDialogPeer(
+                InputDialogPeerConstructor {
+                    peer: Box::new(peer),
+                },
+            ))
+        })
+        .collect::<Vec<_>>();
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let MessagesPeerDialogs::MessagesPeerDialogs(rows) = api_invoke::invoke_api(
+        snapshot,
+        api_id,
+        MessagesGetPeerDialogsRequest {
+            peers: Box::new(Vector::Vector(VectorConstructor {
+                field_0: items.len() as u32,
+                field_1: items,
+            })),
+        },
+    )?;
+    Ok(super::map_peer_dialogs(
+        peers,
+        media,
+        channel_pts,
+        rows.dialogs,
+        rows.messages,
+        rows.chats,
+        rows.users,
+    ))
+}
+
+pub fn require_folder_confirmation(result: Bool) -> Result<(), MtprotoError> {
+    if matches!(result, Bool::BoolTrue(_)) {
+        Ok(())
+    } else {
+        Err(MtprotoError::Message("Folder change rejected".into()))
+    }
 }
 
 pub fn update_folder(
     snapshot: &mut Snapshot,
     api_id: i32,
     peers: &HashMap<i64, CachedPeer>,
+    self_id: Option<i64>,
     folder: &FolderDto,
 ) -> Result<(), MtprotoError> {
     if folder.id <= 1 {
@@ -194,6 +353,8 @@ pub fn update_folder(
         .copied()
         .filter(|id| !folder.pinned_chat_ids.contains(id))
         .collect();
+    let filters = load_filters(snapshot, api_id)?;
+    let inputs = filter_inputs(&filters, self_id);
     let filter = DialogFilter::DialogFilter(DialogFilterConstructor {
         flags,
         contacts: folder_flag(folder.include_contacts),
@@ -217,11 +378,21 @@ pub fn update_folder(
         )),
         emoticon: (!emoticon.is_empty()).then(|| emoticon.to_string()),
         color: None,
-        pinned_peers: Box::new(folder_input_peers(peers, &folder.pinned_chat_ids)),
-        include_peers: Box::new(folder_input_peers(peers, &include_ids)),
-        exclude_peers: Box::new(folder_input_peers(peers, &folder.exclude_chat_ids)),
+        pinned_peers: Box::new(folder_input_peers(
+            peers,
+            &inputs,
+            self_id,
+            &folder.pinned_chat_ids,
+        )?),
+        include_peers: Box::new(folder_input_peers(peers, &inputs, self_id, &include_ids)?),
+        exclude_peers: Box::new(folder_input_peers(
+            peers,
+            &inputs,
+            self_id,
+            &folder.exclude_chat_ids,
+        )?),
     });
-    let _: Bool = api_invoke::invoke_api(
+    let result: Bool = api_invoke::invoke_api(
         snapshot,
         api_id,
         MessagesUpdateDialogFilterRequest {
@@ -230,14 +401,14 @@ pub fn update_folder(
             filter: Some(Box::new(filter)),
         },
     )?;
-    Ok(())
+    require_folder_confirmation(result)
 }
 
 pub fn delete_folder(snapshot: &mut Snapshot, api_id: i32, id: i32) -> Result<(), MtprotoError> {
     if id <= 1 {
         return Err(MtprotoError::Message("folder id required".into()));
     }
-    let _: Bool = api_invoke::invoke_api(
+    let result: Bool = api_invoke::invoke_api(
         snapshot,
         api_id,
         MessagesUpdateDialogFilterRequest {
@@ -246,7 +417,7 @@ pub fn delete_folder(snapshot: &mut Snapshot, api_id: i32, id: i32) -> Result<()
             filter: None,
         },
     )?;
-    Ok(())
+    require_folder_confirmation(result)
 }
 
 pub fn update_folder_order(
@@ -255,7 +426,7 @@ pub fn update_folder_order(
     order: &[i32],
 ) -> Result<(), MtprotoError> {
     let items = order.to_vec();
-    let _: Bool = api_invoke::invoke_api(
+    let result: Bool = api_invoke::invoke_api(
         snapshot,
         api_id,
         MessagesUpdateDialogFiltersOrderRequest {
@@ -265,5 +436,5 @@ pub fn update_folder_order(
             })),
         },
     )?;
-    Ok(())
+    require_folder_confirmation(result)
 }

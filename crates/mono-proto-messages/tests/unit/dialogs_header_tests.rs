@@ -7,46 +7,45 @@ use mono_proto::latest::api::{
     TrueConstructor, Vector, VectorConstructor,
 };
 
-fn dto(id: i32, text: &str, reply_to: Option<i32>, quote: Option<&str>) -> MessageDto {
-    MessageDto {
-        media_preview_restricted: None,
-        chat_id: 1,
-        id,
-        sender_id: None,
-        text: Some(text.into()),
-        date: 0,
-        edit_date: None,
-        outgoing: false,
-        media_kind: None,
-        media_cache_key: None,
-        thumb_cache_key: None,
-        media_duration: None,
-        media_width: None,
-        media_height: None,
-        reply_quote: quote.map(str::to_string),
-        reply_quote_entities_json: None,
-        entities_json: None,
-        noforwards: false,
-        reply_to_msg_id: reply_to,
-        reply_to_top_id: None,
-        fwd_from: None,
-        fwd_from_id: None,
-        fwd_date: None,
-        via_bot: None,
-        sender_name: None,
-        sender_emoji_status_document_id: None,
-        grouped_id: None,
-        file_name: None,
-        file_size: None,
-        supports_streaming: false,
-        reactions_json: None,
-        replies_count: 0,
-        discussion_peer_id: None,
-        reply_markup_json: None,
-        forum_topic: false,
-        sender_photo_cache_key: None,
+#[test]
+fn hidden_edit_keeps_the_server_revision_out_of_the_visible_date() {
+    use mono_proto::latest::api::Message;
+    let mut message = text_message(57, 18);
+    let Message::Message(body) = &mut message else {
+        unreachable!()
+    };
+    body.edit_hide = Some(Box::new(True::True(TrueConstructor {})));
+    body.edit_date = Some(10);
+    let dto = message_to_dto(&message, &mut crate::media::MediaIndex::default()).unwrap();
+    assert_eq!(dto.edit_date, None);
+    assert_eq!(dto.edit_revision(), Some(10));
+    let encoded = serde_json::to_string(&dto).unwrap();
+    let restored: MessageDto = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(restored.edit_revision(), Some(10));
+}
 
-        summary_from_language: None,
+fn reply_header(id: Option<i32>) -> MessageReplyHeaderConstructor {
+    MessageReplyHeaderConstructor {
+        flags: if id.is_some() {
+            MessageReplyHeaderConstructor::REPLY_TO_MSG_ID_FLAG
+        } else {
+            0
+        },
+        reply_to_scheduled: None,
+        forum_topic: None,
+        quote: None,
+        reply_to_msg_id: id,
+        reply_to_peer_id: None,
+        reply_from: None,
+        reply_media: None,
+        reply_to_top_id: None,
+        quote_text: None,
+        quote_entities: None,
+        quote_offset: None,
+        quote_rich: None,
+        todo_item_id: None,
+        poll_option: None,
+        reply_to_ephemeral: None,
     }
 }
 
@@ -188,14 +187,242 @@ fn via_bot_uses_username() {
     );
 }
 
+fn tl_vector<T>(items: Vec<T>) -> Box<Vector<Box<T>>> {
+    Box::new(Vector::Vector(VectorConstructor {
+        field_0: items.len() as u32,
+        field_1: items.into_iter().map(Box::new).collect(),
+    }))
+}
+
+fn wire_page(messages: Vec<mono_proto::latest::api::Message>) -> Vec<MessageDto> {
+    use mono_proto::codec::{Limits, from_bytes, to_bytes};
+    use mono_proto::latest::api::{MessagesMessages, MessagesMessagesConstructor};
+    let response = MessagesMessages::MessagesMessages(MessagesMessagesConstructor {
+        messages: tl_vector(messages),
+        topics: tl_vector(vec![]),
+        chats: tl_vector(vec![]),
+        users: tl_vector(vec![]),
+    });
+    let bytes = to_bytes(&response).unwrap();
+    let decoded = from_bytes(&bytes, Limits::default()).unwrap();
+    super::dtos_from_messages(decoded, &mut Default::default(), &mut Default::default()).unwrap()
+}
+
+fn channel(id: i64) -> mono_proto::latest::api::Peer {
+    use mono_proto::latest::api::{Peer, PeerChannelConstructor};
+    Peer::PeerChannel(PeerChannelConstructor { channel_id: id })
+}
+
+fn wire_message(
+    channel_id: i64,
+    id: i32,
+    text: &str,
+    reply: Option<MessageReplyHeaderConstructor>,
+    entities: Vec<mono_proto::latest::api::MessageEntity>,
+) -> mono_proto::latest::api::Message {
+    use mono_proto::latest::api::{Message, MessageConstructor};
+    let mut message = text_message(1, id);
+    let Message::Message(body) = &mut message else {
+        unreachable!()
+    };
+    body.flags = MessageConstructor::FROM_ID_FLAG;
+    body.message = text.into();
+    body.peer_id = Box::new(channel(channel_id));
+    if let Some(reply) = reply {
+        body.flags |= MessageConstructor::REPLY_TO_FLAG;
+        body.reply_to = Some(Box::new(MessageReplyHeader::MessageReplyHeader(reply)));
+    }
+    if !entities.is_empty() {
+        body.flags |= MessageConstructor::ENTITIES_FLAG;
+        body.entities = Some(tl_vector(entities));
+    }
+    message
+}
+
+fn spoiler() -> mono_proto::latest::api::MessageEntity {
+    use mono_proto::latest::api::{MessageEntity, MessageEntitySpoilerConstructor};
+    MessageEntity::MessageEntitySpoiler(MessageEntitySpoilerConstructor {
+        offset: 2,
+        length: 6,
+    })
+}
+
+fn assert_spoiler(dto: &MessageDto) {
+    let entities: serde_json::Value =
+        serde_json::from_str(dto.reply_quote_entities_json.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        entities,
+        serde_json::json!([{"kind": "spoiler", "offset": 2, "length": 6}])
+    );
+}
+
 #[test]
-fn fill_reply_quote_from_sibling() {
-    let mut dtos = vec![
-        dto(1, "original", None, None),
-        dto(2, "reply", Some(1), None),
-    ];
+fn reply_quote_lookup_uses_layer_peer_and_message_identity() {
+    use crate::{ReplyQuoteSource, ReplyTargetDto};
+    use mono_proto::latest::api::{MessageMedia, MessageMediaEmptyConstructor};
+    let external = |peer| MessageReplyHeaderConstructor {
+        flags: MessageReplyHeaderConstructor::REPLY_TO_MSG_ID_FLAG
+            | MessageReplyHeaderConstructor::REPLY_TO_PEER_ID_FLAG,
+        reply_to_peer_id: Some(Box::new(channel(peer))),
+        ..reply_header(Some(9))
+    };
+    let ambiguous = MessageReplyHeaderConstructor {
+        flags: MessageReplyHeaderConstructor::REPLY_TO_MSG_ID_FLAG
+            | MessageReplyHeaderConstructor::REPLY_MEDIA_FLAG,
+        reply_media: Some(Box::new(MessageMedia::MessageMediaEmpty(
+            MessageMediaEmptyConstructor {},
+        ))),
+        ..reply_header(Some(9))
+    };
+    let dtos = wire_page(vec![
+        wire_message(1, 9, "😀secret", None, vec![spoiler()]),
+        wire_message(2, 9, "other peer", None, vec![]),
+        wire_message(1, 10, "local", Some(reply_header(Some(9))), vec![]),
+        wire_message(1, 11, "external", Some(external(2)), vec![]),
+        wire_message(1, 12, "missing", Some(external(3)), vec![]),
+        wire_message(1, 13, "ambiguous", Some(ambiguous), vec![]),
+        wire_message(
+            4,
+            14,
+            "no local parent",
+            Some(reply_header(Some(9))),
+            vec![],
+        ),
+    ]);
+    assert_eq!(dtos[2].reply_to_msg_id, Some(9));
+    assert_eq!(dtos[2].reply_quote.as_deref(), Some("😀secret"));
+    assert_eq!(dtos[2].reply_quote_source, Some(ReplyQuoteSource::Derived));
+    assert_spoiler(&dtos[2]);
+    assert_eq!(dtos[3].reply_to_msg_id, None);
+    assert_eq!(
+        dtos[3].reply_target,
+        Some(ReplyTargetDto {
+            peer_id: dtos[1].chat_id,
+            message_id: Some(9),
+        })
+    );
+    assert_eq!(dtos[3].reply_quote.as_deref(), Some("other peer"));
+    assert_eq!(dtos[3].reply_quote_source, Some(ReplyQuoteSource::Derived));
+    assert_eq!(dtos[4].reply_to_msg_id, None);
+    assert_eq!(dtos[4].reply_target.unwrap().message_id, Some(9));
+    assert!(dtos[4..].iter().all(|dto| dto.reply_quote.is_none()));
+    assert!(dtos[5].reply_target.is_none());
+    assert!(dtos[5].reply_to_msg_id.is_none());
+}
+
+#[test]
+fn wire_explicit_quote_without_parent_retains_spoiler_and_provenance() {
+    use crate::ReplyQuoteSource;
+    let header = MessageReplyHeaderConstructor {
+        flags: MessageReplyHeaderConstructor::QUOTE_FLAG
+            | MessageReplyHeaderConstructor::QUOTE_TEXT_FLAG
+            | MessageReplyHeaderConstructor::QUOTE_ENTITIES_FLAG,
+        quote: Some(Box::new(True::True(TrueConstructor {}))),
+        quote_text: Some("😀secret".into()),
+        quote_entities: Some(tl_vector(vec![spoiler()])),
+        ..reply_header(None)
+    };
+    let dtos = wire_page(vec![wire_message(1, 10, "reply", Some(header), vec![])]);
+    assert_eq!(dtos[0].reply_quote.as_deref(), Some("😀secret"));
+    assert_eq!(dtos[0].reply_quote_source, Some(ReplyQuoteSource::Explicit));
+    assert!(dtos[0].reply_to_msg_id.is_none());
+    assert!(dtos[0].reply_target.unwrap().message_id.is_none());
+    assert_spoiler(&dtos[0]);
+}
+
+#[test]
+fn wire_topic_root_is_not_a_direct_parent() {
+    let forum_header = |id, top_id: Option<i32>| MessageReplyHeaderConstructor {
+        flags: reply_header(id).flags
+            | MessageReplyHeaderConstructor::FORUM_TOPIC_FLAG
+            | if top_id.is_some() {
+                MessageReplyHeaderConstructor::REPLY_TO_TOP_ID_FLAG
+            } else {
+                0
+            },
+        forum_topic: Some(Box::new(True::True(TrueConstructor {}))),
+        reply_to_top_id: top_id,
+        ..reply_header(id)
+    };
+    let mut external_marker = forum_header(Some(9), None);
+    external_marker.flags |= MessageReplyHeaderConstructor::REPLY_TO_PEER_ID_FLAG;
+    external_marker.reply_to_peer_id = Some(Box::new(channel(2)));
+    let dtos = wire_page(vec![
+        wire_message(1, 9, "root", None, vec![]),
+        wire_message(
+            1,
+            10,
+            "top field",
+            Some(forum_header(None, Some(9))),
+            vec![],
+        ),
+        wire_message(
+            1,
+            11,
+            "topic marker",
+            Some(forum_header(Some(9), None)),
+            vec![],
+        ),
+        wire_message(
+            1,
+            12,
+            "root in both fields",
+            Some(forum_header(Some(9), Some(9))),
+            vec![],
+        ),
+        wire_message(
+            1,
+            13,
+            "direct in topic",
+            Some(forum_header(Some(12), Some(9))),
+            vec![],
+        ),
+        wire_message(2, 9, "external root", None, vec![]),
+        wire_message(
+            1,
+            14,
+            "external topic marker",
+            Some(external_marker),
+            vec![],
+        ),
+    ]);
+    for dto in &dtos[1..4] {
+        assert!(dto.forum_topic);
+        assert_eq!(dto.reply_to_top_id, Some(9));
+        assert!(dto.reply_to_msg_id.is_none());
+        assert!(dto.reply_target.unwrap().message_id.is_none());
+        assert!(dto.reply_quote.is_none());
+    }
+    assert_eq!(dtos[4].reply_to_msg_id, Some(12));
+    assert_eq!(dtos[4].reply_quote.as_deref(), Some("root in both fields"));
+    assert_eq!(dtos[6].reply_target.unwrap().peer_id, dtos[5].chat_id);
+    assert!(dtos[6].reply_target.unwrap().message_id.is_none());
+    assert!(dtos[6].reply_to_top_id.is_none());
+    assert!(dtos[6].reply_quote.is_none());
+}
+
+#[test]
+fn legacy_dto_deserializes_without_claiming_reply_identity_or_quote_provenance() {
+    let mut dtos = wire_page(vec![wire_message(1, 9, "parent", None, vec![])]);
+    let mut legacy = serde_json::to_value(&dtos[0]).unwrap();
+    assert!(legacy.get("reply_target").is_none());
+    assert!(legacy.get("reply_quote_source").is_none());
+    legacy["id"] = 10.into();
+    legacy["reply_to_msg_id"] = 9.into();
+    let mut quoted = legacy.clone();
+    quoted["id"] = 11.into();
+    quoted["reply_quote"] = "legacy quote".into();
+    dtos.push(serde_json::from_value(legacy).unwrap());
+    dtos.push(serde_json::from_value(quoted).unwrap());
     fill_missing_reply_quotes(&mut dtos);
-    assert_eq!(dtos[1].reply_quote.as_deref(), Some("original"));
+    assert_eq!(dtos[1].reply_to_msg_id, Some(9));
+    assert!(dtos[1].reply_quote.is_none());
+    assert_eq!(dtos[2].reply_quote.as_deref(), Some("legacy quote"));
+    assert!(
+        dtos[1..]
+            .iter()
+            .all(|dto| dto.reply_target.is_none() && dto.reply_quote_source.is_none())
+    );
 }
 
 use super::entity_json;
@@ -229,7 +456,7 @@ fn photo_slot(cache_key: &str) -> crate::media::MediaRef {
     }
 }
 
-fn text_message(sender_id: i64, id: i32) -> mono_proto::latest::api::Message {
+pub(super) fn text_message(sender_id: i64, id: i32) -> mono_proto::latest::api::Message {
     use mono_proto::latest::api::{
         Message, MessageConstructor, Peer, PeerChatConstructor, PeerUserConstructor,
     };
@@ -387,11 +614,79 @@ fn service_message(sender_id: i64, id: i32) -> mono_proto::latest::api::Message 
 }
 
 #[test]
+fn private_media_kinds_come_from_constructors() {
+    use mono_proto::latest::api::*;
+    let point = || Box::new(GeoPoint::GeoPointEmpty(GeoPointEmptyConstructor {}));
+    for (kind, media) in [
+        (
+            "contact",
+            MessageMedia::MessageMediaContact(MessageMediaContactConstructor {
+                phone_number: "private".into(),
+                first_name: "Alice".into(),
+                last_name: String::new(),
+                vcard: String::new(),
+                user_id: 42,
+            }),
+        ),
+        (
+            "dice",
+            MessageMedia::MessageMediaDice(MessageMediaDiceConstructor {
+                flags: 0,
+                value: 4,
+                emoticon: "🎲".into(),
+                game_outcome: None,
+            }),
+        ),
+        (
+            "geo",
+            MessageMedia::MessageMediaGeo(MessageMediaGeoConstructor { geo: point() }),
+        ),
+        (
+            "geo_live",
+            MessageMedia::MessageMediaGeoLive(MessageMediaGeoLiveConstructor {
+                flags: 0,
+                geo: point(),
+                heading: None,
+                period: 60,
+                proximity_notification_radius: None,
+            }),
+        ),
+        (
+            "venue",
+            MessageMedia::MessageMediaVenue(MessageMediaVenueConstructor {
+                geo: point(),
+                title: "Cafe".into(),
+                address: String::new(),
+                provider: String::new(),
+                venue_id: String::new(),
+                venue_type: String::new(),
+            }),
+        ),
+    ] {
+        let mut message = text_message(7, 3);
+        let Message::Message(inner) = &mut message else {
+            unreachable!()
+        };
+        inner.media = Some(Box::new(media));
+        inner.message = "caption".into();
+        let dto = message_to_dto(&message, &mut crate::media::MediaIndex::default()).unwrap();
+        assert_eq!(dto.media_kind.as_deref(), Some(kind));
+        assert_eq!(dto.text.as_deref(), Some("caption"));
+        if kind == "dice" {
+            let payload: serde_json::Value =
+                serde_json::from_str(dto.file_name.as_deref().unwrap()).unwrap();
+            assert_eq!(payload, serde_json::json!({"e":"🎲","v":4}));
+        }
+    }
+}
+
+#[test]
 fn notification_media_privacy_keeps_unknown_distinct_from_spoilers_and_expiry() {
     use mono_proto::latest::api::{
         Message, MessageMedia, MessageMediaDocumentConstructor, MessageMediaPhotoConstructor,
     };
-    let mut old = serde_json::to_value(dto(1, "hi", None, None)).unwrap();
+    let mapped = message_to_dto(&text_message(1, 1), &mut Default::default()).unwrap();
+    let mut old = serde_json::to_value(mapped).unwrap();
     old.as_object_mut()
         .unwrap()
         .remove("media_preview_restricted");
@@ -466,7 +761,8 @@ fn notification_media_privacy_keeps_unknown_distinct_from_spoilers_and_expiry() 
 
 #[test]
 fn sender_photo_cache_key_defaults_and_copies_avatar_slots_only() {
-    let mut value = serde_json::to_value(dto(1, "hi", None, None)).expect("json");
+    let mapped = message_to_dto(&text_message(1, 1), &mut Default::default()).unwrap();
+    let mut value = serde_json::to_value(mapped).expect("json");
     value
         .as_object_mut()
         .expect("object")

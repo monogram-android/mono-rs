@@ -177,3 +177,133 @@ fn one_destination_has_one_writer() {
         .unwrap();
     thread.join().unwrap();
 }
+
+#[test]
+fn failed_publish_never_promotes_partial_and_retry_matches_digest() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("clip.mp4");
+    let user_saved = dir.path().join("user-saved.mp4");
+    fs::write(&user_saved, b"saved-by-user").unwrap();
+
+    let payload: Vec<u8> = (0..(DEFAULT_CHUNK as usize + 123))
+        .map(|i| ((i * 17 + 3) & 0xff) as u8)
+        .collect();
+    let expected = crate::exact_transfer::sha256_bytes(&payload);
+
+    let staged = StagedDownload::new(&dest).unwrap();
+    let staged_path = staged.path().to_owned();
+    let err = download_media_range_batched(
+        1,
+        &crate::media::MediaRef {
+            file_size: Some(payload.len() as i64),
+            kind: "video".into(),
+            cache_key: "doc:99".into(),
+            location: crate::media::MediaLocation::Document {
+                id: 99,
+                access_hash: 1,
+                file_reference: vec![1],
+                thumb_size: String::new(),
+                mime_type: "video/mp4".into(),
+                dc_id: 1,
+            },
+            thumb_cache_key: None,
+            thumb_location: None,
+            display_cache_key: None,
+            display_location: None,
+            sticker_set_id: None,
+            sticker_set_access_hash: None,
+            source_url: None,
+            refresh_source: None,
+            webpage_id: None,
+        },
+        &staged_path,
+        &dest,
+        None,
+        1,
+        |_first, requests| {
+            let mut out = Vec::with_capacity(requests.len());
+            for req in requests {
+                if req.offset > 0 {
+                    out.push(Err(MtprotoError::Message("No space left on device".into())));
+                } else {
+                    let end = (req.offset as usize + req.limit as usize).min(payload.len());
+                    out.push(Ok(UploadFile::UploadFile(
+                        mono_proto::latest::api::UploadFileConstructor {
+                            type_: Box::new(
+                                mono_proto::latest::api::StorageFileType::StorageFileMp4(
+                                    mono_proto::latest::api::StorageFileMp4Constructor {},
+                                ),
+                            ),
+                            mtime: 0,
+                            bytes: payload[req.offset as usize..end].to_vec(),
+                        },
+                    )));
+                }
+            }
+            Ok(out)
+        },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("No space left on device"));
+    drop(staged);
+    assert!(!dest.exists());
+    assert!(!staged_path.exists());
+    assert_eq!(fs::read(&user_saved).unwrap(), b"saved-by-user");
+
+    let retry = StagedDownload::resume_or_create(&dest).unwrap();
+    let retry_path = retry.path().to_owned();
+    download_media_range_batched(
+        1,
+        &crate::media::MediaRef {
+            file_size: Some(payload.len() as i64),
+            kind: "video".into(),
+            cache_key: "doc:99".into(),
+            location: crate::media::MediaLocation::Document {
+                id: 99,
+                access_hash: 1,
+                file_reference: vec![1],
+                thumb_size: String::new(),
+                mime_type: "video/mp4".into(),
+                dc_id: 1,
+            },
+            thumb_cache_key: None,
+            thumb_location: None,
+            display_cache_key: None,
+            display_location: None,
+            sticker_set_id: None,
+            sticker_set_access_hash: None,
+            source_url: None,
+            refresh_source: None,
+            webpage_id: None,
+        },
+        &retry_path,
+        &dest,
+        None,
+        1,
+        |_first, requests| {
+            Ok(requests
+                .into_iter()
+                .map(|req| {
+                    let start = req.offset as usize;
+                    let end = (start + req.limit as usize).min(payload.len());
+                    Ok(UploadFile::UploadFile(
+                        mono_proto::latest::api::UploadFileConstructor {
+                            type_: Box::new(
+                                mono_proto::latest::api::StorageFileType::StorageFileMp4(
+                                    mono_proto::latest::api::StorageFileMp4Constructor {},
+                                ),
+                            ),
+                            mtime: 0,
+                            bytes: payload[start..end].to_vec(),
+                        },
+                    ))
+                })
+                .collect())
+        },
+    )
+    .unwrap();
+    retry.publish(&dest).unwrap();
+    assert_eq!(fs::read(&dest).unwrap(), payload);
+    assert_eq!(crate::exact_transfer::sha256_file(&dest).unwrap(), expected);
+    assert_eq!(fs::read(&user_saved).unwrap(), b"saved-by-user");
+}

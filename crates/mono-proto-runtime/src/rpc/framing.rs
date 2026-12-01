@@ -6,11 +6,12 @@ use mono_proto_crypto::fill_random;
 use mono_proto_engine::{Engine, OutboundMessage};
 use mono_proto_session::{Clock, OsRandom, Snapshot};
 use mono_proto_transport::{Connection, Framing, PaddedIntermediate};
+use mono_proto_types::events::{UpdatePacket, UpdatePacketOrigin};
 
 use crate::MtprotoError;
 use crate::tcp::{self, ObfuscatedTcp};
 
-use super::dc::{rotated_endpoints, rotated_same_ip};
+use super::dc::{rotated_resolved_endpoints, rotated_resolved_same_ip};
 use super::inbound::{MAX_UNPACKED_BYTES, encode_boxed_bytes};
 use super::live::LiveTransport;
 use super::supervisor::is_waitable_io;
@@ -31,6 +32,54 @@ impl Clock for SystemClock {
             .map(|d| d.as_micros() as i64)
             .unwrap_or(0)
     }
+}
+
+#[derive(Default)]
+pub struct FramedInput {
+    bytes: Vec<u8>,
+    first_observed_at: Option<std::time::Instant>,
+    last_observed_at: Option<std::time::Instant>,
+}
+
+impl FramedInput {
+    pub(super) fn as_slice(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    pub(super) fn record_read(&mut self, bytes: &[u8], observed_at: std::time::Instant) {
+        if self.is_empty() {
+            self.first_observed_at = Some(observed_at);
+        }
+        self.last_observed_at = Some(observed_at);
+        self.bytes.extend_from_slice(bytes);
+    }
+
+    fn consume(&mut self, count: usize) -> Option<std::time::Instant> {
+        let first = self.first_observed_at;
+        self.bytes.drain(..count);
+        // Reads only occur while the first frame is incomplete. Anything
+        // left after that frame came entirely from the last successful read.
+        self.first_observed_at = if self.is_empty() {
+            None
+        } else {
+            self.last_observed_at
+        };
+        first
+    }
+}
+
+#[derive(Debug)]
+pub struct ReceivedFrame {
+    pub payload: Vec<u8>,
+    pub first_observed_at: Option<std::time::Instant>,
 }
 
 pub fn make_padding(body_len: usize) -> Result<Vec<u8>, MtprotoError> {
@@ -68,16 +117,19 @@ fn consume_control(payload: &[u8]) -> Result<bool, MtprotoError> {
 
 pub fn try_decode_complete(
     framing: &mut PaddedIntermediate,
-    input: &mut Vec<u8>,
-) -> Result<Option<Vec<u8>>, MtprotoError> {
+    input: &mut FramedInput,
+) -> Result<Option<ReceivedFrame>, MtprotoError> {
     for _ in 0..256 {
-        match framing.decode(input) {
+        match framing.decode(&input.bytes) {
             Ok(packet) => {
                 let consumed = packet.consumed;
                 let payload = packet.payload;
-                input.drain(..consumed);
+                let first_observed_at = input.consume(consumed);
                 if !consume_control(&payload)? {
-                    return Ok(Some(payload));
+                    return Ok(Some(ReceivedFrame {
+                        payload,
+                        first_observed_at,
+                    }));
                 }
             }
             Err(mono_proto_transport::Error::Incomplete { .. }) => return Ok(None),
@@ -90,24 +142,24 @@ pub fn try_decode_complete(
 pub fn recv_framed(
     conn: &mut crate::tcp::ObfuscatedTcp,
     framing: &mut PaddedIntermediate,
-    input: &mut Vec<u8>,
+    input: &mut FramedInput,
     received: &mut usize,
     attempt_deadline: std::time::Instant,
     overall_deadline: std::time::Instant,
     reused: bool,
     idle_wait_ms: u64,
     recv_buf: &mut Vec<u8>,
-) -> Result<Vec<u8>, MtprotoError> {
+) -> Result<ReceivedFrame, MtprotoError> {
     let mut controls = 0;
     loop {
         // Decode before the deadline check. A blocking recv can return a complete
         // padded-intermediate frame after the attempt clock; timing out first is
         // `recv=2880 needed=4 prefix=488 last_ctor=0x0` (never decrypted).
-        match framing.decode(input) {
+        match framing.decode(&input.bytes) {
             Ok(packet) => {
                 let consumed = packet.consumed;
                 let payload = packet.payload;
-                input.drain(..consumed);
+                let first_observed_at = input.consume(consumed);
                 if consume_control(&payload)? {
                     controls += 1;
                     if controls >= 256 || std::time::Instant::now() >= overall_deadline {
@@ -115,7 +167,10 @@ pub fn recv_framed(
                     }
                     continue;
                 }
-                return Ok(payload);
+                return Ok(ReceivedFrame {
+                    payload,
+                    first_observed_at,
+                });
             }
             Err(mono_proto_transport::Error::Incomplete {
                 needed: n,
@@ -127,7 +182,10 @@ pub fn recv_framed(
                     > recv_wait_deadline(attempt_deadline, overall_deadline, needed, available)
                 {
                     return Err(MtprotoError::Message(rpc_timeout_message(
-                        *received, input, needed, available,
+                        *received,
+                        &input.bytes,
+                        needed,
+                        available,
                     )));
                 }
                 let now = std::time::Instant::now();
@@ -153,7 +211,10 @@ pub fn recv_framed(
                             || idle_needs_liveness_probe(*received, needed, available, last_ctor)
                         {
                             return Err(MtprotoError::Message(rpc_timeout_message(
-                                *received, input, needed, available,
+                                *received,
+                                &input.bytes,
+                                needed,
+                                available,
                             )));
                         }
                         continue;
@@ -166,7 +227,7 @@ pub fn recv_framed(
                     )));
                 }
                 *received = received.saturating_add(n);
-                input.extend_from_slice(&recv_buf[..n]);
+                input.record_read(&recv_buf[..n], std::time::Instant::now());
             }
             Err(e) => return Err(MtprotoError::Message(e.to_string())),
         }
@@ -177,28 +238,40 @@ pub fn open_transport_skip(
     snapshot: &Snapshot,
     skip: usize,
     connect_secs: u64,
-) -> Result<(ObfuscatedTcp, PaddedIntermediate, &'static str), MtprotoError> {
+) -> Result<
+    (
+        ObfuscatedTcp,
+        PaddedIntermediate,
+        std::borrow::Cow<'static, str>,
+    ),
+    MtprotoError,
+> {
     let addrs = if snapshot.auth_key.as_ref().map(|k| k.len()) == Some(256) {
-        rotated_same_ip(snapshot.dc_id, skip)
+        rotated_resolved_same_ip(snapshot.dc_id, skip)
     } else {
-        rotated_endpoints(snapshot.dc_id, skip)
+        rotated_resolved_endpoints(snapshot.dc_id, skip)
     };
     let addr = addrs
-        .first()
-        .copied()
+        .into_iter()
+        .next()
         .ok_or_else(|| MtprotoError::Message("no DC endpoints".into()))?;
-    let secret = crate::dns_endpoints::secret_for(snapshot.dc_id, addr);
+    let secret = crate::dns_endpoints::secret_for(snapshot.dc_id, addr.as_ref());
     let conn = if let Some(secret) = secret {
         tcp::connect_obfuscated_timeout_obf(
-            addr,
+            addr.as_ref(),
             connect_secs,
             Some(snapshot.dc_id as i16),
             Some(&secret),
         )
     } else {
-        tcp::connect_obfuscated_timeout_obf(addr, connect_secs, Some(snapshot.dc_id as i16), None)
+        tcp::connect_obfuscated_timeout_obf(
+            addr.as_ref(),
+            connect_secs,
+            Some(snapshot.dc_id as i16),
+            None,
+        )
     }
-    .map_err(|e| MtprotoError::Message(format!("{e} via {addr}")))?;
+    .map_err(|e| MtprotoError::Message(format!("connection open failed: {e} via {addr}")))?;
     Ok((conn, PaddedIntermediate::default(), addr))
 }
 
@@ -212,19 +285,24 @@ pub fn open_live(
     conn.set_io_timeout(timeout_secs);
     Ok(LiveTransport {
         ping_sent: None,
+        updates_caught_up_at: None,
         updates: Vec::new(),
         updates_bytes: 0,
         dc_id,
-        endpoint: endpoint.to_owned(),
+        endpoint: endpoint.into_owned(),
         conn,
         framing,
-        input: Vec::new(),
+        input: Default::default(),
         recv_buf: vec![0_u8; 64 * 1024],
         last_io: std::time::Instant::now(),
     })
 }
 
-pub fn queue_update(transport: &mut LiveTransport, body: Vec<u8>) -> Result<(), MtprotoError> {
+pub fn queue_update(
+    transport: &mut LiveTransport,
+    body: Vec<u8>,
+    origin: UpdatePacketOrigin,
+) -> Result<(), MtprotoError> {
     if transport.updates.len() >= 256
         || transport.updates_bytes.saturating_add(body.len()) > MAX_UNPACKED_BYTES
     {
@@ -233,8 +311,28 @@ pub fn queue_update(transport: &mut LiveTransport, body: Vec<u8>) -> Result<(), 
         ));
     }
     transport.updates_bytes += body.len();
-    transport.updates.push(body);
+    transport.updates.push(UpdatePacket { body, origin });
     Ok(())
+}
+
+pub fn queue_authenticated_update(
+    transport: &mut LiveTransport,
+    body: Vec<u8>,
+    copied: bool,
+    first_observed_at: Option<std::time::Instant>,
+) -> Result<(), MtprotoError> {
+    queue_update(
+        transport,
+        body,
+        if copied {
+            UpdatePacketOrigin::Retransmitted
+        } else {
+            UpdatePacketOrigin::AuthenticatedUnsolicited {
+                authenticated_at: std::time::Instant::now(),
+                first_observed_at,
+            }
+        },
+    )
 }
 
 /// Read a subscribed socket without issuing another getDifference. It does not
@@ -249,17 +347,20 @@ pub fn open_live_addr(
 ) -> Result<LiveTransport, MtprotoError> {
     let mut conn =
         tcp::connect_obfuscated_timeout_obf(addr, timeout_secs, Some(dc_id as i16), secret)
-            .map_err(|e| MtprotoError::Message(format!("{e} via {addr}")))?;
+            .map_err(|e| {
+                MtprotoError::Message(format!("connection open failed: {e} via {addr}"))
+            })?;
     conn.set_io_timeout(timeout_secs);
     Ok(LiveTransport {
         ping_sent: None,
+        updates_caught_up_at: None,
         updates: Vec::new(),
         updates_bytes: 0,
         dc_id,
         endpoint: addr.to_owned(),
         conn,
         framing: PaddedIntermediate::default(),
-        input: Vec::new(),
+        input: Default::default(),
         recv_buf: vec![0_u8; 64 * 1024],
         last_io: std::time::Instant::now(),
     })

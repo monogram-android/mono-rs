@@ -47,13 +47,23 @@ fn replacing_account_discards_channel_flood_wait_in_memory_and_on_disk() {
     {
         let mut d = client.data.lock();
         d.channel_flood_until.insert(-7, u64::MAX);
-        d.channel_flood_waits.insert(-7, (std::time::Instant::now(), std::time::Duration::from_secs(17)));
+        d.channel_flood_waits.insert(
+            -7,
+            (
+                std::time::Instant::now(),
+                std::time::Duration::from_secs(17),
+            ),
+        );
     }
     with_client_mut(handle, |state| {
         state.user_id = Some(43);
         crate::persist::persist(state)
-    }).unwrap();
-    let saved = crate::session_store::FileSessionStore::new(&path).load().unwrap().unwrap();
+    })
+    .unwrap();
+    let saved = crate::session_store::FileSessionStore::new(&path)
+        .load()
+        .unwrap()
+        .unwrap();
     assert_eq!(saved.user_id, Some(43));
     assert!(saved.channel_flood_until.is_empty());
     assert!(client.data.lock().channel_flood_until.is_empty());

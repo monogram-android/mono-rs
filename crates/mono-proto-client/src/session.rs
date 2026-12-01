@@ -105,14 +105,15 @@ pub fn copy_authorization_to_dc(
     use mono_proto_storage::client_session::DcAuthKey;
     if target_dc != state.snapshot.dc_id
         && let Some(cached) = state.dc_auth_keys.get(&target_dc)
-            && cached.key.len() == 256 {
-                let mut dest = fork_session(&state.snapshot);
-                dest.dc_id = target_dc;
-                dest.clear_auth_key();
-                dest.auth_key = Some(cached.key.clone());
-                dest.server_salt = cached.salt;
-                return Ok(dest);
-            }
+        && cached.key.len() == 256
+    {
+        let mut dest = fork_session(&state.snapshot);
+        dest.dc_id = target_dc;
+        dest.clear_auth_key();
+        dest.auth_key = Some(cached.key.clone());
+        dest.server_salt = cached.salt;
+        return Ok(dest);
+    }
     let exported: AuthExportedAuthorization = mono_proto_runtime::api_invoke::invoke_api(
         &mut state.snapshot,
         state.api_id,
@@ -137,15 +138,16 @@ pub fn copy_authorization_to_dc(
     mono_proto_runtime::rpc::drop_live_transport();
     if target_dc != state.snapshot.dc_id
         && let Some(key) = dest.auth_key.clone()
-            && key.len() == 256 {
-                state.dc_auth_keys.insert(
-                    target_dc,
-                    DcAuthKey {
-                        key,
-                        salt: dest.server_salt,
-                    },
-                );
-            }
+        && key.len() == 256
+    {
+        state.dc_auth_keys.insert(
+            target_dc,
+            DcAuthKey {
+                key,
+                salt: dest.server_salt,
+            },
+        );
+    }
     Ok(dest)
 }
 
@@ -237,63 +239,64 @@ pub fn ensure_ready_after_migrate_with_binding(
 ) -> Result<(), MtprotoError> {
     if let MtprotoError::Message(msg) = &err
         && let Some(rest) = msg.strip_prefix("MIGRATE_")
-            && let Ok(dc) = rest.parse::<i32>() {
-                if state.user_id.is_some()
-                    && state.snapshot.auth_key.as_ref().map(|key| key.len()) == Some(256)
-                {
-                    // An authorized account must move its authorization with
-                    // exportAuthorization/importAuthorization. Dropping the
-                    // home auth key here turns a normal USER/NETWORK_MIGRATE
-                    // into an unnecessary logout and breaks all update lanes.
-                    let destination = copy_authorization_to_dc(state, dc)?;
-                    if state.permanent.is_some() {
-                        let key = destination
-                            .auth_key
-                            .as_deref()
-                            .ok_or_else(temporary_key_retry_error)?;
-                        let bound = match negotiate(key, dc, destination.time_offset_micros) {
-                            Ok(bound) => bound,
-                            Err(error) => {
-                                if is_foreign_auth_key_failure(&error) {
-                                    state.dc_auth_keys.remove(&dc);
-                                    persist(state)?;
-                                }
-                                return Err(temporary_key_retry_error());
-                            }
-                        };
-                        bound
-                            .snapshot
-                            .validate()
-                            .map_err(|_| temporary_key_retry_error())?;
-                        if bound.snapshot.dc_id != dc
-                            || bound.snapshot.session_id == destination.session_id
-                            || !bound.snapshot.auth_key.as_ref().is_some_and(|temporary| {
-                                temporary.len() == 256 && temporary.as_slice() != key
-                            })
-                            || !crate::bind_temp::temp_key_valid(&bound.snapshot, bound.expires_at)
-                        {
-                            return Err(temporary_key_retry_error());
+        && let Ok(dc) = rest.parse::<i32>()
+    {
+        if state.user_id.is_some()
+            && state.snapshot.auth_key.as_ref().map(|key| key.len()) == Some(256)
+        {
+            // An authorized account must move its authorization with
+            // exportAuthorization/importAuthorization. Dropping the
+            // home auth key here turns a normal USER/NETWORK_MIGRATE
+            // into an unnecessary logout and breaks all update lanes.
+            let destination = copy_authorization_to_dc(state, dc)?;
+            if state.permanent.is_some() {
+                let key = destination
+                    .auth_key
+                    .as_deref()
+                    .ok_or_else(temporary_key_retry_error)?;
+                let bound = match negotiate(key, dc, destination.time_offset_micros) {
+                    Ok(bound) => bound,
+                    Err(error) => {
+                        if is_foreign_auth_key_failure(&error) {
+                            state.dc_auth_keys.remove(&dc);
+                            persist(state)?;
                         }
-                        state.permanent = Some(destination);
-                        state.snapshot = bound.snapshot;
-                        state.temp_expires_at = bound.expires_at;
-                    } else {
-                        state.snapshot = destination;
-                        state.permanent = None;
-                        state.temp_expires_at = 0;
+                        return Err(temporary_key_retry_error());
                     }
-                    // Authorization moved, but these are still the same
-                    // account's applied update sequences.
-                    state.session_dead = false;
-                    return Ok(());
+                };
+                bound
+                    .snapshot
+                    .validate()
+                    .map_err(|_| temporary_key_retry_error())?;
+                if bound.snapshot.dc_id != dc
+                    || bound.snapshot.session_id == destination.session_id
+                    || !bound.snapshot.auth_key.as_ref().is_some_and(|temporary| {
+                        temporary.len() == 256 && temporary.as_slice() != key
+                    })
+                    || !crate::bind_temp::temp_key_valid(&bound.snapshot, bound.expires_at)
+                {
+                    return Err(temporary_key_retry_error());
                 }
-                state.snapshot.dc_id = dc;
+                state.permanent = Some(destination);
+                state.snapshot = bound.snapshot;
+                state.temp_expires_at = bound.expires_at;
+            } else {
+                state.snapshot = destination;
                 state.permanent = None;
-                state.snapshot.clear_auth_key();
-                state.snapshot.server_salt = 0;
-                ensure_auth_key(state)?;
-                return Ok(());
+                state.temp_expires_at = 0;
             }
+            // Authorization moved, but these are still the same
+            // account's applied update sequences.
+            state.session_dead = false;
+            return Ok(());
+        }
+        state.snapshot.dc_id = dc;
+        state.permanent = None;
+        state.snapshot.clear_auth_key();
+        state.snapshot.server_salt = 0;
+        ensure_auth_key(state)?;
+        return Ok(());
+    }
     Err(err)
 }
 
@@ -400,7 +403,6 @@ pub fn drop_updates_transport(handle: u64) {
     if let Ok(client) = get_client(handle) {
         let mut main = client.main.lock();
         main.transport = None;
-        main.last_difference = None;
         main.pending_push = Default::default();
     }
 }

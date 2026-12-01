@@ -22,6 +22,7 @@ use crate::peers::{
     self, CachedPeer, PeerKind, input_peer_from_cached, peer_chat_id, vector_boxed_items,
 };
 use crate::{InlineBotResultDto, InlineBotResultsDto, MessageDto, MtprotoError, ResolvedPeerDto};
+use mono_proto_types::dto::InlineWebThumbnailDto;
 
 pub fn strip_username(raw: &str) -> String {
     raw.trim().trim_start_matches('@').trim().to_string()
@@ -116,10 +117,15 @@ pub fn get_inline_bot_results(
     );
     let result = results_from_body(&body, media);
     let source = media::MediaRefreshSource::InlineBot {
-        chat_id, bot_id, query: query.to_string(), offset: offset.to_string(),
+        chat_id,
+        bot_id,
+        query: query.to_string(),
+        offset: offset.to_string(),
     };
     for item in vector_boxed_items(&body.results) {
-        let BotInlineResult::BotInlineMediaResult(item) = item else { continue };
+        let BotInlineResult::BotInlineMediaResult(item) = item else {
+            continue;
+        };
         let id = match (item.document.as_deref(), item.photo.as_deref()) {
             (Some(Document::Document(doc)), _) => Some(doc.id),
             (_, Some(Photo::Photo(photo))) => Some(photo.id),
@@ -142,19 +148,25 @@ pub fn send_inline_bot_result(
     result_id: &str,
     reply_to_msg_id: i32,
     top_msg_id: i32,
+    random_id: i64,
+    clear_draft: bool,
 ) -> Result<MessageDto, MtprotoError> {
     let cached = peers::require_usable_peer(peers, chat_id)?;
     let (reply_flag, reply_to) = messages::input_reply_to_thread(reply_to_msg_id, top_msg_id);
-    let flags = reply_flag | MessagesSendInlineBotResultRequest::CLEAR_DRAFT_FLAG;
+    let flags = if clear_draft {
+        reply_flag | MessagesSendInlineBotResultRequest::CLEAR_DRAFT_FLAG
+    } else {
+        reply_flag
+    };
     let request = MessagesSendInlineBotResultRequest {
         flags,
         silent: None,
         background: None,
-        clear_draft: Some(Box::new(True::True(TrueConstructor {}))),
+        clear_draft: clear_draft.then(|| Box::new(True::True(TrueConstructor {}))),
         hide_via: None,
         peer: Box::new(input_peer_from_cached(cached)),
         reply_to,
-        random_id: messages::random_id(),
+        random_id,
         query_id,
         id: result_id.to_string(),
         schedule_date: None,
@@ -188,15 +200,16 @@ fn resolved_from_peer<'a>(
     let mut is_bot = false;
     for user in users {
         if let User::User(u) = user
-            && peers::chat_id_for_user(u.id) == peer_id {
-                title = display_name(
-                    u.first_name.as_deref(),
-                    u.last_name.as_deref(),
-                    u.username.as_deref(),
-                );
-                username = u.username.clone();
-                is_bot = u.bot.is_some();
-            }
+            && peers::chat_id_for_user(u.id) == peer_id
+        {
+            title = display_name(
+                u.first_name.as_deref(),
+                u.last_name.as_deref(),
+                u.username.as_deref(),
+            );
+            username = u.username.clone();
+            is_bot = u.bot.is_some();
+        }
     }
     if title.is_empty() {
         for chat in chats {
@@ -278,6 +291,7 @@ fn map_inline_result(item: &BotInlineResult, media: &mut MediaIndex) -> InlineBo
                     None
                 }
             }),
+            proxied_thumbnail: body.thumb.as_deref().and_then(proxied_image_thumbnail),
         },
         BotInlineResult::BotInlineMediaResult(body) => {
             let mut document_id = None;
@@ -295,18 +309,19 @@ fn map_inline_result(item: &BotInlineResult, media: &mut MediaIndex) -> InlineBo
                     media::insert_media(media, (d.id, 0), indexed);
                 }
             } else if let Some(photo) = body.photo.as_ref()
-                && let Photo::Photo(p) = photo.as_ref() {
-                    let cache_key = format!("photo:{}", p.id);
-                    if let Some(indexed) =
-                        media::media_ref_from_photo_with_thumbs(photo.as_ref(), cache_key)
-                    {
-                        thumb_cache_key = indexed
-                            .thumb_cache_key
-                            .clone()
-                            .or_else(|| Some(indexed.cache_key.clone()));
-                        media::insert_media(media, (p.id, 0), indexed);
-                    }
+                && let Photo::Photo(p) = photo.as_ref()
+            {
+                let cache_key = format!("photo:{}", p.id);
+                if let Some(indexed) =
+                    media::media_ref_from_photo_with_thumbs(photo.as_ref(), cache_key)
+                {
+                    thumb_cache_key = indexed
+                        .thumb_cache_key
+                        .clone()
+                        .or_else(|| Some(indexed.cache_key.clone()));
+                    media::insert_media(media, (p.id, 0), indexed);
                 }
+            }
             InlineBotResultDto {
                 id: body.id.clone(),
                 kind: body.type_.clone(),
@@ -315,9 +330,27 @@ fn map_inline_result(item: &BotInlineResult, media: &mut MediaIndex) -> InlineBo
                 url: None,
                 document_id,
                 thumb_cache_key,
+                proxied_thumbnail: None,
             }
         }
     }
+}
+
+fn proxied_image_thumbnail(document: &WebDocument) -> Option<InlineWebThumbnailDto> {
+    let WebDocument::WebDocument(body) = document else {
+        return None;
+    };
+    if !matches!(
+        body.mime_type.as_str(),
+        "image/jpeg" | "image/png" | "image/webp" | "image/gif"
+    ) || !matches!(body.url.split_once("://"), Some(("https" | "http", rest)) if !rest.is_empty())
+    {
+        return None;
+    }
+    Some(InlineWebThumbnailDto {
+        url: body.url.clone(),
+        access_hash: body.access_hash,
+    })
 }
 
 #[cfg(test)]

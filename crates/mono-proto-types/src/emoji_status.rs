@@ -4,31 +4,18 @@
 use mono_proto::latest::api::EmojiStatus;
 
 pub fn emoji_status_document_id(status: Option<&EmojiStatus>) -> Option<i64> {
-    let status = status?;
-    let now = unix_now();
-    match status {
-        EmojiStatus::EmojiStatusEmpty(_) => None,
-        EmojiStatus::EmojiStatus(value) => {
-            if expired(value.until, now) {
-                None
-            } else {
-                Some(value.document_id)
-            }
-        }
-        EmojiStatus::EmojiStatusCollectible(value) => {
-            if expired(value.until, now) {
-                None
-            } else {
-                Some(value.document_id)
-            }
-        }
-        EmojiStatus::InputEmojiStatusCollectible(_) => None,
-        _ => None,
-    }
+    emoji_status_parts(status).map(|(document_id, _)| document_id)
 }
 
-fn expired(until: Option<i32>, now: i64) -> bool {
-    until.is_some_and(|until| i64::from(until) <= now)
+pub fn emoji_status_parts(status: Option<&EmojiStatus>) -> Option<(i64, Option<i64>)> {
+    let (document_id, until) = match status? {
+        EmojiStatus::EmojiStatus(value) => (value.document_id, value.until),
+        EmojiStatus::EmojiStatusCollectible(value) => (value.document_id, value.until),
+        _ => return None,
+    };
+    let now = unix_now();
+    let until = until.map(i64::from);
+    (document_id != 0 && until.is_none_or(|until| until > now)).then_some((document_id, until))
 }
 
 fn unix_now() -> i64 {

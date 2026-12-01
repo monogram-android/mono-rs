@@ -2,32 +2,67 @@ use crate::peers::{peer_chat_id, vector_boxed_items};
 use crate::{MtprotoError, event_types::CloudDraft};
 use mono_proto::latest::api::*;
 
+pub fn empty_cloud_draft(chat_id: i64, thread_id: i32) -> CloudDraft {
+    CloudDraft {
+        chat_id,
+        thread_id,
+        text: String::new(),
+        entities_json: None,
+        reply_to_message_id: 0,
+        date: 0,
+        no_webpage: false,
+        has_unsupported_content: false,
+    }
+}
+
 pub fn drafts_from_updates(updates: &Updates) -> Vec<CloudDraft> {
-    let (updates, date) = match updates {
+    let (items, date) = match updates {
         Updates::Updates(value) => (&value.updates, value.date),
         Updates::UpdatesCombined(value) => (&value.updates, value.date),
+        Updates::UpdateShort(value) => {
+            return match value.update.as_ref() {
+                Update::UpdateDraftMessage(draft) => vec![draft_from_update(draft, value.date)],
+                _ => Vec::new(),
+            };
+        }
         _ => return Vec::new(),
     };
-    vector_boxed_items(updates)
+    vector_boxed_items(items)
         .filter_map(|update| match update {
-            Update::UpdateDraftMessage(value) => Some(draft_from_update(value, date)),
+            Update::UpdateDraftMessage(draft) => Some(draft_from_update(draft, date)),
             _ => None,
         })
         .collect()
 }
 
 pub fn draft_from_update(update: &UpdateDraftMessageConstructor, envelope_date: i32) -> CloudDraft {
+    draft_from_wire(
+        peer_chat_id(&update.peer),
+        update.top_msg_id,
+        update.saved_peer_id.is_some(),
+        &update.draft,
+        envelope_date,
+    )
+}
+
+pub(crate) fn draft_from_wire(
+    chat_id: i64,
+    thread: Option<i32>,
+    saved_subdialog: bool,
+    draft: &DraftMessage,
+    envelope_date: i32,
+) -> CloudDraft {
     let mut result = CloudDraft {
-        chat_id: peer_chat_id(&update.peer),
-        thread_id: update.top_msg_id.unwrap_or(0),
+        chat_id,
+        thread_id: thread.unwrap_or(0),
         text: String::new(),
         entities_json: None,
         reply_to_message_id: 0,
         date: envelope_date,
         no_webpage: false,
-        has_unsupported_content: update.saved_peer_id.is_some(),
+        has_unsupported_content: saved_subdialog,
     };
-    match update.draft.as_ref() {
+    match draft {
         DraftMessage::DraftMessageEmpty(draft) => result.date = draft.date.unwrap_or(envelope_date),
         DraftMessage::DraftMessage(draft) => {
             result.text = draft.message.clone();
@@ -54,7 +89,7 @@ pub fn draft_from_update(update: &UpdateDraftMessageConstructor, envelope_date: 
             if let Some(reply) = &draft.reply_to {
                 match reply.as_ref() {
                     InputReplyTo::InputReplyToMessage(reply) => {
-                        result.thread_id = update.top_msg_id.or(reply.top_msg_id).unwrap_or(0);
+                        result.thread_id = thread.or(reply.top_msg_id).unwrap_or(0);
                         result.reply_to_message_id = if reply.reply_to_msg_id == result.thread_id {
                             0
                         } else {
@@ -84,6 +119,14 @@ pub fn save_request(
     draft: &CloudDraft,
     peers: &crate::HashMap<i64, crate::peers::CachedPeer>,
 ) -> Result<MessagesSaveDraftRequest, MtprotoError> {
+    if draft.has_unsupported_content {
+        return Err(MtprotoError::Message(
+            "this draft contains content that cannot be changed by the text composer".into(),
+        ));
+    }
+    if draft.thread_id < 0 || draft.reply_to_message_id < 0 {
+        return Err(MtprotoError::Message("invalid draft reply context".into()));
+    }
     let (_, reply_to) =
         crate::messages_mapping::input_reply_to_thread(draft.reply_to_message_id, draft.thread_id);
     let (_, entities) =

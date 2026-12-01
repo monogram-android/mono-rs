@@ -11,6 +11,10 @@ pub fn unblock_user(state: &mut ClientState, chat_id: i64) -> Result<(), Mtproto
     mono_proto_messages::membership::unblock_user(&mut context(state), chat_id)
 }
 
+pub fn block_user(state: &mut ClientState, chat_id: i64) -> Result<(), MtprotoError> {
+    mono_proto_messages::membership::block_user(&mut context(state), chat_id)
+}
+
 fn context(state: &mut ClientState) -> mono_proto_messages::membership::MembershipContext<'_> {
     mono_proto_messages::membership::MembershipContext {
         snapshot: &mut state.snapshot,

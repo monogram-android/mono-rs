@@ -1,12 +1,13 @@
-//! Join a channel, megagroup, or basic group, and unblock a user.
+//! Join a chat or change whether a user is blocked.
 //! https://core.telegram.org/method/channels.joinChannel
 //! https://core.telegram.org/method/messages.addChatUser
 //! https://core.telegram.org/method/contacts.unblock
 
 use mono_proto::latest::api::{
-    Bool, ChannelsJoinChannelRequest, Chat as TlChat, ContactsUnblockRequest, InputChannel,
-    InputChannelConstructor, InputUser, InputUserSelfConstructor, MessagesAddChatUserRequest,
-    MessagesChatInviteJoinResult, MessagesInvitedUsers, MissingInvitee, Updates, User, Vector,
+    Bool, ChannelsJoinChannelRequest, Chat as TlChat, ContactsBlockRequest, ContactsUnblockRequest,
+    InputChannel, InputChannelConstructor, InputUser, InputUserSelfConstructor,
+    MessagesAddChatUserRequest, MessagesChatInviteJoinResult, MessagesInvitedUsers, MissingInvitee,
+    Updates, User, Vector,
 };
 
 use crate::dialogs::{cache_from_users_chats, chat_meta_from_tl};
@@ -73,9 +74,23 @@ pub fn join_chat(
     ))
 }
 
+pub fn block_user(state: &mut MembershipContext<'_>, chat_id: i64) -> Result<(), MtprotoError> {
+    let cached = peers::require_usable_peer(state.peers, chat_id)?;
+    let result: Bool = crate::api_invoke::invoke_api(
+        state.snapshot,
+        state.api_id,
+        ContactsBlockRequest {
+            flags: 0,
+            my_stories_from: None,
+            id: Box::new(input_peer_from_cached(cached)),
+        },
+    )?;
+    confirm_block_result(result)
+}
+
 pub fn unblock_user(state: &mut MembershipContext<'_>, chat_id: i64) -> Result<(), MtprotoError> {
     let cached = peers::require_usable_peer(state.peers, chat_id)?;
-    let _: Bool = crate::api_invoke::invoke_api(
+    let result: Bool = crate::api_invoke::invoke_api(
         state.snapshot,
         state.api_id,
         ContactsUnblockRequest {
@@ -84,7 +99,16 @@ pub fn unblock_user(state: &mut MembershipContext<'_>, chat_id: i64) -> Result<(
             id: Box::new(input_peer_from_cached(cached)),
         },
     )?;
-    Ok(())
+    confirm_block_result(result)
+}
+
+fn confirm_block_result(result: Bool) -> Result<(), MtprotoError> {
+    match result {
+        Bool::BoolTrue(_) => Ok(()),
+        _ => Err(MtprotoError::Message(
+            "Telegram declined the block change".into(),
+        )),
+    }
 }
 
 fn grant_from_updates(

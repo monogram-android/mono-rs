@@ -179,3 +179,118 @@ fn decoded_formatting_round_trips_and_lossy_entities_are_protected() {
     let result = draft_from_update(&update(DraftMessage::DraftMessage(remote)), 0);
     assert!(result.has_unsupported_content);
 }
+
+#[test]
+fn root_clear_and_validation_rules_hold_in_save_request() {
+    let request = save_request(
+        InputPeer::InputPeerSelf(InputPeerSelfConstructor {}),
+        &empty_cloud_draft(7, 0),
+        &crate::HashMap::default(),
+    )
+    .unwrap();
+    assert!(request.message.is_empty());
+    assert!(request.reply_to.is_none());
+    assert!(request.entities.is_none());
+    assert!(request.no_webpage.is_none());
+
+    let mut unsupported = local(0);
+    unsupported.has_unsupported_content = true;
+    assert!(
+        save_request(
+            InputPeer::InputPeerSelf(InputPeerSelfConstructor {}),
+            &unsupported,
+            &crate::HashMap::default(),
+        )
+        .is_err()
+    );
+
+    for (thread_id, reply_to_message_id) in [(-1, 0), (0, -1)] {
+        let mut invalid = local(thread_id);
+        invalid.reply_to_message_id = reply_to_message_id;
+        assert!(
+            save_request(
+                InputPeer::InputPeerSelf(InputPeerSelfConstructor {}),
+                &invalid,
+                &crate::HashMap::default(),
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn drafts_from_updates_extracts_root_topic_and_short_updates() {
+    let root_draft = Update::UpdateDraftMessage(UpdateDraftMessageConstructor {
+        flags: 0,
+        peer: Box::new(Peer::PeerUser(PeerUserConstructor { user_id: 7 })),
+        top_msg_id: None,
+        saved_peer_id: None,
+        draft: Box::new(DraftMessage::DraftMessage(DraftMessageConstructor {
+            flags: 0,
+            no_webpage: None,
+            invert_media: None,
+            reply_to: None,
+            message: "root".into(),
+            entities: None,
+            media: None,
+            date: 55,
+            effect: None,
+            suggested_post: None,
+            rich_message: None,
+        })),
+    });
+    let topic_clear = Update::UpdateDraftMessage(UpdateDraftMessageConstructor {
+        flags: 1,
+        peer: Box::new(Peer::PeerChannel(PeerChannelConstructor { channel_id: 12 })),
+        top_msg_id: Some(88),
+        saved_peer_id: None,
+        draft: Box::new(DraftMessage::DraftMessageEmpty(
+            DraftMessageEmptyConstructor {
+                flags: 0,
+                date: None,
+            },
+        )),
+    });
+    let batch = Updates::Updates(UpdatesConstructor {
+        updates: Box::new(Vector::Vector(VectorConstructor {
+            field_0: 2,
+            field_1: vec![Box::new(root_draft.clone()), Box::new(topic_clear)],
+        })),
+        users: Box::new(Vector::Vector(VectorConstructor {
+            field_0: 0,
+            field_1: Vec::new(),
+        })),
+        chats: Box::new(Vector::Vector(VectorConstructor {
+            field_0: 0,
+            field_1: Vec::new(),
+        })),
+        date: 77,
+        seq: 1,
+    });
+    let parsed = drafts_from_updates(&batch);
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(
+        (
+            parsed[0].chat_id,
+            parsed[0].thread_id,
+            parsed[0].text.as_str(),
+            parsed[0].date
+        ),
+        (7, 0, "root", 55)
+    );
+    assert_eq!(
+        (
+            parsed[1].chat_id,
+            parsed[1].thread_id,
+            parsed[1].text.as_str(),
+            parsed[1].date
+        ),
+        (-(1_000_000_000_000 + 12), 88, "", 77)
+    );
+
+    let short = Updates::UpdateShort(UpdateShortConstructor {
+        update: Box::new(root_draft),
+        date: 99,
+    });
+    assert_eq!(drafts_from_updates(&short).len(), 1);
+}

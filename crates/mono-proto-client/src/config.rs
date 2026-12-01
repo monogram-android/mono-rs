@@ -1,9 +1,54 @@
-use crate::access::with_client_mut;
+use crate::MtprotoError;
+use crate::access::{with_client_mut, with_read_lane};
 use crate::registry::get_client;
+use mono_proto::latest::api::{Config, HelpGetConfigRequest};
+use mono_proto_runtime::api_invoke::invoke_api;
+use mono_proto_runtime::rpc::with_rpc_timeout_secs;
 use mono_proto_runtime::scheduler;
 use mono_proto_storage::client_session::ChannelRecovery;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+const SERVER_TIME_RPC_SECONDS: u64 = 2;
+
+/// The authenticated server second sampled during a monotonic request interval.
+/// A caller must still bind the sample to its current account ownership.
+#[derive(Clone, Copy, Debug)]
+pub struct ServerTimeSample {
+    pub server_second: i64,
+    pub requested_at: Instant,
+    pub received_at: Instant,
+}
+
+/// Fetch the current server second without changing any chat state.
+pub fn get_server_time_sample(handle: u64) -> Result<ServerTimeSample, MtprotoError> {
+    with_read_lane(handle, |state| {
+        if state.user_id.is_none() || state.session_dead {
+            return Err(MtprotoError::Message("account unavailable".into()));
+        }
+        let requested_at = Instant::now();
+        let Config::Config(config) = with_rpc_timeout_secs(SERVER_TIME_RPC_SECONDS, || {
+            invoke_api(&mut state.snapshot, state.api_id, HelpGetConfigRequest {})
+        })?;
+        let received_at = Instant::now();
+        if config.date <= 0
+            || config.expires <= config.date
+            || config.this_dc != state.snapshot.dc_id
+            || received_at.duration_since(requested_at)
+                > Duration::from_secs(SERVER_TIME_RPC_SECONDS)
+        {
+            return Err(MtprotoError::Message(
+                "server time sample unavailable".into(),
+            ));
+        }
+        Ok(ServerTimeSample {
+            server_second: i64::from(config.date),
+            requested_at,
+            received_at,
+        })
+    })
+}
 
 pub fn schedule_transfer_config(handle: u64) {
     let Ok(client) = get_client(handle) else {
@@ -41,9 +86,10 @@ pub fn schedule_transfer_config(handle: u64) {
                 })
             });
             if result.is_err()
-                && let Some(client) = weak.upgrade() {
-                    client.policy.config_due.store(now + 60, Ordering::Release);
-                }
+                && let Some(client) = weak.upgrade()
+            {
+                client.policy.config_due.store(now + 60, Ordering::Release);
+            }
         });
     if spawned.is_err() {
         client.policy.config_due.store(now + 60, Ordering::Release);

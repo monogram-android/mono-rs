@@ -57,13 +57,13 @@ pub fn get_group_admin_tags(
         if let ChatFull::ChatFull(chat_full) = full.full_chat.as_ref()
             && let ChatParticipants::ChatParticipants(participants) =
                 chat_full.participants.as_ref()
-            {
-                for participant in vector_boxed_items(&participants.participants) {
-                    if let Some((user_id, tag)) = basic_participant_tag(participant) {
-                        tags.insert(user_id.to_string(), serde_json::Value::String(tag));
-                    }
+        {
+            for participant in vector_boxed_items(&participants.participants) {
+                if let Some((user_id, tag)) = basic_participant_tag(participant) {
+                    tags.insert(user_id.to_string(), serde_json::Value::String(tag));
                 }
             }
+        }
     }
     Ok(serde_json::Value::Object(tags).to_string())
 }
@@ -238,27 +238,27 @@ pub fn get_participants(
         if let ChatFull::ChatFull(chat_full) = full.full_chat.as_ref()
             && let ChatParticipants::ChatParticipants(participants) =
                 chat_full.participants.as_ref()
-            {
-                let all: Vec<&ChatParticipant> =
-                    vector_boxed_items(&participants.participants).collect();
-                count = all.len() as i32;
-                let skip = offset.max(0) as usize;
-                for participant in all.into_iter().skip(skip).take(limit as usize) {
-                    let (user_id, role, rank) = match participant {
-                        ChatParticipant::ChatParticipantCreator(value) => {
-                            (value.user_id, "owner", value.rank.clone())
-                        }
-                        ChatParticipant::ChatParticipantAdmin(value) => {
-                            (value.user_id, "admin", value.rank.clone())
-                        }
-                        ChatParticipant::ChatParticipant(value) => (value.user_id, "member", None),
-                        _ => continue,
-                    };
-                    if let Some(entry) = member_json(media_index, &users, user_id, role, rank) {
-                        members.push(entry);
+        {
+            let all: Vec<&ChatParticipant> =
+                vector_boxed_items(&participants.participants).collect();
+            count = all.len() as i32;
+            let skip = offset.max(0) as usize;
+            for participant in all.into_iter().skip(skip).take(limit as usize) {
+                let (user_id, role, rank) = match participant {
+                    ChatParticipant::ChatParticipantCreator(value) => {
+                        (value.user_id, "owner", value.rank.clone())
                     }
+                    ChatParticipant::ChatParticipantAdmin(value) => {
+                        (value.user_id, "admin", value.rank.clone())
+                    }
+                    ChatParticipant::ChatParticipant(value) => (value.user_id, "member", None),
+                    _ => continue,
+                };
+                if let Some(entry) = member_json(media_index, &users, user_id, role, rank) {
+                    members.push(entry);
                 }
             }
+        }
     } else {
         return Err(MtprotoError::Message("peer has no participants".into()));
     }

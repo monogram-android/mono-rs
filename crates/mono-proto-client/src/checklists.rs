@@ -292,17 +292,15 @@ fn content_request(
             "unsupported checklist formatting".into(),
         ));
     }
-    **target = TextWithEntities::TextWithEntities(
-        TextWithEntitiesConstructor {
-            text: edit.text.clone(),
-            entities: entities.unwrap_or_else(|| {
-                Box::new(Vector::Vector(VectorConstructor {
-                    field_0: 0,
-                    field_1: vec![],
-                }))
-            }),
-        },
-    );
+    **target = TextWithEntities::TextWithEntities(TextWithEntitiesConstructor {
+        text: edit.text.clone(),
+        entities: entities.unwrap_or_else(|| {
+            Box::new(Vector::Vector(VectorConstructor {
+                field_0: 0,
+                field_1: vec![],
+            }))
+        }),
+    });
     Ok(media_request(
         peer,
         message_id,

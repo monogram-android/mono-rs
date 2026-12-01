@@ -88,9 +88,10 @@ pub fn page_from_forum_topics(
     let mut previews = HashMap::new();
     for msg in vector_boxed_items(&page.messages) {
         if let Message::Message(m) = msg
-            && !m.message.is_empty() {
-                previews.insert(m.id, m.message.clone());
-            }
+            && !m.message.is_empty()
+        {
+            previews.insert(m.id, m.message.clone());
+        }
     }
     let topics = vector_boxed_items(&page.topics)
         .map(|topic| {
@@ -129,26 +130,32 @@ pub fn map_forum_topic(topic: &ForumTopic, preview: Option<String>) -> ForumTopi
             hidden: false,
             short: false,
             deleted: true,
+            mute_until: None,
             last_message_preview: None,
         },
-        ForumTopic::ForumTopic(topic) => ForumTopicDto {
-            id: topic.id,
-            title: topic.title.clone(),
-            icon_color: topic.icon_color,
-            icon_emoji_id: topic.icon_emoji_id,
-            top_message: topic.top_message,
-            date: topic.date,
-            unread_count: topic.unread_count,
-            unread_mentions_count: topic.unread_mentions_count,
-            unread_reactions_count: topic.unread_reactions_count,
-            read_inbox_max_id: topic.read_inbox_max_id,
-            pinned: topic.pinned.is_some(),
-            closed: topic.closed.is_some(),
-            hidden: topic.hidden.is_some(),
-            short: topic.short.is_some(),
-            deleted: false,
-            last_message_preview: preview,
-        },
+        ForumTopic::ForumTopic(topic) => {
+            let mono_proto::latest::api::PeerNotifySettings::PeerNotifySettings(notify) =
+                topic.notify_settings.as_ref();
+            ForumTopicDto {
+                id: topic.id,
+                title: topic.title.clone(),
+                icon_color: topic.icon_color,
+                icon_emoji_id: topic.icon_emoji_id,
+                top_message: topic.top_message,
+                date: topic.date,
+                unread_count: topic.unread_count,
+                unread_mentions_count: topic.unread_mentions_count,
+                unread_reactions_count: topic.unread_reactions_count,
+                read_inbox_max_id: topic.read_inbox_max_id,
+                pinned: topic.pinned.is_some(),
+                closed: topic.closed.is_some(),
+                hidden: topic.hidden.is_some(),
+                short: topic.short.is_some(),
+                deleted: false,
+                mute_until: topic.short.is_none().then_some(notify.mute_until),
+                last_message_preview: preview,
+            }
+        }
         _ => ForumTopicDto {
             id: 0,
             title: String::new(),
@@ -165,6 +172,7 @@ pub fn map_forum_topic(topic: &ForumTopic, preview: Option<String>) -> ForumTopi
             hidden: false,
             short: false,
             deleted: true,
+            mute_until: None,
             last_message_preview: None,
         },
     }

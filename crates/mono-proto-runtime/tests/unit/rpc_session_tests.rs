@@ -193,6 +193,22 @@ fn cancellation_and_protocol_failures_have_distinct_recovery() {
 }
 
 #[test]
+fn connect_timeout_can_retry_without_reclassifying_waitable_reads() {
+    let timeout = "connection error: timed out (os error 10060)";
+    assert!(is_waitable_io(timeout));
+    assert!(!is_transport_error(&MtprotoError::Message(timeout.into())));
+
+    let error = MtprotoError::Message(format!("connection open failed: {timeout}"));
+    assert_eq!(failure_class(&error), FailureClass::Transport);
+    assert!(is_transport_error(&error));
+
+    let error =
+        MtprotoError::Message("connection open failed: connection error: client closed".into());
+    assert_eq!(failure_class(&error), FailureClass::Cancelled);
+    assert!(!is_transport_error(&error));
+}
+
+#[test]
 fn late_rpc_error_does_not_complete_current_request() {
     let mut engine = Engine::new(
         Snapshot::new(2, &mut OsRandom).unwrap(),

@@ -79,11 +79,12 @@ fn remember_future_salts(snapshot: &mut Snapshot, windows: &[SaltWindow], clock:
     }
 }
 
-use super::dc::{extra_reconnect_same_host, reconnect_backoff, same_ip_endpoints};
+use super::dc::{extra_reconnect_same_host, reconnect_backoff, resolved_same_ip_endpoints};
 use super::framing::{
-    SystemClock, bad_msg_should_reconnect, flush_acks, make_padding, open_live, open_live_addr,
-    queue_update, recover_detailed_answer, recreate_session_after_bad_message, recv_framed,
-    repair_clock_from_server_msg_id, send_framed, send_ping, send_state_probe, try_decode_complete,
+    ReceivedFrame, SystemClock, bad_msg_should_reconnect, flush_acks, make_padding, open_live,
+    open_live_addr, queue_authenticated_update, recover_detailed_answer,
+    recreate_session_after_bad_message, recv_framed, repair_clock_from_server_msg_id, send_framed,
+    send_ping, send_state_probe, try_decode_complete,
 };
 use super::inbound::{
     BAD_MSG_NOTIFICATION, InboundEvent, MAX_UNPACKED_BYTES, apply_new_session_salt, map_rpc_error,
@@ -219,16 +220,18 @@ where
         },
     };
     let mut last_error: Option<MtprotoError> = None;
+    let mut reconnect_attempts = 0;
     let started = std::time::Instant::now();
     let overall_deadline = started + std::time::Duration::from_secs(timeout_secs);
     let hard_cap = started
         + std::time::Duration::from_secs(timeout_secs.saturating_mul(2).max(timeout_secs + 8));
     let dc_for_eps = snapshot.dc_id;
-    let pinned = same_ip_endpoints(dc_for_eps);
+    let pinned = resolved_same_ip_endpoints(dc_for_eps);
+    let pinned_refs: Vec<&str> = pinned.iter().map(|s| s.as_ref()).collect();
     let extras: Vec<crate::dns_endpoints::TxtEndpoint> =
         crate::dns_endpoints::endpoints_for(dc_for_eps)
             .into_iter()
-            .filter(|e| extra_reconnect_same_host(&pinned, &e.addr))
+            .filter(|e| extra_reconnect_same_host(&pinned_refs, &e.addr))
             .take(3)
             .collect();
     let same_ip_tries = pinned.len().min(3).max(1);
@@ -264,7 +267,8 @@ where
             .map_err(|e| MtprotoError::Message(e.to_string()))?;
         let dc_id = engine.session.dc_id;
         if attempt > 0 {
-            eprintln!("mono_proto.api reconnect attempt={attempt} after transport error");
+            reconnect_attempts = attempt;
+            crate::perf::count("rpc.reconnect.attempt");
         }
         let opened = supervisor.connect(|| {
             if attempt < same_ip_tries {
@@ -273,10 +277,6 @@ where
                 open_live(dc_id, &engine.session, io_secs, 0)
             } else {
                 let extra = &extras[attempt - same_ip_tries];
-                eprintln!(
-                    "mono_proto.api reconnect dns-txt dc={} addr={}",
-                    extra.dc_id, extra.addr
-                );
                 open_live_addr(
                     extra.dc_id,
                     extra.addr.as_str(),
@@ -316,6 +316,9 @@ where
             Ok(value) => {
                 *snapshot = engine.session;
                 supervisor.park_ready();
+                if reconnect_attempts > 0 {
+                    crate::perf::count("rpc.reconnect.recovered");
+                }
                 return Ok(value);
             }
             Err(err) if is_transport_error(&err) => {
@@ -343,7 +346,14 @@ where
             }
         }
     }
-    Err(last_error.unwrap_or_else(|| MtprotoError::Message("RPC timeout".into())))
+    let error = last_error.unwrap_or_else(|| MtprotoError::Message("RPC timeout".into()));
+    if reconnect_attempts > 0 {
+        eprintln!(
+            "mono_proto.api reconnect exhausted attempts={reconnect_attempts} failure={:?}",
+            failure_class(&error)
+        );
+    }
+    Err(error)
 }
 
 /// Sends the whole batch on one session before awaiting, then pumps until every request
@@ -390,11 +400,12 @@ where
     let hard_cap = started
         + std::time::Duration::from_secs(timeout_secs.saturating_mul(2).max(timeout_secs + 8));
     let dc_for_eps = snapshot.dc_id;
-    let pinned = same_ip_endpoints(dc_for_eps);
+    let pinned = resolved_same_ip_endpoints(dc_for_eps);
+    let pinned_refs: Vec<&str> = pinned.iter().map(|s| s.as_ref()).collect();
     let extras: Vec<crate::dns_endpoints::TxtEndpoint> =
         crate::dns_endpoints::endpoints_for(dc_for_eps)
             .into_iter()
-            .filter(|e| extra_reconnect_same_host(&pinned, &e.addr))
+            .filter(|e| extra_reconnect_same_host(&pinned_refs, &e.addr))
             .take(3)
             .collect();
     let same_ip_tries = pinned.len().min(3).max(1);
@@ -591,7 +602,7 @@ pub fn invoke_batch_until_results_streaming<P: mono_proto_engine::RetryPolicy>(
             .map_or(attempt_deadline, |due| attempt_deadline.min(due));
         let mut recv_overall = overall_deadline;
         if std::time::Instant::now() > overall_deadline {
-            match transport.framing.decode(&transport.input) {
+            match transport.framing.decode(transport.input.as_slice()) {
                 Ok(_) => {}
                 Err(TransportError::Incomplete { needed, available }) => {
                     let now = std::time::Instant::now();
@@ -606,7 +617,7 @@ pub fn invoke_batch_until_results_streaming<P: mono_proto_engine::RetryPolicy>(
                     } else {
                         return Err(MtprotoError::Message(rpc_timeout_message(
                             received,
-                            &transport.input,
+                            transport.input.as_slice(),
                             needed,
                             available,
                         )));
@@ -615,7 +626,7 @@ pub fn invoke_batch_until_results_streaming<P: mono_proto_engine::RetryPolicy>(
                 Err(_) => {
                     return Err(MtprotoError::Message(rpc_timeout_message(
                         received,
-                        &transport.input,
+                        transport.input.as_slice(),
                         0,
                         transport.input.len(),
                     )));
@@ -745,7 +756,8 @@ pub fn invoke_batch_until_results_streaming<P: mono_proto_engine::RetryPolicy>(
             }
             Err(err) => return Err(err),
         };
-        let packet = trim_padded_mtproto_packet(&packet);
+        let first_observed_at = packet.first_observed_at;
+        let packet = trim_padded_mtproto_packet(&packet.payload);
         let inbound = engine
             .open_inbound(packet, clock, true, 1024 * 1024)
             .map_err(|e| MtprotoError::Message(e.to_string()))?;
@@ -785,7 +797,7 @@ pub fn invoke_batch_until_results_streaming<P: mono_proto_engine::RetryPolicy>(
                     }
                 }
                 InboundEvent::SaltUpdated { body } => {
-                    apply_new_session_salt(&mut engine.session, &body)?;
+                    apply_transport_salt(&mut engine.session, transport, &body)?;
                 }
                 InboundEvent::RetryableFailure { message_id } => {
                     replay_updates_rejection(
@@ -837,7 +849,9 @@ pub fn invoke_batch_until_results_streaming<P: mono_proto_engine::RetryPolicy>(
                         ping_inflight = None;
                     }
                 }
-                InboundEvent::Updates(body) => queue_update(transport, body)?,
+                InboundEvent::Updates { body, copied } => {
+                    queue_authenticated_update(transport, body, copied, first_observed_at)?;
+                }
                 InboundEvent::AnswerAvailable { answer_msg_id } => {
                     recover_detailed_answer(engine, transport, answer_msg_id, clock)?;
                 }
@@ -876,15 +890,27 @@ fn replay_updates_rejection<P: mono_proto_engine::RetryPolicy>(
     super::framing::resend_plaintext(engine, conn, framing, clock, message_id)
 }
 
+fn apply_transport_salt(
+    snapshot: &mut Snapshot,
+    transport: &mut LiveTransport,
+    body: &[u8],
+) -> Result<(), MtprotoError> {
+    apply_new_session_salt(snapshot, body)?;
+    if body.starts_with(&super::inbound::NEW_SESSION_CREATED.to_le_bytes()) {
+        transport.updates_caught_up_at = None;
+    }
+    Ok(())
+}
+
 fn ingest_update_packet<P: mono_proto_engine::RetryPolicy>(
     engine: &mut Engine<P>,
     transport: &mut LiveTransport,
-    packet: Vec<u8>,
+    packet: ReceivedFrame,
     clock: &SystemClock,
 ) -> Result<Option<i64>, MtprotoError> {
     let inbound = engine
         .open_inbound(
-            trim_padded_mtproto_packet(&packet),
+            trim_padded_mtproto_packet(&packet.payload),
             clock,
             true,
             MAX_UNPACKED_BYTES,
@@ -906,12 +932,14 @@ fn ingest_update_packet<P: mono_proto_engine::RetryPolicy>(
         clock,
     )? {
         match event {
-            InboundEvent::Updates(body) => queue_update(transport, body)?,
+            InboundEvent::Updates { body, copied } => {
+                queue_authenticated_update(transport, body, copied, packet.first_observed_at)?;
+            }
             InboundEvent::AnswerAvailable { answer_msg_id } => {
                 recover_detailed_answer(engine, transport, answer_msg_id, clock)?;
             }
             InboundEvent::SaltUpdated { body } => {
-                apply_new_session_salt(&mut engine.session, &body)?
+                apply_transport_salt(&mut engine.session, transport, &body)?
             }
             InboundEvent::RetryableFailure { message_id } => {
                 replay_updates_rejection(
@@ -944,6 +972,13 @@ fn ingest_update_packet<P: mono_proto_engine::RetryPolicy>(
 }
 
 pub fn receive_updates(snapshot: &mut Snapshot) -> Result<Vec<Vec<u8>>, MtprotoError> {
+    receive_update_packets(snapshot)
+        .map(|packets| packets.into_iter().map(|packet| packet.body).collect())
+}
+
+pub fn receive_update_packets(
+    snapshot: &mut Snapshot,
+) -> Result<Vec<mono_proto_types::events::UpdatePacket>, MtprotoError> {
     let mut owner = ConnectionSupervisor::acquire(snapshot.dc_id)?;
     let transport = owner
         .transport
@@ -1153,7 +1188,7 @@ pub fn invoke_until_result<P: mono_proto_engine::RetryPolicy>(
             .map_or(attempt_deadline, |due| attempt_deadline.min(due));
         let mut recv_overall = overall_deadline;
         if std::time::Instant::now() > overall_deadline {
-            match transport.framing.decode(&transport.input) {
+            match transport.framing.decode(transport.input.as_slice()) {
                 Ok(_) => {}
                 Err(TransportError::Incomplete { needed, available }) => {
                     let now = std::time::Instant::now();
@@ -1168,7 +1203,7 @@ pub fn invoke_until_result<P: mono_proto_engine::RetryPolicy>(
                     } else {
                         return Err(MtprotoError::Message(rpc_timeout_message(
                             received,
-                            &transport.input,
+                            transport.input.as_slice(),
                             needed,
                             available,
                         )));
@@ -1177,7 +1212,7 @@ pub fn invoke_until_result<P: mono_proto_engine::RetryPolicy>(
                 Err(_) => {
                     return Err(MtprotoError::Message(rpc_timeout_message(
                         received,
-                        &transport.input,
+                        transport.input.as_slice(),
                         0,
                         transport.input.len(),
                     )));
@@ -1246,7 +1281,8 @@ pub fn invoke_until_result<P: mono_proto_engine::RetryPolicy>(
             }
             Err(err) => return Err(err),
         };
-        let packet = trim_padded_mtproto_packet(&packet);
+        let first_observed_at = packet.first_observed_at;
+        let packet = trim_padded_mtproto_packet(&packet.payload);
         let inbound = engine
             .open_inbound(packet, clock, true, 1024 * 1024)
             .map_err(|e| MtprotoError::Message(e.to_string()))?;
@@ -1289,7 +1325,7 @@ pub fn invoke_until_result<P: mono_proto_engine::RetryPolicy>(
                     }
                 }
                 InboundEvent::SaltUpdated { body } => {
-                    apply_new_session_salt(&mut engine.session, &body)?;
+                    apply_transport_salt(&mut engine.session, transport, &body)?;
                 }
                 InboundEvent::RetryableFailure { message_id } => {
                     replay_updates_rejection(
@@ -1346,7 +1382,9 @@ pub fn invoke_until_result<P: mono_proto_engine::RetryPolicy>(
                         ping_inflight = None;
                     }
                 }
-                InboundEvent::Updates(body) => queue_update(transport, body)?,
+                InboundEvent::Updates { body, copied } => {
+                    queue_authenticated_update(transport, body, copied, first_observed_at)?;
+                }
                 InboundEvent::AnswerAvailable { answer_msg_id } => {
                     recover_detailed_answer(engine, transport, answer_msg_id, clock)?;
                 }

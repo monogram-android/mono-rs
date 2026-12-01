@@ -29,10 +29,17 @@ pub(super) fn run(check: bool, selected_layer: Option<u32>) -> Result<(), String
         .map_err(|error| error.to_string())?;
 
     if let Some(layer) = selected_layer
-        && !manifest.layers.iter().any(|entry| entry.layer == layer) {
-        return Err(format!("layer {layer} is not pinned in the schema manifest"));
+        && !manifest.layers.iter().any(|entry| entry.layer == layer)
+    {
+        return Err(format!(
+            "layer {layer} is not pinned in the schema manifest"
+        ));
     }
-    for layer in manifest.layers.iter().filter(|entry| selected_layer.is_none_or(|layer| entry.layer == layer)) {
+    for layer in manifest
+        .layers
+        .iter()
+        .filter(|entry| selected_layer.is_none_or(|layer| entry.layer == layer))
+    {
         let bytes = download(&client, layer)?;
         let schema = parse(
             std::str::from_utf8(&bytes)

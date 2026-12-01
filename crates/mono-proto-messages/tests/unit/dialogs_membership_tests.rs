@@ -39,6 +39,244 @@ fn group(id: i64, left: bool, deactivated: bool) -> TlChat {
 }
 
 #[test]
+fn history_retention_requires_matching_policy_and_plain_text() {
+    use mono_proto::latest::api::{MessagesMessages, MessagesMessagesConstructor};
+    for (peer, protected, ttl, expected) in [
+        (3, false, None, Some(true)),
+        (3, true, None, Some(false)),
+        (4, false, None, None),
+        (4, false, Some(0), Some(false)),
+    ] {
+        let mut chat = group(peer, false, false);
+        let TlChat::Chat(c) = &mut chat else {
+            unreachable!()
+        };
+        c.noforwards = flag(protected);
+        let mut message = super::header_tests::text_message(5, 1);
+        let Message::Message(m) = &mut message else {
+            unreachable!()
+        };
+        m.ttl_period = ttl;
+        let response = MessagesMessages::MessagesMessages(MessagesMessagesConstructor {
+            messages: boxed_vec(vec![message]),
+            chats: boxed_vec(vec![chat]),
+            users: boxed_vec(vec![]),
+            topics: boxed_vec(vec![]),
+        });
+        let page = super::history::history_page_from_response(
+            response,
+            &mut HashMap::new(),
+            &mut Default::default(),
+        )
+        .unwrap();
+        let dto = &page.messages[0];
+        assert_eq!(dto.safe_to_retain, expected);
+        let mut legacy = serde_json::to_value(dto).unwrap();
+        legacy.as_object_mut().unwrap().remove("safe_to_retain");
+        assert_eq!(
+            serde_json::from_value::<crate::MessageDto>(legacy)
+                .unwrap()
+                .safe_to_retain,
+            None
+        );
+    }
+    // Private dialogs (chat_id > 0) and messages with entities/replies/media are also retainable
+    // unless marked noforwards, ttl, or restricted.
+    {
+        let mut message = super::header_tests::text_message(6, 1);
+        let Message::Message(m) = &mut message else {
+            unreachable!()
+        };
+        m.peer_id = Box::new(Peer::PeerUser(
+            mono_proto::latest::api::PeerUserConstructor { user_id: 99 },
+        ));
+        let user = User::User(mono_proto::latest::api::UserConstructor {
+            flags: 0,
+            flags2: 0,
+            self_: None,
+            contact: None,
+            mutual_contact: None,
+            deleted: None,
+            bot: None,
+            bot_chat_history: None,
+            bot_nochats: None,
+            verified: None,
+            restricted: None,
+            min: None,
+            bot_inline_geo: None,
+            support: None,
+            scam: None,
+            apply_min_photo: None,
+            fake: None,
+            bot_attach_menu: None,
+            premium: None,
+            attach_menu_enabled: None,
+            bot_can_edit: None,
+            close_friend: None,
+            stories_hidden: None,
+            stories_unavailable: None,
+            contact_require_premium: None,
+            bot_business: None,
+            bot_has_main_app: None,
+            bot_forum_view: None,
+            bot_forum_can_manage_topics: None,
+            bot_can_manage_bots: None,
+            bot_guestchat: None,
+            bot_guard: None,
+            bot_forum_sidebar: None,
+            id: 99,
+            access_hash: Some(42),
+            first_name: Some("Alice".into()),
+            last_name: None,
+            username: None,
+            phone: None,
+            photo: None,
+            status: None,
+            bot_info_version: None,
+            restriction_reason: None,
+            bot_inline_placeholder: None,
+            lang_code: None,
+            emoji_status: None,
+            usernames: None,
+            stories_max_id: None,
+            color: None,
+            profile_color: None,
+            bot_active_users: None,
+            bot_verification_icon: None,
+            send_paid_messages_stars: None,
+            linked_community_id: None,
+        });
+        let response = MessagesMessages::MessagesMessages(MessagesMessagesConstructor {
+            messages: boxed_vec(vec![message]),
+            chats: boxed_vec(vec![]),
+            users: boxed_vec(vec![user]),
+            topics: boxed_vec(vec![]),
+        });
+        let page = super::history::history_page_from_response(
+            response,
+            &mut HashMap::new(),
+            &mut Default::default(),
+        )
+        .unwrap();
+        assert_eq!(page.messages[0].safe_to_retain, Some(true));
+    }
+}
+
+#[test]
+fn exact_tgs_requires_fresh_peer_policy_and_document_identity() {
+    use mono_proto::latest::api::*;
+    let revision = TgsRevision {
+        document_id: 7,
+        message_revision: 20,
+        byte_size: 128,
+    };
+    for case in [
+        "eligible",
+        "protected",
+        "missing peer",
+        "wrong peer",
+        "left",
+        "spoiler",
+        "ttl",
+        "edited",
+        "wrong document",
+        "wrong size",
+        "webm",
+        "duplicate",
+    ] {
+        let mut message = super::header_tests::text_message(5, 1);
+        let Message::Message(m) = &mut message else {
+            unreachable!()
+        };
+        m.date = 20;
+        m.edit_date = (case == "edited").then_some(30);
+        m.media = Some(Box::new(MessageMedia::MessageMediaDocument(
+            MessageMediaDocumentConstructor {
+                flags: 0,
+                nopremium: None,
+                spoiler: flag(case == "spoiler"),
+                video: None,
+                round: None,
+                voice: None,
+                document: Some(Box::new(Document::Document(DocumentConstructor {
+                    flags: 0,
+                    id: if case == "wrong document" { 8 } else { 7 },
+                    access_hash: 11,
+                    file_reference: vec![13],
+                    date: 20,
+                    mime_type: if case == "webm" {
+                        "video/webm"
+                    } else {
+                        "application/x-tgsticker"
+                    }
+                    .into(),
+                    size: if case == "wrong size" { 129 } else { 128 },
+                    thumbs: None,
+                    video_thumbs: None,
+                    dc_id: 2,
+                    attributes: boxed_vec(vec![
+                        DocumentAttribute::DocumentAttributeSticker(
+                            DocumentAttributeStickerConstructor {
+                                flags: 0,
+                                mask: None,
+                                alt: String::new(),
+                                stickerset: Box::new(InputStickerSet::InputStickerSetEmpty(
+                                    InputStickerSetEmptyConstructor {},
+                                )),
+                                mask_coords: None,
+                            },
+                        ),
+                        DocumentAttribute::DocumentAttributeAnimated(
+                            DocumentAttributeAnimatedConstructor {},
+                        ),
+                    ]),
+                }))),
+                alt_documents: None,
+                video_cover: None,
+                video_timestamp: None,
+                ttl_seconds: (case == "ttl").then_some(10),
+            },
+        )));
+        let mut chat = group(
+            if case == "wrong peer" { 4 } else { 3 },
+            case == "left",
+            false,
+        );
+        let TlChat::Chat(c) = &mut chat else {
+            unreachable!()
+        };
+        c.noforwards = flag(case == "protected");
+        let response = MessagesMessages::MessagesMessages(MessagesMessagesConstructor {
+            messages: boxed_vec(if case == "duplicate" {
+                vec![message.clone(), message]
+            } else {
+                vec![message]
+            }),
+            chats: boxed_vec(if case == "missing peer" {
+                vec![]
+            } else {
+                vec![chat]
+            }),
+            users: boxed_vec(vec![]),
+            topics: boxed_vec(vec![]),
+        });
+        let actual = super::history::exact_tgs_from_response(response, -3, 1, revision).unwrap();
+        assert_eq!(actual.is_some(), case == "eligible", "{case}");
+        if let Some(crate::media_location::MediaLocation::Document {
+            id,
+            dc_id,
+            file_reference,
+            thumb_size,
+            ..
+        }) = actual
+        {
+            assert_eq!((id, dc_id, file_reference), (7, 2, vec![13]));
+            assert!(thumb_size.is_empty());
+        }
+    }
+}
+
+#[test]
 fn joined_group_is_not_left() {
     let (id, meta) = chat_meta_from_tl(&basic_group(false, false)).expect("meta");
     assert_eq!(id, 11);
@@ -253,6 +491,12 @@ fn first_dialogs_page_requires_pinned_dialogs_after_get_dialogs_succeeds() {
         .expect("legacy list keeps regular dialogs");
     assert_eq!(fallback.chats.len(), 1);
     assert_eq!(fallback.chats[0].id, -11);
+    let deferred =
+        get_dialogs::finish_dialogs_page(page.clone(), first, PinnedDialogs::Deferred, || {
+            panic!("ordinary startup head must not request pins")
+        })
+        .expect("startup list publishes ordinary dialogs");
+    assert_eq!(deferred.chats[0].id, -11);
     let error =
         get_dialogs::finish_dialogs_page(page.clone(), first, PinnedDialogs::Required, || {
             Err(crate::MtprotoError::Message(
@@ -282,6 +526,44 @@ fn first_dialogs_page_requires_pinned_dialogs_after_get_dialogs_succeeds() {
         .map(|chat| (chat.id, chat.pinned))
         .collect();
     assert_eq!(rows, [(-12, true), (-11, false)]);
+}
+
+#[test]
+fn dialog_keeps_the_server_draft_text_peer_and_revision() {
+    use mono_proto::latest::api::{DraftMessage, DraftMessageConstructor};
+
+    let mut dialog = chat_dialog(11);
+    let Dialog::Dialog(fields) = &mut dialog else {
+        unreachable!()
+    };
+    fields.draft = Some(Box::new(DraftMessage::DraftMessage(
+        DraftMessageConstructor {
+            flags: 0,
+            no_webpage: None,
+            invert_media: None,
+            reply_to: None,
+            message: "first line\n  second line".into(),
+            entities: None,
+            media: None,
+            date: 90,
+            effect: None,
+            suggested_post: None,
+            rich_message: None,
+        },
+    )));
+    let out = map_peer_dialogs(
+        &mut HashMap::new(),
+        &mut crate::media::MediaIndex::default(),
+        &mut HashMap::new(),
+        boxed_vec(vec![dialog]),
+        boxed_vec(vec![]),
+        boxed_vec(vec![group(11, false, false)]),
+        boxed_vec(vec![]),
+    );
+    let draft = out[0].cloud_draft.as_ref().expect("server draft on dialog");
+    assert_eq!((draft.chat_id, draft.thread_id, draft.date), (-11, 0, 90));
+    assert_eq!(draft.text, "first line\n  second line");
+    assert!(!draft.has_unsupported_content);
 }
 
 #[test]
@@ -323,4 +605,179 @@ fn unknown_peer_dialogs_are_dropped() {
         boxed_vec(Vec::<User>::new()),
     );
     assert!(out.is_empty());
+}
+
+fn photo_policy_channel(protected: bool) -> TlChat {
+    use mono_proto::latest::api::ChannelConstructor;
+    TlChat::Channel(ChannelConstructor {
+        flags: 0,
+        creator: None,
+        left: None,
+        broadcast: None,
+        verified: None,
+        megagroup: None,
+        restricted: None,
+        signatures: None,
+        min: None,
+        scam: None,
+        has_link: None,
+        has_geo: None,
+        slowmode_enabled: None,
+        call_active: None,
+        call_not_empty: None,
+        fake: None,
+        gigagroup: None,
+        noforwards: flag(protected),
+        join_to_send: None,
+        join_request: None,
+        forum: None,
+        flags2: 0,
+        stories_hidden: None,
+        stories_hidden_min: None,
+        stories_unavailable: None,
+        signature_profiles: None,
+        autotranslation: None,
+        broadcast_messages_allowed: None,
+        monoforum: None,
+        forum_tabs: None,
+        in_news: None,
+        forum_sidebar: None,
+        id: 3,
+        access_hash: None,
+        title: String::new(),
+        username: None,
+        photo: Box::new(ChatPhoto::ChatPhotoEmpty(ChatPhotoEmptyConstructor {})),
+        date: 0,
+        restriction_reason: None,
+        admin_rights: None,
+        banned_rights: None,
+        default_banned_rights: None,
+        participants_count: None,
+        usernames: None,
+        stories_max_id: None,
+        color: None,
+        profile_color: None,
+        emoji_status: None,
+        level: None,
+        subscription_until_date: None,
+        bot_verification_icon: None,
+        send_paid_messages_stars: None,
+        linked_monoforum_id: None,
+        linked_community_id: None,
+        pinned_msg_id: None,
+    })
+}
+
+#[test]
+fn history_photo_save_requires_ordinary_photo_and_known_unrestricted_channel() {
+    use mono_proto::latest::api::*;
+    for case in [
+        "ordinary",
+        "unknown",
+        "protected",
+        "noforwards",
+        "ttl_period",
+        "ttl_seconds",
+        "spoiler",
+        "missing_photo",
+        "minimal",
+        "forbidden",
+        "text",
+    ] {
+        let mut message = super::header_tests::text_message(5, 1);
+        let Message::Message(m) = &mut message else {
+            unreachable!()
+        };
+        m.peer_id = Box::new(Peer::PeerChannel(PeerChannelConstructor { channel_id: 3 }));
+        m.noforwards = flag(case == "noforwards");
+        m.ttl_period = (case == "ttl_period").then_some(10);
+        if case != "text" {
+            m.media = Some(Box::new(MessageMedia::MessageMediaPhoto(
+                MessageMediaPhotoConstructor {
+                    flags: 0,
+                    spoiler: flag(case == "spoiler"),
+                    ttl_seconds: (case == "ttl_seconds").then_some(10),
+                    live_photo: None,
+                    video: None,
+                    photo: (case != "missing_photo").then(|| {
+                        Box::new(Photo::Photo(PhotoConstructor {
+                            flags: 0,
+                            has_stickers: None,
+                            id: 12,
+                            access_hash: 34,
+                            file_reference: vec![1],
+                            date: 1,
+                            sizes: boxed_vec(vec![PhotoSize::PhotoSize(PhotoSizeConstructor {
+                                type_: "x".into(),
+                                w: 32,
+                                h: 32,
+                                size: 123,
+                            })]),
+                            video_sizes: None,
+                            dc_id: 2,
+                        }))
+                    }),
+                },
+            )));
+        }
+        let chats = (case != "unknown")
+            .then(|| {
+                let mut chat = photo_policy_channel(case == "protected");
+                if let TlChat::Channel(c) = &mut chat {
+                    c.min = flag(case == "minimal");
+                    if case == "forbidden" {
+                        return TlChat::ChannelForbidden(ChannelForbiddenConstructor {
+                            flags: 0,
+                            broadcast: None,
+                            megagroup: None,
+                            monoforum: None,
+                            id: c.id,
+                            access_hash: 99,
+                            title: String::new(),
+                            until_date: None,
+                        });
+                    }
+                }
+                chat
+            })
+            .into_iter()
+            .collect();
+        let response = MessagesMessages::MessagesMessages(MessagesMessagesConstructor {
+            messages: boxed_vec(vec![message]),
+            chats: boxed_vec(chats),
+            users: boxed_vec(vec![]),
+            topics: boxed_vec(vec![]),
+        });
+        let chat_id = crate::peers::chat_id_for_channel(3);
+        let lookup = |peer, ty| {
+            super::history::exact_photo_from_response(response.clone(), peer, 1, 12, ty).unwrap()
+        };
+        assert_eq!(
+            lookup(chat_id, "x").map(|p| p.file_size),
+            (case == "ordinary").then_some(123),
+            "{case}"
+        );
+        assert!(lookup(crate::peers::chat_id_for_channel(4), "x").is_none());
+        assert!(lookup(chat_id, "m").is_none());
+        let page = super::history::history_page_from_response(
+            response,
+            &mut HashMap::new(),
+            &mut Default::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            page.messages[0].photo_candidate.as_ref().map(|p| (
+                p.photo_id,
+                p.thumb_size.as_str(),
+                p.file_size
+            )),
+            (case == "ordinary").then_some((12, "x", 123)),
+            "{case}"
+        );
+        assert_eq!(
+            page.messages[0].photo_save_eligible,
+            (case == "ordinary").then_some(true),
+            "{case}"
+        );
+    }
 }

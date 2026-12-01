@@ -15,6 +15,9 @@ pub fn message_from_updates(
         Updates::Updates(u) => first_new_message(&u.updates, media_index),
         Updates::UpdatesCombined(u) => first_new_message(&u.updates, media_index),
         Updates::UpdateShortSentMessage(s) => Some(MessageDto {
+            safe_to_retain: None,
+            photo_candidate: None,
+            photo_save_eligible: None,
             media_preview_restricted: None,
             chat_id,
             id: s.id,
@@ -22,6 +25,7 @@ pub fn message_from_updates(
             text: Some(text.to_string()),
             date: i64::from(s.date),
             edit_date: None,
+            hidden_edit_date: None,
             outgoing: true,
             media_kind: None,
             media_cache_key: None,
@@ -31,6 +35,8 @@ pub fn message_from_updates(
             media_height: None,
             reply_quote: None,
             reply_quote_entities_json: None,
+            reply_quote_source: None,
+            reply_target: None,
             entities_json: None,
             noforwards: false,
             reply_to_msg_id: None,
@@ -51,13 +57,19 @@ pub fn message_from_updates(
             reply_markup_json: None,
             forum_topic: false,
             sender_photo_cache_key: None,
-
             summary_from_language: None,
+            ..Default::default()
         }),
         Updates::UpdateShortMessage(m) => {
-            let (reply_to_msg_id, reply_to_top_id, reply_quote, reply_quote_entities_json, _) =
-                crate::dialogs::reply_meta(m.reply_to.as_deref());
+            let wire_chat_id = crate::peers::chat_id_for_user(m.user_id);
+            let mut reply = crate::dialogs::mapped_reply_meta(m.reply_to.as_deref(), wire_chat_id);
+            if chat_id != wire_chat_id {
+                reply.local_id = None;
+            }
             Some(MessageDto {
+                safe_to_retain: None,
+                photo_candidate: None,
+                photo_save_eligible: None,
                 media_preview_restricted: None,
                 chat_id,
                 id: m.id,
@@ -65,6 +77,7 @@ pub fn message_from_updates(
                 text: Some(m.message.clone()),
                 date: i64::from(m.date),
                 edit_date: None,
+                hidden_edit_date: None,
                 outgoing: m.out.is_some(),
                 media_kind: None,
                 media_cache_key: None,
@@ -72,12 +85,14 @@ pub fn message_from_updates(
                 media_duration: None,
                 media_width: None,
                 media_height: None,
-                reply_quote,
-                reply_quote_entities_json,
+                reply_quote: reply.quote,
+                reply_quote_entities_json: reply.entities_json,
+                reply_quote_source: reply.quote_source,
+                reply_target: reply.target,
                 entities_json: None,
                 noforwards: false,
-                reply_to_msg_id,
-                reply_to_top_id,
+                reply_to_msg_id: reply.local_id,
+                reply_to_top_id: reply.top_id,
                 fwd_from: crate::dialogs::fwd_from_label(
                     m.fwd_from.as_deref(),
                     &crate::HashMap::new(),
@@ -101,14 +116,20 @@ pub fn message_from_updates(
                 reply_markup_json: None,
                 forum_topic: false,
                 sender_photo_cache_key: None,
-
                 summary_from_language: None,
+                ..Default::default()
             })
         }
         Updates::UpdateShortChatMessage(m) => {
-            let (reply_to_msg_id, reply_to_top_id, reply_quote, reply_quote_entities_json, _) =
-                crate::dialogs::reply_meta(m.reply_to.as_deref());
+            let wire_chat_id = crate::peers::chat_id_for_chat(m.chat_id);
+            let mut reply = crate::dialogs::mapped_reply_meta(m.reply_to.as_deref(), wire_chat_id);
+            if chat_id != wire_chat_id {
+                reply.local_id = None;
+            }
             Some(MessageDto {
+                safe_to_retain: None,
+                photo_candidate: None,
+                photo_save_eligible: None,
                 media_preview_restricted: None,
                 chat_id,
                 id: m.id,
@@ -116,6 +137,7 @@ pub fn message_from_updates(
                 text: Some(m.message.clone()),
                 date: i64::from(m.date),
                 edit_date: None,
+                hidden_edit_date: None,
                 outgoing: m.out.is_some(),
                 media_kind: None,
                 media_cache_key: None,
@@ -123,12 +145,14 @@ pub fn message_from_updates(
                 media_duration: None,
                 media_width: None,
                 media_height: None,
-                reply_quote,
-                reply_quote_entities_json,
+                reply_quote: reply.quote,
+                reply_quote_entities_json: reply.entities_json,
+                reply_quote_source: reply.quote_source,
+                reply_target: reply.target,
                 entities_json: None,
                 noforwards: false,
-                reply_to_msg_id,
-                reply_to_top_id,
+                reply_to_msg_id: reply.local_id,
+                reply_to_top_id: reply.top_id,
                 fwd_from: crate::dialogs::fwd_from_label(
                     m.fwd_from.as_deref(),
                     &crate::HashMap::new(),
@@ -152,13 +176,16 @@ pub fn message_from_updates(
                 reply_markup_json: None,
                 forum_topic: false,
                 sender_photo_cache_key: None,
-
                 summary_from_language: None,
+                ..Default::default()
             })
         }
         _ => None,
     }
     .unwrap_or(MessageDto {
+        safe_to_retain: None,
+        photo_candidate: None,
+        photo_save_eligible: None,
         media_preview_restricted: None,
         chat_id,
         id: 0,
@@ -166,6 +193,7 @@ pub fn message_from_updates(
         text: Some(text.to_string()),
         date: 0,
         edit_date: None,
+        hidden_edit_date: None,
         outgoing: true,
         media_kind: None,
         media_cache_key: None,
@@ -175,6 +203,8 @@ pub fn message_from_updates(
         media_height: None,
         reply_quote: None,
         reply_quote_entities_json: None,
+        reply_quote_source: None,
+        reply_target: None,
         entities_json: None,
         noforwards: false,
         reply_to_msg_id: None,
@@ -195,8 +225,8 @@ pub fn message_from_updates(
         reply_markup_json: None,
         forum_topic: false,
         sender_photo_cache_key: None,
-
         summary_from_language: None,
+        ..Default::default()
     })
 }
 

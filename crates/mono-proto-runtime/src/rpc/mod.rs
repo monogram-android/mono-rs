@@ -22,7 +22,7 @@ pub use inbound::{
 pub use inbound::{gzip_if_smaller, ungzip_if_needed};
 pub use invoke::invoke_raw;
 pub use live::queue_rpc_updates;
-pub use live::{LiveTransport, drop_live_transport, with_live_transport};
+pub use live::{LiveTransport, drop_live_transport, set_update_catch_up, with_live_transport};
 
 pub fn enqueue_response(
     dc_id: i32,
@@ -38,7 +38,7 @@ pub use timeout::with_rpc_timeout_secs;
 
 pub use invoke::{
     flush_pending_acks, invoke_batch_raw_with_retry, invoke_batch_raw_with_retry_streaming,
-    invoke_raw_with_retry_factory, ping_existing_rtt, receive_updates,
+    invoke_raw_with_retry_factory, ping_existing_rtt, receive_update_packets, receive_updates,
 };
 pub use main_policy::ACK_DELAY;
 pub use timeout::trim_padded_mtproto_packet;
@@ -70,6 +70,8 @@ use mono_proto_transport::{Framing, PaddedIntermediate};
 #[cfg(test)]
 use std::io::Read;
 
+#[cfg(any(test, feature = "test-support"))]
+pub use dc::with_dc_endpoints_override;
 #[cfg(test)]
 pub use dc::{extra_reconnect_same_host, reconnect_backoff, reconnect_delay, rotated_same_ip};
 #[cfg(any(test, feature = "test-support"))]
@@ -90,10 +92,10 @@ pub use inbound::{
 pub use invoke::{RawMethod, RpcRetryPolicy, may_reconnect_request};
 #[cfg(test)]
 pub use live::{live_stack_depth, live_top_occupied};
+pub use supervisor::is_transport_error;
 #[cfg(test)]
 pub use supervisor::{
-    ConnectionState, ConnectionSupervisor, FailureClass, failure_class, is_transport_error,
-    is_waitable_io,
+    ConnectionState, ConnectionSupervisor, FailureClass, failure_class, is_waitable_io,
 };
 #[cfg(test)]
 pub use timeout::{

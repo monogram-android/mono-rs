@@ -6,19 +6,26 @@ fn entry(value: u8) -> MediaRef {
         file_size: None,
         kind: "photo".into(),
         cache_key: format!("snapshot:{value}"),
-        location: MediaLocation::Inline { bytes: vec![value; 4096], extension: "jpg".into() },
+        location: MediaLocation::Inline {
+            bytes: vec![value; 4096],
+            extension: "jpg".into(),
+        },
         thumb_cache_key: None,
         thumb_location: None,
         display_cache_key: None,
         display_location: None,
         sticker_set_id: None,
         sticker_set_access_hash: None,
-        source_url: None, refresh_source: None, webpage_id: None,
+        source_url: None,
+        refresh_source: None,
+        webpage_id: None,
     }
 }
 
 fn fixture() -> MediaIndex {
-    (1..=5).map(|id| ((id, id as i32), entry(id as u8))).collect()
+    (1..=5)
+        .map(|id| ((id, id as i32), entry(id as u8)))
+        .collect()
 }
 
 #[test]
@@ -39,7 +46,10 @@ fn cloned_media_snapshots_share_storage_until_mutated() {
     }
     assert!(original.values().all(|value| value.file_size.is_none()));
     assert!(copy.values().all(|value| value.file_size == Some(12)));
-    assert_eq!(copy.keys().copied().collect::<Vec<_>>(), original.keys().copied().collect::<Vec<_>>());
+    assert_eq!(
+        copy.keys().copied().collect::<Vec<_>>(),
+        original.keys().copied().collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -54,7 +64,11 @@ fn unchanged_media_lane_keeps_concurrent_updates_without_detaching_live_storage(
     current.shift_remove(&(2, 2));
     current.insert((6, 6), entry(96));
     let live_snapshot = current.clone();
-    assert!(!merge_changed_entries(&mut current, &before, before.clone()));
+    assert!(!merge_changed_entries(
+        &mut current,
+        &before,
+        before.clone()
+    ));
     assert!(current.shares_storage_with(&live_snapshot));
     assert_eq!(current, live_snapshot);
 }
@@ -73,11 +87,23 @@ fn detached_media_lane_matches_three_way_map_merge_and_global_order() {
     incoming.shift_remove(&(5, 5));
     incoming.insert((7, 7), entry(87));
 
-    let plain = |index: &MediaIndex| index.iter().map(|(key, value)| (*key, value.clone())).collect::<IndexMap<_, _>>();
+    let plain = |index: &MediaIndex| {
+        index
+            .iter()
+            .map(|(key, value)| (*key, value.clone()))
+            .collect::<IndexMap<_, _>>()
+    };
     let mut expected = plain(&current);
-    assert!(merge_changed_entries(&mut expected, &plain(&before), plain(&incoming)));
+    assert!(merge_changed_entries(
+        &mut expected,
+        &plain(&before),
+        plain(&incoming)
+    ));
     assert!(merge_changed_entries(&mut current, &before, incoming));
-    assert_eq!(current.iter().collect::<Vec<_>>(), expected.iter().collect::<Vec<_>>());
+    assert_eq!(
+        current.iter().collect::<Vec<_>>(),
+        expected.iter().collect::<Vec<_>>()
+    );
     assert_eq!(current.get(&(1, 1)).unwrap(), &entry(91));
     assert_eq!(current.get(&(2, 2)).unwrap(), &entry(92));
     assert_eq!(current.get(&(3, 3)).unwrap(), &entry(83));
@@ -95,12 +121,21 @@ fn shared_media_snapshot_persists_with_identical_payload_and_order() {
     let (stored, order) = media_and_order_from_index(&snapshot);
     assert!(original.shares_storage_with(&snapshot));
     let restored = media_to_index(&stored, &order);
-    assert_eq!(original.iter().collect::<Vec<_>>(), restored.iter().collect::<Vec<_>>());
-    let expected: Vec<_> = original.iter().map(|(key, value)| (*key, value.clone())).collect();
+    assert_eq!(
+        original.iter().collect::<Vec<_>>(),
+        restored.iter().collect::<Vec<_>>()
+    );
+    let expected: Vec<_> = original
+        .iter()
+        .map(|(key, value)| (*key, value.clone()))
+        .collect();
     assert_eq!(snapshot.into_iter().collect::<Vec<_>>(), expected);
     assert_eq!(original.len(), 5);
     let owned: IndexMap<_, _> = original.clone().into();
-    assert_eq!(original.iter().collect::<Vec<_>>(), owned.iter().collect::<Vec<_>>());
+    assert_eq!(
+        original.iter().collect::<Vec<_>>(),
+        owned.iter().collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -113,8 +148,14 @@ fn mutable_iteration_detaches_a_shared_snapshot_before_its_first_write() {
     }
     assert!(!copy.shares_storage_with(&original));
     assert_eq!(original, fixture());
-    assert_eq!(copy.keys().collect::<Vec<_>>(), original.keys().collect::<Vec<_>>());
-    assert!(copy.values().all(|value| value.cache_key.ends_with(":changed")));
+    assert_eq!(
+        copy.keys().collect::<Vec<_>>(),
+        original.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        copy.values()
+            .all(|value| value.cache_key.ends_with(":changed"))
+    );
 }
 
 #[test]
@@ -129,7 +170,10 @@ fn semantically_unchanged_detached_lane_preserves_current_values_and_order() {
     current.insert((6, 6), entry(96));
     let expected = current.clone();
     assert!(!merge_changed_entries(&mut current, &before, incoming));
-    assert_eq!(current.iter().collect::<Vec<_>>(), expected.iter().collect::<Vec<_>>());
+    assert_eq!(
+        current.iter().collect::<Vec<_>>(),
+        expected.iter().collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -145,5 +189,8 @@ fn dirty_lane_cannot_restore_a_live_deletion_or_overwrite_a_concurrent_insert() 
     assert!(!merge_changed_entries(&mut current, &before, incoming));
     assert!(!current.contains_key(&(1, 1)));
     assert_eq!(current.get(&(6, 6)), Some(&entry(96)));
-    assert_eq!(current.iter().collect::<Vec<_>>(), expected.iter().collect::<Vec<_>>());
+    assert_eq!(
+        current.iter().collect::<Vec<_>>(),
+        expected.iter().collect::<Vec<_>>()
+    );
 }

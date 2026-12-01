@@ -1,4 +1,5 @@
 use super::*;
+use mono_proto::codec::{Decoder, Encoder, Limits, TlDecode, TlEncode};
 use mono_proto::latest::api::*;
 
 fn rows(messages: Vec<Message>) -> Vector<Box<Message>> {
@@ -78,5 +79,108 @@ fn lookup_rejects_local_ids_before_resolving_peers_or_connecting() {
             matches!(get_message(&mut snapshot, 1, &HashMap::default(), &mut MediaIndex::default(), -3, id),
             Err(MtprotoError::Message(ref value)) if value == "message id required")
         );
+    }
+}
+
+#[test]
+fn exact_note_receipts_require_unread_incoming_playable_media() {
+    fn vector<T>(items: Vec<T>) -> Box<Vector<T>> {
+        Box::new(Vector::Vector(VectorConstructor {
+            field_0: items.len() as u32,
+            field_1: items,
+        }))
+    }
+
+    fn note(unread: bool, outgoing: bool, voice: bool, spoiler: bool) -> Message {
+        let mut encoder = Encoder::new();
+        for value in [0u32, 0, 37] {
+            value.encode(&mut encoder).unwrap();
+        }
+        Peer::PeerUser(PeerUserConstructor { user_id: 7 })
+            .encode(&mut encoder)
+            .unwrap();
+        100i32.encode(&mut encoder).unwrap();
+        String::new().encode(&mut encoder).unwrap();
+        let bytes = encoder.into_bytes();
+        let mut decoder = Decoder::new(&bytes, Limits::default()).unwrap();
+        let mut message = MessageConstructor::decode(&mut decoder).unwrap();
+        decoder.finish().unwrap();
+        let present = || Box::new(True::True(TrueConstructor {}));
+        message.media_unread = unread.then(present);
+        message.out = outgoing.then(present);
+        message.media = Some(Box::new(MessageMedia::MessageMediaDocument(
+            MessageMediaDocumentConstructor {
+                flags: 0,
+                nopremium: None,
+                spoiler: spoiler.then(present),
+                video: None,
+                round: None,
+                voice: voice.then(present),
+                document: Some(Box::new(Document::Document(DocumentConstructor {
+                    flags: 0,
+                    id: 777,
+                    access_hash: 888,
+                    file_reference: vec![9],
+                    date: 100,
+                    mime_type: "audio/ogg".into(),
+                    size: 1024,
+                    thumbs: None,
+                    video_thumbs: None,
+                    dc_id: 2,
+                    attributes: vector(vec![Box::new(DocumentAttribute::DocumentAttributeAudio(
+                        DocumentAttributeAudioConstructor {
+                            flags: 0,
+                            voice: voice.then(present),
+                            duration: 1,
+                            title: None,
+                            performer: None,
+                            waveform: None,
+                        },
+                    ))]),
+                }))),
+                alt_documents: None,
+                video_cover: None,
+                video_timestamp: None,
+                ttl_seconds: None,
+            },
+        )));
+        Message::Message(message)
+    }
+
+    fn page(messages: Vec<Message>) -> MessagesMessages {
+        let mut encoder = Encoder::new();
+        UserConstructor::ACCESS_HASH_FLAG
+            .encode(&mut encoder)
+            .unwrap();
+        0u32.encode(&mut encoder).unwrap();
+        7i64.encode(&mut encoder).unwrap();
+        8i64.encode(&mut encoder).unwrap();
+        let bytes = encoder.into_bytes();
+        let mut decoder = Decoder::new(&bytes, Limits::default()).unwrap();
+        let user = UserConstructor::decode(&mut decoder).unwrap();
+        decoder.finish().unwrap();
+        MessagesMessages::MessagesMessages(MessagesMessagesConstructor {
+            messages: Box::new(rows(messages)),
+            topics: vector(Vec::new()),
+            chats: vector(Vec::new()),
+            users: vector(vec![Box::new(User::User(user))]),
+        })
+    }
+
+    let voice = note(true, false, true, false);
+    let eligible = unread_note_from_response(page(vec![voice.clone()]), 7, 37)
+        .unwrap()
+        .unwrap();
+    assert_eq!(eligible.media_kind.as_deref(), Some("voice"));
+    for rejected in [
+        unread_note_from_response(page(vec![voice.clone()]), 8, 37),
+        unread_note_from_response(page(vec![voice.clone()]), 7, 38),
+        unread_note_from_response(page(vec![voice.clone(), voice]), 7, 37),
+        unread_note_from_response(page(vec![note(false, false, true, false)]), 7, 37),
+        unread_note_from_response(page(vec![note(true, true, true, false)]), 7, 37),
+        unread_note_from_response(page(vec![note(true, false, false, false)]), 7, 37),
+        unread_note_from_response(page(vec![note(true, false, true, true)]), 7, 37),
+    ] {
+        assert!(rejected.unwrap().is_none());
     }
 }

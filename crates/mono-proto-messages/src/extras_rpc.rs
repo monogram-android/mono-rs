@@ -10,16 +10,17 @@ use mono_proto::latest::api::{
     Chat as TlChat, Document, DocumentAttribute, HelpAppConfig, HelpGetAppConfigRequest,
     InputDocument, InputDocumentConstructor, InputGeoPoint, InputGeoPointConstructor, InputMedia,
     InputMediaDocumentConstructor, InputMediaGeoLiveConstructor, InputMediaGeoPointConstructor,
-    JsonObjectValue, JsonValue, Message, MessagePeerReaction, MessagePeerVote, MessageReactions, MessagesAppendTodoListRequest, MessagesBotCallbackAnswer,
-    MessagesDiscussionMessage, MessagesGetBotCallbackAnswerRequest,
-    MessagesGetCustomEmojiDocumentsRequest, MessagesGetDiscussionMessageRequest,
-    MessagesGetMessageReactionsListRequest, MessagesGetPollVotesRequest,
-    MessagesGetRecentReactionsRequest, MessagesGetSavedGifsRequest, MessagesGetTopReactionsRequest,
-    MessagesMessageReactionsList, MessagesReactions, MessagesSavedGifs, MessagesSendMediaRequest,
-    MessagesSendReactionRequest, MessagesSendVoteRequest, MessagesToggleTodoCompletedRequest,
-    MessagesVotesList, Reaction, ReactionCustomEmojiConstructor,
-    ReactionEmojiConstructor, TextWithEntities, TextWithEntitiesConstructor, TodoItem,
-    TodoItemConstructor, True, TrueConstructor, Updates, User, Vector, VectorConstructor,
+    JsonObjectValue, JsonValue, Message, MessagePeerReaction, MessagePeerVote, MessageReactions,
+    MessagesAppendTodoListRequest, MessagesBotCallbackAnswer, MessagesDiscussionMessage,
+    MessagesGetBotCallbackAnswerRequest, MessagesGetCustomEmojiDocumentsRequest,
+    MessagesGetDiscussionMessageRequest, MessagesGetMessageReactionsListRequest,
+    MessagesGetPollVotesRequest, MessagesGetRecentReactionsRequest, MessagesGetSavedGifsRequest,
+    MessagesGetTopReactionsRequest, MessagesMessageReactionsList, MessagesReactions,
+    MessagesSavedGifs, MessagesSendMediaRequest, MessagesSendReactionRequest,
+    MessagesSendVoteRequest, MessagesToggleTodoCompletedRequest, MessagesVotesList, Reaction,
+    ReactionCustomEmojiConstructor, ReactionEmojiConstructor, TextWithEntities,
+    TextWithEntitiesConstructor, TodoItem, TodoItemConstructor, True, TrueConstructor, Updates,
+    User, Vector, VectorConstructor,
 };
 use mono_proto_session::Snapshot;
 
@@ -79,11 +80,43 @@ pub fn send_saved_gif(
     reply_to_msg_id: i32,
     top_msg_id: i32,
 ) -> Result<MessageDto, MtprotoError> {
+    send_catalog_document(
+        snapshot,
+        api_id,
+        peers,
+        media_index,
+        chat_id,
+        document_id,
+        reply_to_msg_id,
+        top_msg_id,
+        None,
+        messages::random_id(),
+    )
+}
+
+pub fn send_catalog_document(
+    snapshot: &mut Snapshot,
+    api_id: i32,
+    peers: &HashMap<i64, CachedPeer>,
+    media_index: &mut MediaIndex,
+    chat_id: i64,
+    document_id: i64,
+    reply_to_msg_id: i32,
+    top_msg_id: i32,
+    sticker_set_id: Option<i64>,
+    random_id: i64,
+) -> Result<MessageDto, MtprotoError> {
     let cached = peers::require_usable_peer(peers, chat_id)?;
     let media = media_index
         .get(&(document_id, 0))
+        .filter(|media| match sticker_set_id {
+            Some(set) => media.sticker_set_id == Some(set) && media.kind.starts_with("sticker"),
+            None => media.refresh_source == Some(media::MediaRefreshSource::SavedGifs),
+        })
         .cloned()
-        .ok_or_else(|| MtprotoError::Message("unknown saved gif".into()))?;
+        .ok_or_else(|| {
+            MtprotoError::Message("document is unavailable in the media catalog".into())
+        })?;
     let MediaLocation::Document {
         id,
         access_hash,
@@ -91,7 +124,9 @@ pub fn send_saved_gif(
         ..
     } = media.location
     else {
-        return Err(MtprotoError::Message("saved gif is not a document".into()));
+        return Err(MtprotoError::Message(
+            "catalog item is not a document".into(),
+        ));
     };
     let input = InputMedia::InputMediaDocument(InputMediaDocumentConstructor {
         flags: 0,
@@ -120,7 +155,7 @@ pub fn send_saved_gif(
         reply_to,
         media: Box::new(input),
         message: String::new(),
-        random_id: messages::random_id(),
+        random_id,
         reply_markup: None,
         entities: None,
         schedule_date: None,
@@ -186,8 +221,8 @@ pub fn send_reaction(
             })))
         },
     };
-    let _: Updates = api_invoke::invoke_api(snapshot, api_id, request)?;
-    Ok(())
+    let updates: Updates = api_invoke::invoke_api(snapshot, api_id, request)?;
+    crate::rpc::enqueue_response(snapshot.dc_id, &updates)
 }
 
 pub fn get_discussion_message(
@@ -231,6 +266,7 @@ pub fn get_discussion_message(
         .map(|(chat_id, message_id)| DiscussionDto {
             chat_id,
             message_id,
+            read_inbox_max_id: body.read_inbox_max_id,
         })
         .ok_or_else(|| MtprotoError::Message("no discussion thread".into()))
 }
@@ -630,7 +666,8 @@ pub fn send_poll_vote(
     options: &[Vec<u8>],
 ) -> Result<(), MtprotoError> {
     let request = poll_vote_request(peers, chat_id, message_id, options)?;
-    let _updates: Updates = api_invoke::invoke_api(snapshot, api_id, request)?;
+    let updates: Updates = api_invoke::invoke_api(snapshot, api_id, request)?;
+    let _ = crate::rpc::enqueue_response(snapshot.dc_id, &updates);
     Ok(())
 }
 
@@ -846,9 +883,8 @@ pub fn get_message_reactions_page(
             "unexpected messageReactionsList".into(),
         ));
     };
-    let titles: HashMap<i64, crate::CompactString> = vector_boxed_items(&body.users)
-        .map(user_title)
-        .collect();
+    let titles: HashMap<i64, crate::CompactString> =
+        vector_boxed_items(&body.users).map(user_title).collect();
     let mut peers_out = Vec::new();
     for row in vector_boxed_items(&body.reactions) {
         let MessagePeerReaction::MessagePeerReaction(item) = row else {
@@ -916,9 +952,8 @@ pub fn get_poll_votes_page(
     let MessagesVotesList::MessagesVotesList(body) = response else {
         return Err(MtprotoError::Message("unexpected votesList".into()));
     };
-    let titles: HashMap<i64, crate::CompactString> = vector_boxed_items(&body.users)
-        .map(user_title)
-        .collect();
+    let titles: HashMap<i64, crate::CompactString> =
+        vector_boxed_items(&body.users).map(user_title).collect();
     let mut voters = Vec::new();
     for row in vector_boxed_items(&body.votes) {
         let (peer, date) = match row {

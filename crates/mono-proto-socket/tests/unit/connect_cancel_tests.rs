@@ -37,7 +37,10 @@ fn cancelling_a_timed_connect_reaches_peer_before_transport_drop() {
             connection.stream.read_exact(&mut marker).unwrap();
             assert_eq!(marker, [7]);
             let shutdown = registered.unwrap().shutdown(Shutdown::Both);
-            assert!(shutdown.is_ok(), "trial {trial}: registered socket shutdown {shutdown:?}");
+            assert!(
+                shutdown.is_ok(),
+                "trial {trial}: registered socket shutdown {shutdown:?}"
+            );
             assert_eq!(
                 observed.recv_timeout(Duration::from_secs(2)).unwrap(),
                 0,

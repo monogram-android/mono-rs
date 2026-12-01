@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
 
-use crate::event_types::UpdateEventDto;
+use crate::event_types::{STICKER_CATALOG_CHANGED, UpdateEventDto};
 use crate::updates_state::UpdatesStateDto;
 
 /// Admission closes at either bound; recovery work stays in the journal.
@@ -73,12 +73,15 @@ pub fn is_durable(event: &UpdateEventDto) -> bool {
 
 /// `Ignored` carries a few state mutations encoded in `kind`; the rest are noise.
 fn is_durable_ignored(kind: &str) -> bool {
-    kind == "difference_too_long"
-        || kind
-            .strip_prefix("channel_difference_too_long:")
-            .is_some_and(|id| id.parse::<i64>().is_ok())
+    matches!(
+        kind,
+        "difference_too_long" | "dialog_counters_refresh" | STICKER_CATALOG_CHANGED
+    ) || kind
+        .strip_prefix("channel_difference_too_long:")
+        .is_some_and(|id| id.parse::<i64>().is_ok())
         || [
             "dialog_unread_mark:",
+            "dialog_refresh:",
             "notify_settings:",
             "unread_mentions_delta:",
             "unread_reactions_delta:",

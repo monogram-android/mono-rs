@@ -136,7 +136,7 @@ mod gzip_tests;
 mod future_salt_tests;
 
 pub enum InboundEvent {
-    Updates(Vec<u8>),
+    Updates { body: Vec<u8>, copied: bool },
     RpcResult { req_msg_id: i64, body: Vec<u8> },
     SaltUpdated { body: Vec<u8> },
     RetryableFailure { message_id: i64 },
@@ -247,14 +247,18 @@ pub fn parse_authenticated_inner(
             return Err(invalid());
         }
         if should_process_inbound(disposition) {
-            events.extend(parse_authenticated_inner(
+            let mut child = parse_authenticated_inner(
                 payload,
                 id,
                 snapshot,
                 clock,
                 depth + 1,
                 in_container || constructor == MSG_CONTAINER,
-            )?);
+            )?;
+            if constructor == MSG_COPY {
+                mark_copied_updates(&mut child);
+            }
+            events.extend(child);
         }
     }
     decoder.finish().map_err(|_| invalid())?;
@@ -315,7 +319,10 @@ pub fn parse_service_at_depth(
                 },
             ])
         }
-        ctor if is_updates_type(ctor) => Ok(vec![InboundEvent::Updates(body.to_vec())]),
+        ctor if is_updates_type(ctor) => Ok(vec![InboundEvent::Updates {
+            body: body.to_vec(),
+            copied: false,
+        }]),
         MSG_COPY => parse_msg_copy(body, depth),
         BAD_MSG_NOTIFICATION => {
             let mut decoder = Decoder::new(body, Limits::default())
@@ -426,7 +433,17 @@ pub fn parse_msg_copy(body: &[u8], depth: usize) -> Result<Vec<InboundEvent>, Mt
     let payload = decoder
         .read_raw(bytes)
         .map_err(|e| MtprotoError::Message(e.to_string()))?;
-    parse_service_at_depth(payload, depth + 1)
+    let mut events = parse_service_at_depth(payload, depth + 1)?;
+    mark_copied_updates(&mut events);
+    Ok(events)
+}
+
+fn mark_copied_updates(events: &mut [InboundEvent]) {
+    for event in events {
+        if let InboundEvent::Updates { copied, .. } = event {
+            *copied = true;
+        }
+    }
 }
 
 pub fn parse_container(body: &[u8], depth: usize) -> Result<Vec<InboundEvent>, MtprotoError> {
@@ -440,11 +457,12 @@ pub fn parse_container(body: &[u8], depth: usize) -> Result<Vec<InboundEvent>, M
         .map_err(|e| MtprotoError::Message(e.to_string()))?;
     // Bare `vector<%Message>` is count+messages. Tolerate a boxed vector ctor.
     if let Some(peek) = peek_u32(body, decoder.offset())
-        && peek == VECTOR {
-            let _ = decoder
-                .read_u32()
-                .map_err(|e| MtprotoError::Message(e.to_string()))?;
-        }
+        && peek == VECTOR
+    {
+        let _ = decoder
+            .read_u32()
+            .map_err(|e| MtprotoError::Message(e.to_string()))?;
+    }
     let count = <i32 as TlDecode>::decode(&mut decoder)
         .map_err(|e| MtprotoError::Message(e.to_string()))? as usize;
     if count > 1024 {

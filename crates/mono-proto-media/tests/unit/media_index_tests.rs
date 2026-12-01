@@ -16,6 +16,8 @@ fn chat_photo_display_prefers_bounded_x_even_when_it_is_full() {
         ),
         (vec![("s", 90), ("m", 320), ("x", 800)], "x", Some("x")),
         (vec![("s", 90), ("m", 320), ("x", 801)], "x", Some("s")),
+        // Last equal-area entry wins, even when only its sibling has a known size.
+        (vec![("x", 1280), ("w", 1280)], "w", None),
         (vec![("w", 2560)], "w", None),
     ] {
         let media = MessageMedia::MessageMediaPhoto(MessageMediaPhotoConstructor {
@@ -34,11 +36,28 @@ fn chat_photo_display_prefers_bounded_x_even_when_it_is_full() {
                     field_1: renditions
                         .into_iter()
                         .map(|(ty, w)| {
+                            if ty == "y" {
+                                return Box::new(PhotoSize::PhotoSizeProgressive(
+                                    mono_proto::latest::api::PhotoSizeProgressiveConstructor {
+                                        type_: ty.into(),
+                                        w,
+                                        h: w / 2,
+                                        sizes: Box::new(Vector::Vector(VectorConstructor {
+                                            field_0: 2,
+                                            field_1: vec![123, 456],
+                                        })),
+                                    },
+                                ));
+                            }
                             Box::new(PhotoSize::PhotoSize(PhotoSizeConstructor {
                                 type_: ty.into(),
                                 w,
                                 h: w / 2,
-                                size: 1000,
+                                size: match ty {
+                                    "w" => 0,
+                                    "x" => 901,
+                                    _ => 1000,
+                                },
                             }))
                         })
                         .collect(),
@@ -49,7 +68,16 @@ fn chat_photo_display_prefers_bounded_x_even_when_it_is_full() {
             ttl_seconds: None,
             video: None,
         });
-        let (indexed, _) = extract_from_media(&media).unwrap();
+        let (indexed, metrics) = extract_from_media(&media).unwrap();
+        assert_eq!(
+            metrics.file_size,
+            match expected_full {
+                "y" => Some(456),
+                "x" => Some(901),
+                _ => None,
+            }
+        );
+        assert_eq!(indexed.file_size, None); // download planning remains unchanged
         assert_eq!(indexed.cache_key, "photo:7");
         assert!(
             matches!(&indexed.location, MediaLocation::Photo { thumb_size, .. } if thumb_size == expected_full)

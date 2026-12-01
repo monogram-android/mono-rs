@@ -1,6 +1,24 @@
 use crate::message_types::{ChatDto, MessageDto};
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+/// In-memory origin evidence. Reordering or replay must not synthesize it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdatePacketOrigin {
+    AuthenticatedUnsolicited {
+        authenticated_at: std::time::Instant,
+        /// Earliest userspace observation of bytes of this frame.
+        first_observed_at: Option<std::time::Instant>,
+    },
+    RpcResponse,
+    Retransmitted,
+    Unspecified,
+}
+
+pub struct UpdatePacket {
+    pub body: Vec<u8>,
+    pub origin: UpdatePacketOrigin,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CloudDraft {
     pub chat_id: i64,
     pub thread_id: i32,
@@ -31,6 +49,16 @@ pub enum UpdateEventDto {
         poll_id: i64,
     },
     ChatsChanged,
+    /// Telegram discarded the previous update window for this channel.
+    ChannelHistoryLost {
+        chat_id: i64,
+    },
+    MessagePinsChanged {
+        chat_id: i64,
+    },
+    DialogPinsChanged {
+        folder_id: i32,
+    },
     FoldersChanged,
     DraftChanged {
         draft: CloudDraft,
@@ -64,6 +92,8 @@ pub enum UpdateEventDto {
     PeerTyping {
         chat_id: i64,
         user_id: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_id: Option<i32>,
         typing: bool,
         action: String,
     },
@@ -75,6 +105,14 @@ pub enum UpdateEventDto {
     PeerEmojiStatus {
         user_id: i64,
         document_id: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<i64>,
+    },
+    PeerDisplayNameChanged {
+        user_id: i64,
+        /// Present only with full non-contact evidence from the same response.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
     },
     ReadInbox {
         chat_id: i64,
@@ -108,6 +146,9 @@ pub enum UpdateEventDto {
         kind: String,
     },
 }
+
+/// Durable metadata update carried in `UpdateEventDto::Ignored`.
+pub const STICKER_CATALOG_CHANGED: &str = "sticker_catalog_changed";
 
 fn unsupported_by_default() -> bool {
     true

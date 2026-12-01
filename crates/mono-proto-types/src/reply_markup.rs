@@ -22,10 +22,10 @@ pub fn to_json(markup: Option<&ReplyMarkup>) -> Option<String> {
             if body.selective.is_some() {
                 obj.insert("selective".into(), json!(true));
             }
-            if let Some(placeholder) = &body.placeholder {
-                if !placeholder.is_empty() {
-                    obj.insert("placeholder".into(), json!(placeholder));
-                }
+            if let Some(placeholder) = &body.placeholder
+                && !placeholder.is_empty()
+            {
+                obj.insert("placeholder".into(), json!(placeholder));
             }
             Value::Object(obj)
         }
@@ -47,10 +47,10 @@ pub fn to_json(markup: Option<&ReplyMarkup>) -> Option<String> {
             if body.force_reply.is_some() {
                 obj.insert("force".into(), json!(true));
             }
-            if let Some(placeholder) = &body.placeholder {
-                if !placeholder.is_empty() {
-                    obj.insert("placeholder".into(), json!(placeholder));
-                }
+            if let Some(placeholder) = &body.placeholder
+                && !placeholder.is_empty()
+            {
+                obj.insert("placeholder".into(), json!(placeholder));
             }
             obj.insert("rows".into(), Value::Array(reply_rows(&body.rows)));
             Value::Object(obj)
@@ -186,7 +186,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 pub fn from_hex(src: &str) -> Result<Vec<u8>, crate::MtprotoError> {
-    if src.len() % 2 != 0 {
+    if !src.len().is_multiple_of(2) {
         return Err(crate::MtprotoError::Message("invalid callback data".into()));
     }
     let mut out = Vec::with_capacity(src.len() / 2);

@@ -1,9 +1,10 @@
 //! Bounded reordering window. A restart recovers from the persisted cursor.
+use mono_proto_types::events::{UpdatePacket, UpdatePacketOrigin};
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub struct PushBuffer {
-    packets: Vec<Vec<u8>>,
+    packets: Vec<UpdatePacket>,
     bytes: usize,
     gap_since: Option<Instant>,
     overflow: bool,
@@ -15,14 +16,21 @@ impl PushBuffer {
     }
 
     pub fn append(&mut self, packets: Vec<Vec<u8>>) {
+        self.append_packets(packets.into_iter().map(|body| UpdatePacket {
+            body,
+            origin: UpdatePacketOrigin::Unspecified,
+        }));
+    }
+
+    pub fn append_packets(&mut self, packets: impl IntoIterator<Item = UpdatePacket>) {
         for packet in packets {
             if self.packets.len() >= 256
-                || self.bytes.saturating_add(packet.len()) > 8 * 1024 * 1024
+                || self.bytes.saturating_add(packet.body.len()) > 8 * 1024 * 1024
             {
                 self.overflow = true;
                 break;
             }
-            self.bytes += packet.len();
+            self.bytes += packet.body.len();
             self.packets.push(packet);
         }
     }
@@ -35,6 +43,14 @@ impl PushBuffer {
         now: Instant,
         mut apply: impl FnMut(&[u8]) -> Result<bool, E>,
     ) -> Result<bool, E> {
+        self.resolve_packets(now, |packet| apply(&packet.body))
+    }
+
+    pub fn resolve_packets<E>(
+        &mut self,
+        now: Instant,
+        mut apply: impl FnMut(&UpdatePacket) -> Result<bool, E>,
+    ) -> Result<bool, E> {
         if self.overflow {
             *self = Self::default();
             return Ok(true);
@@ -44,7 +60,7 @@ impl PushBuffer {
             let mut index = 0;
             while index < self.packets.len() {
                 if apply(&self.packets[index])? {
-                    self.bytes -= self.packets.remove(index).len();
+                    self.bytes -= self.packets.remove(index).body.len();
                     progress = true;
                 } else {
                     index += 1;

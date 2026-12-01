@@ -14,7 +14,7 @@ use mono_proto_session::Snapshot;
 use serde_json::json;
 
 use crate::api_invoke;
-use crate::emoji_status::emoji_status_document_id;
+use crate::emoji_status::emoji_status_parts;
 use crate::media::{self, MediaIndex};
 use crate::peers::{
     self, CachedPeer, PeerKind, chat_id_for_channel, chat_id_for_chat, chat_id_for_user,
@@ -71,6 +71,31 @@ pub(crate) fn display_user(user: &User) -> (String, Option<String>) {
         User::UserEmpty(u) => (format!("User {}", u.id), None),
         _ => ("User".into(), None),
     }
+}
+
+/// Public and editable handles may differ when a user owns collectible usernames.
+pub fn self_usernames(user: &User) -> (String, String) {
+    let User::User(user) = user else {
+        return (String::new(), String::new());
+    };
+    let legacy = user.username.as_deref().unwrap_or_default();
+    let Some(names) = user.usernames.as_ref() else {
+        return (legacy.to_owned(), legacy.to_owned());
+    };
+    let mut active = None;
+    let mut editable = None;
+    for Username::Username(name) in vector_boxed_items(names) {
+        if name.active.is_some() && !name.username.is_empty() && active.is_none() {
+            active = Some(name.username.as_str());
+        }
+        if name.editable.is_some() {
+            editable = Some(name.username.as_str());
+        }
+    }
+    (
+        active.unwrap_or_default().to_owned(),
+        editable.unwrap_or_default().to_owned(),
+    )
 }
 
 pub(crate) fn user_from_list(users: impl Iterator<Item = User>, id: i64) -> Option<User> {
@@ -222,7 +247,12 @@ pub(crate) fn fetch_user_full(
         _ => info.id,
     };
     let peer_id = chat_id_for_user(id);
-    let (title, username) = display_user(&user);
+    let (title, mut username) = display_user(&user);
+    let editable_username = is_self.then(|| {
+        let (public, editable) = self_usernames(&user);
+        username = Some(public).filter(|name| !name.is_empty());
+        editable
+    });
     let (status, status_at) = match &user {
         User::User(u) => user_status_parts(u.status.as_ref().map(|s| s.as_ref())),
         _ => (None, None),
@@ -239,15 +269,15 @@ pub(crate) fn fetch_user_full(
     if avatar_known && avatar_cache_key.is_none() {
         media_index.shift_remove(&(peer_id, 0));
     }
-    let (phone, is_bot, is_verified, is_scam, is_premium) = match &user {
+    let (phone, is_bot, is_verified, warning, is_premium) = match &user {
         User::User(u) => (
             u.phone.clone().filter(|s| !s.is_empty()),
             u.bot.is_some(),
             u.verified.is_some(),
-            u.scam.is_some() || u.fake.is_some(),
+            profile_warning(u.scam.is_some(), u.fake.is_some()),
             u.premium.is_some(),
         ),
-        _ => (None, false, false, false, false),
+        _ => (None, false, false, None, false),
     };
     if is_self {
         crate::transfer_policy::current()
@@ -272,11 +302,9 @@ pub(crate) fn fetch_user_full(
             phone.as_deref(),
             is_bot,
             is_verified,
-            is_scam,
+            warning,
             match &user {
-                User::User(u) => {
-                    emoji_status_document_id(u.emoji_status.as_ref().map(|s| s.as_ref()))
-                }
+                User::User(u) => emoji_status_parts(u.emoji_status.as_ref().map(|s| s.as_ref())),
                 _ => None,
             },
             is_premium,
@@ -284,7 +312,16 @@ pub(crate) fn fetch_user_full(
             info.blocked.is_some(),
             match &user {
                 User::User(u) if u.id == info.id && u.min.is_none() => {
-                    Some(access_json(&crate::dialogs::user_chat_meta(""), false))
+                    let mut access = access_json(&crate::dialogs::user_chat_meta(""), false);
+                    if u.deleted.is_none() {
+                        access["contact"] = json!(u.contact.is_some());
+                        access["first_name"] = json!(u.first_name);
+                        access["last_name"] = json!(u.last_name);
+                        if let Some(editable) = editable_username {
+                            access["editable_username"] = json!(editable);
+                        }
+                    }
+                    Some(access)
                 }
                 _ => None,
             },
@@ -357,7 +394,7 @@ pub(crate) fn fetch_basic_chat(
             None,
             false,
             false,
-            false,
+            None,
             None,
             false,
             None,
@@ -415,7 +452,7 @@ pub(crate) fn fetch_channel(
     let mut avatar_known = false;
     let mut kind = String::new();
     let mut verified = false;
-    let mut scam = false;
+    let mut warning = None;
     let mut emoji_status = None;
     let mut access = None;
     for chat in vector_boxed_items(&full.chats) {
@@ -425,11 +462,10 @@ pub(crate) fn fetch_channel(
                 title = c.title.clone();
                 username = first_username(&c.username, &c.usernames);
                 avatar_known = c.min.is_none();
-                emoji_status =
-                    emoji_status_document_id(c.emoji_status.as_ref().map(|s| s.as_ref()));
+                emoji_status = emoji_status_parts(c.emoji_status.as_ref().map(|s| s.as_ref()));
                 kind = channel_kind(c.broadcast.is_some(), c.megagroup.is_some()).into();
                 verified = c.verified.is_some();
-                scam = c.scam.is_some() || c.fake.is_some();
+                warning = profile_warning(c.scam.is_some(), c.fake.is_some());
                 avatar_cache_key = index_chat_photo(
                     media_index,
                     peer_id,
@@ -480,7 +516,7 @@ pub(crate) fn fetch_channel(
             None,
             false,
             verified,
-            scam,
+            warning,
             emoji_status,
             false,
             participants_visible,
@@ -542,10 +578,16 @@ fn chat_access(chat: &TlChat) -> Option<serde_json::Value> {
     if !meta.write_access_known {
         return None;
     }
-    Some(access_json(
-        &meta,
-        crate::dialogs::chat_poll_permission(chat),
-    ))
+    let mut access = access_json(&meta, crate::dialogs::chat_poll_permission(chat));
+    let owner = match chat {
+        TlChat::Chat(chat) => Some(chat.creator.is_some()),
+        TlChat::Channel(chat) => Some(chat.creator.is_some()),
+        _ => None,
+    };
+    if let Some(owner) = owner {
+        access["creator"] = json!(owner);
+    }
+    Some(access)
 }
 
 fn access_json(meta: &crate::dialogs::ChatMeta, can_send_polls: bool) -> serde_json::Value {
@@ -561,6 +603,14 @@ fn access_json(meta: &crate::dialogs::ChatMeta, can_send_polls: bool) -> serde_j
     })
 }
 
+fn profile_warning(scam: bool, fake: bool) -> Option<&'static str> {
+    match (scam, fake) {
+        (true, _) => Some("scam"),
+        (_, true) => Some("fake"),
+        _ => None,
+    }
+}
+
 pub(crate) fn profile_extra_json(
     members: Option<i32>,
     online: Option<i32>,
@@ -568,8 +618,8 @@ pub(crate) fn profile_extra_json(
     phone: Option<&str>,
     bot: bool,
     verified: bool,
-    scam: bool,
-    emoji: Option<i64>,
+    warning: Option<&str>,
+    emoji: Option<(i64, Option<i64>)>,
     premium: bool,
     participants: Option<bool>,
     blocked: bool,
@@ -581,7 +631,7 @@ pub(crate) fn profile_extra_json(
         && phone.is_none()
         && !bot
         && !verified
-        && !scam
+        && warning.is_none()
         && emoji.is_none()
         && !premium
         && participants.is_none()
@@ -598,8 +648,11 @@ pub(crate) fn profile_extra_json(
             "phone": phone,
             "bot": bot,
             "verified": verified,
-            "scam": scam,
-            "emoji": emoji,
+            // Older consumers use this aggregate flag for both warnings.
+            "scam": warning.is_some(),
+            "peer_warning": warning,
+            "emoji": emoji.map(|(document_id, _)| document_id),
+            "emoji_until": emoji.and_then(|(_, until)| until),
             "premium": premium,
             "participants": participants,
             "blocked": blocked,

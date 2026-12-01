@@ -29,30 +29,30 @@ pub fn input_entities_from_json(
     peers: &crate::collections::HashMap<i64, crate::peers::CachedPeer>,
 ) -> Result<(u32, Option<Box<Vector<Box<MessageEntity>>>>), MtprotoError> {
     let (flag, mut entities) = entities_from_json(json)?;
-    if let Some(vector) = entities.as_deref_mut() {
-        if let Vector::Vector(items) = vector {
-            for entity in &mut items.field_1 {
-                if let MessageEntity::MessageEntityMentionName(mention) = entity.as_ref() {
-                    let peer = crate::peers::require_usable_peer(peers, mention.user_id)?;
-                    if peer.kind != crate::peers::PeerKind::User
-                        || peer.id != mention.user_id
-                        || peer.id <= 0
-                    {
-                        return Err(MtprotoError::Message(
-                            "named mention requires a full user peer".into(),
-                        ));
-                    }
-                    **entity = MessageEntity::InputMessageEntityMentionName(
-                        tl::InputMessageEntityMentionNameConstructor {
-                            offset: mention.offset,
-                            length: mention.length,
-                            user_id: Box::new(tl::InputUser::InputUser(tl::InputUserConstructor {
-                                user_id: peer.id,
-                                access_hash: peer.access_hash,
-                            })),
-                        },
-                    );
+    if let Some(vector) = entities.as_deref_mut()
+        && let Vector::Vector(items) = vector
+    {
+        for entity in &mut items.field_1 {
+            if let MessageEntity::MessageEntityMentionName(mention) = entity.as_ref() {
+                let peer = crate::peers::require_usable_peer(peers, mention.user_id)?;
+                if peer.kind != crate::peers::PeerKind::User
+                    || peer.id != mention.user_id
+                    || peer.id <= 0
+                {
+                    return Err(MtprotoError::Message(
+                        "named mention requires a full user peer".into(),
+                    ));
                 }
+                **entity = MessageEntity::InputMessageEntityMentionName(
+                    tl::InputMessageEntityMentionNameConstructor {
+                        offset: mention.offset,
+                        length: mention.length,
+                        user_id: Box::new(tl::InputUser::InputUser(tl::InputUserConstructor {
+                            user_id: peer.id,
+                            access_hash: peer.access_hash,
+                        })),
+                    },
+                );
             }
         }
     }

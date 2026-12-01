@@ -22,7 +22,7 @@ fn new_message(chat_id: i64, id: i32) -> UpdateEventDto {
             "id": id,
             "text": "fixture",
             "date": 100,
-            "outgoing": true,
+            "outgoing": false,
             "noforwards": false,
             "supports_streaming": false,
             "replies_count": 0,
@@ -75,7 +75,12 @@ fn global_invalidation_resets_seen_at_its_position() {
         UpdateEventDto::ChatsChanged,
     ];
 
-    super::filter_update_events(&mut events, &mut seen);
+    // Only the first two events came from push. The first is already seen;
+    // recovery later admits the same identity, which must not inherit provenance.
+    let evidence = super::filter_update_events(&mut events, &mut seen, |index| {
+        fixture_origin((0..2).contains(&index))
+    });
+    assert!(matches!(evidence.as_slice(), [push] if (push.chat_id, push.message_id) == (7, 2)));
 
     assert!(matches!(
         events.as_slice(),
@@ -108,7 +113,9 @@ fn channel_invalidation_only_resets_selected_chat() {
         new_message(-1007, 1),
     ];
 
-    super::filter_update_events(&mut events, &mut seen);
+    assert!(
+        super::filter_update_events(&mut events, &mut seen, |_| fixture_origin(false)).is_empty()
+    );
 
     assert!(matches!(
         events.as_slice(),
@@ -121,6 +128,53 @@ fn channel_invalidation_only_resets_selected_chat() {
     ));
     assert_eq!(seen.len(), 2);
     assert!(seen.contains(&(-1007, 1)) && seen.contains(&(-1008, 1)));
+}
+
+#[test]
+fn push_evidence_excludes_outgoing_service_and_invalid_identities() {
+    let mut events = vec![
+        new_message(-3, 1),
+        new_message(-3, 2),
+        new_message(-3, 3),
+        new_message(0, 4),
+        new_message(-3, 0),
+    ];
+    if let UpdateEventDto::NewMessage { message } = &mut events[0] {
+        message.outgoing = true;
+    }
+    if let UpdateEventDto::NewMessage { message } = &mut events[1] {
+        message.media_kind = Some("service".into());
+    }
+    let range = 0..events.len();
+    let evidence =
+        super::filter_update_events(&mut events, &mut super::HashSet::default(), |index| {
+            fixture_origin(range.contains(&index))
+        });
+    assert!(matches!(evidence.as_slice(), [push] if (push.chat_id, push.message_id) == (-3, 3)));
+    assert_eq!(
+        events.len(),
+        5,
+        "evidence must not change journal filtering"
+    );
+}
+
+fn fixture_origin(push: bool) -> super::UpdatePacketOrigin {
+    if push {
+        super::UpdatePacketOrigin::AuthenticatedUnsolicited {
+            authenticated_at: std::time::Instant::now(),
+            first_observed_at: None,
+        }
+    } else {
+        super::UpdatePacketOrigin::Unspecified
+    }
+}
+
+fn no_push(
+    _: &mut mono_proto_session::Snapshot,
+    needs_difference: bool,
+) -> Result<Option<Vec<super::UpdatePacket>>, super::MtprotoError> {
+    assert!(needs_difference);
+    Ok(None)
 }
 
 fn cursor(pts: i32) -> Option<UpdatesStateDto> {
@@ -141,6 +195,88 @@ fn temp_session(name: &str) -> std::path::PathBuf {
     path
 }
 
+#[test]
+fn opening_channel_promotes_gap_before_offscreen_retry() {
+    use std::time::{Duration, Instant};
+
+    let path = temp_session("open-channel-priority");
+    let handle = create_client(1, "hash".into(), path.to_string_lossy().into());
+    let client = get_client(handle).unwrap();
+    let chat = super::chat_id_for_channel(40);
+    let other = super::chat_id_for_channel(41);
+    let now = super::recovery_now();
+    let started = Instant::now();
+    client.main.lock().snapshot.auth_key = Some(vec![1; 256]);
+    {
+        let mut data = client.data.lock();
+        data.home_auth_key = Some(vec![1; 256]);
+        data.user_id = Some(42);
+        data.updates = cursor(100);
+        data.channel_pts.insert(chat, 10);
+        data.lazy_retry_at = Some((started, Duration::from_secs(60)));
+        data.lazy_channel_recovery.extend([chat, other]);
+        data.channel_recovery.push_back(super::ChannelRecovery {
+            chat_id: chat,
+            due_at: now + 60,
+            watching: true,
+        });
+    }
+    client
+        .policy
+        .main_session_allowance
+        .store(1, super::Ordering::Relaxed);
+    super::start_updates(handle).unwrap();
+    super::observe_history_dialog(handle, chat);
+    assert!(super::updates_ready(handle, Some(chat)));
+    super::set_visible_update_dialog(handle, None);
+    crate::config::update_lazy_sync_config(handle, true, Vec::new());
+    super::observe_history_dialog(handle, chat);
+    assert!(!super::updates_ready(handle, Some(chat)));
+    super::set_visible_update_dialog(handle, Some(chat));
+    super::observe_history_dialog(handle, other);
+    assert!(super::updates_ready(handle, Some(chat)));
+    assert!(!super::updates_ready(handle, Some(other)));
+    assert!(!super::updates_ready(handle, None));
+    client
+        .data
+        .lock()
+        .channel_flood_until
+        .insert(chat, now + 60);
+    assert!(!super::updates_ready(handle, Some(chat)));
+    client.data.lock().channel_flood_until.clear();
+
+    let drained = super::drain_updates_with(
+        handle,
+        || now,
+        || started,
+        |_, _| Ok(Some(Vec::new())),
+        |_, _| panic!("cursor already initialized"),
+        |_, _, _, _, _, _| panic!("account difference already settled"),
+        |_, _, _, _, peer, pts| {
+            assert_eq!((peer, pts), (chat, 10));
+            Ok(super::updates_rpc::ChannelDifferencePage {
+                events: vec![new_message(chat, 11)],
+                pts: 11,
+                final_page: true,
+                timeout: Some(30),
+                pending_channels: Vec::new(),
+            })
+        },
+    )
+    .unwrap();
+    assert_eq!(drained.batches.len(), 1);
+    assert_eq!(drained.batches[0].channel_pts_after[0].chat_id, chat);
+    assert_eq!(drained.batches[0].channel_pts_after[0].pts, 11);
+    assert!(client.data.lock().lazy_channel_recovery.contains(&other));
+    assert!(!super::updates_ready(handle, Some(chat)));
+    super::set_visible_update_dialog(handle, Some(other));
+    assert!(super::updates_ready(handle, Some(other)));
+    super::set_visible_update_dialog(handle, None);
+    assert!(!super::updates_ready(handle, Some(other)));
+    destroy_client(handle);
+    let _ = std::fs::remove_file(path);
+}
+
 fn queue(handle: u64, id: i32) -> DurableBatch {
     let client = get_client(handle).unwrap();
     let mut d = client.data.lock();
@@ -149,6 +285,290 @@ fn queue(handle: u64, id: i32) -> DurableBatch {
     d.updates = cursor(id);
     d.persist_epoch += 1;
     batch
+}
+
+fn message_push(id: i32, pts: i32) -> Vec<u8> {
+    use mono_proto::codec::{Encoder, TlEncode};
+    use mono_proto::latest::api::{
+        Message, MessageConstructor, Peer, PeerChatConstructor, Update,
+        UpdateNewMessageConstructor, UpdateShortConstructor, Updates,
+    };
+
+    let message = Message::Message(MessageConstructor {
+        flags: 0,
+        out: None,
+        mentioned: None,
+        media_unread: None,
+        silent: None,
+        post: None,
+        from_scheduled: None,
+        legacy: None,
+        edit_hide: None,
+        pinned: None,
+        noforwards: None,
+        invert_media: None,
+        flags2: 0,
+        offline: None,
+        video_processing_pending: None,
+        paid_suggested_post_stars: None,
+        paid_suggested_post_ton: None,
+        id,
+        from_id: None,
+        from_boosts_applied: None,
+        from_rank: None,
+        peer_id: Box::new(Peer::PeerChat(PeerChatConstructor { chat_id: 3 })),
+        saved_peer_id: None,
+        fwd_from: None,
+        via_bot_id: None,
+        via_business_bot_id: None,
+        guestchat_via_from: None,
+        reply_to: None,
+        date: 100,
+        message: "fixture push body".into(),
+        media: None,
+        reply_markup: None,
+        entities: None,
+        views: None,
+        forwards: None,
+        replies: None,
+        edit_date: None,
+        post_author: None,
+        grouped_id: None,
+        reactions: None,
+        restriction_reason: None,
+        ttl_period: None,
+        quick_reply_shortcut_id: None,
+        effect: None,
+        factcheck: None,
+        report_delivery_until_date: None,
+        paid_message_stars: None,
+        suggested_post: None,
+        schedule_repeat_period: None,
+        summary_from_language: None,
+        rich_message: None,
+    });
+    let packet = Updates::UpdateShort(UpdateShortConstructor {
+        update: Box::new(Update::UpdateNewMessage(UpdateNewMessageConstructor {
+            message: Box::new(message),
+            pts,
+            pts_count: 1,
+        })),
+        date: 101,
+    });
+    let mut encoder = Encoder::new();
+    packet.encode(&mut encoder).unwrap();
+    encoder.into_bytes()
+}
+
+#[test]
+fn admitted_push_evidence_identifies_the_real_persisted_batch_but_not_redelivery() {
+    use mono_proto_types::dto::AdmittedPushMessageDto;
+
+    let path = temp_session("admitted-push");
+    let handle = create_client(1, "hash".into(), path.to_string_lossy().into());
+    let client = get_client(handle).unwrap();
+    client.main.lock().snapshot.auth_key = Some(vec![1; 256]);
+    {
+        let mut data = client.data.lock();
+        data.home_auth_key = Some(vec![1; 256]);
+        data.user_id = Some(42);
+        data.updates = cursor(100);
+        data.seen_messages.insert((-3, 10));
+    }
+    client
+        .policy
+        .main_session_allowance
+        .store(1, super::Ordering::Relaxed);
+    super::start_updates(handle).unwrap();
+
+    let first_observed_at = std::time::Instant::now() - std::time::Duration::from_millis(80);
+    let result = super::drain_updates_with(
+        handle,
+        super::recovery_now,
+        std::time::Instant::now,
+        // Substitute an available live lane without opening a connection.
+        |_, _| {
+            let mut packets: Vec<_> = [
+                message_push(12, 108), // unresolved gap
+                message_push(11, 101), // admitted
+                message_push(13, 101), // duplicate pts
+                message_push(10, 102), // admitted pts, discarded event
+            ]
+            .into_iter()
+            .map(|body| super::UpdatePacket {
+                body,
+                origin: super::UpdatePacketOrigin::AuthenticatedUnsolicited {
+                    authenticated_at: std::time::Instant::now(),
+                    first_observed_at: Some(first_observed_at),
+                },
+            })
+            .collect();
+            packets.push(super::UpdatePacket {
+                body: message_push(14, 103),
+                origin: super::UpdatePacketOrigin::RpcResponse,
+            });
+            packets.push(super::UpdatePacket {
+                body: message_push(15, 104),
+                origin: super::UpdatePacketOrigin::Retransmitted,
+            });
+            Ok(Some(packets))
+        },
+        |_, _| panic!("unexpected bootstrap"),
+        |_, _, _, _, _, _| panic!("unexpected account difference"),
+        |_, _, _, _, _, _| panic!("unexpected channel difference"),
+    )
+    .unwrap();
+    let [batch] = result.batches.as_slice() else {
+        panic!("expected one batch")
+    };
+    let identity = AdmittedPushMessageDto {
+        account_generation: batch.account_generation,
+        batch_id: batch.batch_id,
+        chat_id: -3,
+        message_id: 11,
+    };
+    assert_eq!(result.admitted_push_messages, [identity]);
+    assert_eq!(
+        result.admitted_push_timing,
+        [mono_proto_types::dto::AdmittedPushTiming {
+            forum_topic_hint: Some(0),
+            message: identity,
+            first_observed_at,
+            sent_at_unix_seconds: 100,
+        }]
+    );
+    assert_eq!(batch.cursor_after.as_ref().unwrap().pts, 104);
+
+    // Simulate restart without a shutdown flush. Only the batch, not its
+    // drain-only provenance, should be available from the saved journal.
+    crate::registry::CLIENTS.lock().remove(&handle);
+    let restarted = create_client(1, "hash".into(), path.to_string_lossy().into());
+    let drain = super::drain_updates(restarted).unwrap();
+    assert!(drain.replay_required);
+    assert!(drain.admitted_push_messages.is_empty());
+    assert!(drain.admitted_push_timing.is_empty());
+    let pending = pending_update_batches(restarted).unwrap();
+    let [replay] = pending.as_slice() else {
+        panic!("expected one replay batch")
+    };
+    assert_eq!(
+        (replay.account_generation, replay.batch_id),
+        (identity.account_generation, identity.batch_id)
+    );
+    let [
+        UpdateEventDto::NewMessage { message },
+        UpdateEventDto::NewMessage { message: rpc },
+        UpdateEventDto::NewMessage { message: copied },
+    ] = replay.events.as_slice()
+    else {
+        panic!("expected the original push, RPC result and copied message");
+    };
+    assert_eq!(
+        (message.chat_id, message.id),
+        (identity.chat_id, identity.message_id)
+    );
+    assert_eq!((rpc.chat_id, rpc.id), (-3, 14));
+    assert_eq!((copied.chat_id, copied.id), (-3, 15));
+    destroy_client(restarted);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn reconnect_requires_a_new_difference_before_admitting_live_recovery_evidence() {
+    use mono_proto_runtime::{rpc, tcp};
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    let path = temp_session("reconnected-catch-up");
+    let handle = create_client(1, "hash".into(), path.to_string_lossy().into());
+    let client = get_client(handle).unwrap();
+    let dc_id = {
+        let mut data = client.data.lock();
+        data.home_auth_key = Some(vec![1; 256]);
+        data.user_id = Some(42);
+        data.updates = cursor(100);
+        data.home_dc
+    };
+    client
+        .policy
+        .main_session_allowance
+        .store(1, super::Ordering::Relaxed);
+    super::start_updates(handle).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = listener.local_addr().unwrap().to_string();
+    let connect = |updates_caught_up_at| {
+        let conn = tcp::connect_obfuscated_timeout_obf(&endpoint, 2, Some(2), None).unwrap();
+        let (_peer, _) = listener.accept().unwrap();
+        client.main.lock().transport = Some(rpc::LiveTransport {
+            ping_sent: None,
+            updates_caught_up_at,
+            updates: Vec::new(),
+            updates_bytes: 0,
+            dc_id,
+            endpoint: endpoint.clone(),
+            conn,
+            framing: Default::default(),
+            input: Default::default(),
+            recv_buf: Vec::new(),
+            last_io: Instant::now(),
+        });
+    };
+    let drain_push = |id, pts| {
+        super::drain_updates_with(
+            handle,
+            super::recovery_now,
+            Instant::now,
+            |_, needs_difference| {
+                assert!(!needs_difference);
+                let observed = Instant::now();
+                Ok(Some(vec![super::UpdatePacket {
+                    body: message_push(id, pts),
+                    origin: super::UpdatePacketOrigin::AuthenticatedUnsolicited {
+                        authenticated_at: observed,
+                        first_observed_at: Some(observed),
+                    },
+                }]))
+            },
+            |_, _| panic!("unexpected bootstrap"),
+            |_, _, _, _, _, _| panic!("unexpected account difference"),
+            |_, _, _, _, _, _| panic!("unexpected channel difference"),
+        )
+        .unwrap()
+    };
+
+    let before = Instant::now() - Duration::from_millis(100);
+    connect(Some(before));
+    let first = drain_push(11, 101);
+    assert_eq!(first.catch_up_completed_at, Some(before));
+    let batch = &first.batches[0];
+    acknowledge_update_batch(handle, batch.account_generation, batch.batch_id).unwrap();
+
+    connect(None);
+    assert!(super::notification_recovery_boundary(handle).is_none());
+    let recovery = super::drain_updates_with(
+        handle,
+        super::recovery_now,
+        Instant::now,
+        |_, needs_difference| {
+            assert!(needs_difference);
+            Ok(None)
+        },
+        |_, _| panic!("unexpected bootstrap"),
+        |_, _, _, _, live, _| {
+            assert_eq!(live.pts, 101);
+            Ok((Vec::new(), false))
+        },
+        |_, _, _, _, _, _| panic!("unexpected channel difference"),
+    )
+    .unwrap();
+    assert!(recovery.admitted_push_timing.is_empty());
+    let after = super::notification_recovery_boundary(handle).unwrap();
+    assert!(after > before);
+    let second = drain_push(12, 102);
+    assert_eq!(second.catch_up_completed_at, Some(after));
+    assert_eq!(second.admitted_push_timing[0].message.message_id, 12);
+    destroy_client(handle);
+    let _ = std::fs::remove_file(path);
 }
 
 #[test]
@@ -299,6 +719,7 @@ fn dialog_refresh_before_channel_recovery_preserves_the_durable_gap() {
             handle,
             super::recovery_now,
             std::time::Instant::now,
+            no_push,
             |_, _| panic!("unexpected bootstrap"),
             |_, _, _, _, _, _| Ok((vec![], false)),
             |_, _, _, _, requested_chat, pts| {
@@ -323,6 +744,7 @@ fn dialog_refresh_before_channel_recovery_preserves_the_durable_gap() {
         .unwrap();
         assert_eq!(requests, [(chat_id, expected_pts)]);
         assert!(!result.replay_required);
+        assert!(result.admitted_push_messages.is_empty());
         result.batches
     };
     let assert_gap_batch = |batch: &mono_proto_types::dto::UpdateBatchDto| {
@@ -394,6 +816,7 @@ fn bootstrap_retries_only_after_the_flood_wait_deadline() {
             handle,
             super::recovery_now,
             || now.get(),
+            no_push,
             |_, _| {
                 let request = requests.get();
                 requests.set(request + 1);
@@ -408,7 +831,7 @@ fn bootstrap_retries_only_after_the_flood_wait_deadline() {
                 assert_eq!(client.data.lock().updates, None);
                 assert_eq!(live.pts, 100);
                 live.pts = 105;
-                Ok((vec![message_event(11)], false))
+                Ok((vec![new_message(7, 11)], false))
             },
             |_, _, _, _, _, _| panic!("unexpected channel difference"),
         )
@@ -435,6 +858,7 @@ fn bootstrap_retries_only_after_the_flood_wait_deadline() {
     assert_eq!(client.data.lock().updates, cursor(105));
     assert_eq!(recovered.batches.len(), 1);
     assert_eq!(recovered.batches[0].cursor_after, cursor(105));
+    assert!(recovered.admitted_push_messages.is_empty());
     destroy_client(handle);
     let _ = std::fs::remove_file(path);
 }
@@ -469,6 +893,7 @@ fn account_difference_retries_only_after_the_flood_wait_deadline() {
             handle,
             super::recovery_now,
             || now.get(),
+            no_push,
             |_, _| panic!("unexpected bootstrap"),
             |_, _, _, _, live, _| {
                 requests.push(live.pts);
@@ -525,7 +950,11 @@ fn check_channel_flood_wait(restart: bool) {
     use std::cell::Cell;
     use std::time::{Duration, Instant};
 
-    let path = temp_session(if restart { "channel-flood-restart" } else { "channel-difference-flood-wait" });
+    let path = temp_session(if restart {
+        "channel-flood-restart"
+    } else {
+        "channel-difference-flood-wait"
+    });
     let handle = create_client(1, "hash".into(), path.to_string_lossy().into());
     let client = get_client(handle).unwrap();
     let chat = chat_id_for_channel(7);
@@ -556,6 +985,7 @@ fn check_channel_flood_wait(restart: bool) {
             active_handle.get(),
             || 1_000 + elapsed.get().as_secs(),
             || epoch + elapsed.get(),
+            no_push,
             |_, _| panic!("unexpected bootstrap"),
             |_, _, _, _, _, gaps| {
                 gaps.extend_from_slice(pending);
@@ -598,7 +1028,10 @@ fn check_channel_flood_wait(restart: bool) {
         let reopened = create_client(1, "hash".into(), path.to_string_lossy().into());
         active_handle.set(reopened);
         let restored = get_client(reopened).unwrap();
-        restored.policy.main_session_allowance.store(1, super::Ordering::Relaxed);
+        restored
+            .policy
+            .main_session_allowance
+            .store(1, super::Ordering::Relaxed);
         restored.data.lock().last_history_chat_id = chat;
         super::start_updates(reopened).unwrap();
         assert!(drain(&[], None).is_empty());
@@ -854,4 +1287,705 @@ fn old_session_files_without_a_journal_still_load() {
         serde_json::from_value(value).unwrap();
     assert!(loaded.journal.batches.is_empty());
     assert_eq!(loaded.journal.next_batch_id, 1);
+}
+
+#[test]
+fn dialog_unread_mark_journals_with_cursor_and_survives_restart() {
+    use mono_proto::codec::{Encoder, TlEncode};
+    use mono_proto::latest::api::{
+        DialogPeer, DialogPeerConstructor, Peer, PeerChatConstructor, True, TrueConstructor,
+        Update, UpdateDialogUnreadMarkConstructor, UpdateReadHistoryInboxConstructor, Updates,
+        UpdatesConstructor, Vector, VectorConstructor,
+    };
+
+    let path = temp_session("unread-mark-journal");
+    let handle = create_client(1, "hash".into(), path.to_string_lossy().into());
+    let client = get_client(handle).unwrap();
+    client.main.lock().snapshot.auth_key = Some(vec![1; 256]);
+    {
+        let mut data = client.data.lock();
+        data.home_auth_key = Some(vec![1; 256]);
+        data.user_id = Some(42);
+        data.updates = cursor(100);
+    }
+    client
+        .policy
+        .main_session_allowance
+        .store(1, super::Ordering::Relaxed);
+    super::start_updates(handle).unwrap();
+
+    let chat_peer = Box::new(Peer::PeerChat(PeerChatConstructor { chat_id: 3 }));
+    let packet = Updates::Updates(UpdatesConstructor {
+        updates: Box::new(Vector::Vector(VectorConstructor {
+            field_0: 2,
+            field_1: vec![
+                Box::new(Update::UpdateDialogUnreadMark(
+                    UpdateDialogUnreadMarkConstructor {
+                        flags: UpdateDialogUnreadMarkConstructor::UNREAD_FLAG,
+                        unread: Some(Box::new(True::True(TrueConstructor {}))),
+                        peer: Box::new(DialogPeer::DialogPeer(DialogPeerConstructor {
+                            peer: chat_peer.clone(),
+                        })),
+                        saved_peer_id: None,
+                    },
+                )),
+                Box::new(Update::UpdateReadHistoryInbox(
+                    UpdateReadHistoryInboxConstructor {
+                        flags: 0,
+                        folder_id: None,
+                        peer: chat_peer,
+                        top_msg_id: None,
+                        max_id: 15,
+                        still_unread_count: 0,
+                        pts: 101,
+                        pts_count: 1,
+                    },
+                )),
+            ],
+        })),
+        users: Box::new(Vector::Vector(VectorConstructor {
+            field_0: 0,
+            field_1: Vec::new(),
+        })),
+        chats: Box::new(Vector::Vector(VectorConstructor {
+            field_0: 0,
+            field_1: Vec::new(),
+        })),
+        date: 120,
+        seq: 2,
+    });
+    let mut encoder = Encoder::new();
+    packet.encode(&mut encoder).unwrap();
+    let raw = encoder.into_bytes();
+
+    let result = super::drain_updates_with(
+        handle,
+        super::recovery_now,
+        std::time::Instant::now,
+        |_, _| {
+            Ok(Some(vec![super::UpdatePacket {
+                body: raw,
+                origin: super::UpdatePacketOrigin::Unspecified,
+            }]))
+        },
+        |_, _| panic!("unexpected bootstrap"),
+        |_, _, _, _, _, _| panic!("unexpected account difference"),
+        |_, _, _, _, _, _| panic!("unexpected channel difference"),
+    )
+    .unwrap();
+    let [batch] = result.batches.as_slice() else {
+        panic!("expected one durable batch");
+    };
+    assert_eq!(batch.cursor_after.as_ref().unwrap().pts, 101);
+    assert_eq!(batch.cursor_after.as_ref().unwrap().seq, 2);
+    assert!(matches!(
+        batch.events.as_slice(),
+        [
+            UpdateEventDto::Ignored { kind },
+            UpdateEventDto::ReadInbox {
+                chat_id: -3,
+                max_id: 15,
+                still_unread: 0,
+            }
+        ] if kind == "dialog_unread_mark:-3:1"
+    ));
+
+    // Drop without flushing async ack persistence, then reopen and recover from journal.
+    crate::registry::CLIENTS.lock().remove(&handle);
+    let restarted = create_client(1, "hash".into(), path.to_string_lossy().into());
+    let drain = super::drain_updates(restarted).unwrap();
+    assert!(drain.replay_required);
+    let pending = pending_update_batches(restarted).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(
+        (pending[0].account_generation, pending[0].batch_id),
+        (batch.account_generation, batch.batch_id)
+    );
+    acknowledge_update_batch(
+        restarted,
+        pending[0].account_generation,
+        pending[0].batch_id,
+    )
+    .unwrap();
+    assert!(pending_update_batches(restarted).unwrap().is_empty());
+    destroy_client(restarted);
+    let _ = std::fs::remove_file(path);
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn idle_reconnect_recovers_missed_updates_without_duplicates_and_resumes_push_delivery() {
+    use mono_proto::codec::{Encoder, TlEncode};
+    use mono_proto::latest::api::{
+        InvokeWithLayerRequest, Message, MessageConstructor, Peer, PeerChatConstructor, Update,
+        UpdateNewMessageConstructor, Updates, UpdatesConstructor, UpdatesDifferenceConstructor,
+        UpdatesDifferenceEmptyConstructor, UpdatesState, UpdatesStateConstructor, Vector,
+        VectorConstructor,
+    };
+    use mono_proto::transport::{
+        MsgContainerConstructor, MsgsAckConstructor, PingRequest, RpcResultConstructor,
+    };
+    use mono_proto_crypto::{
+        AesCtr, Direction, MessageToEncrypt, decrypt_message, encrypt_message,
+    };
+    use mono_proto_runtime::perf;
+    use mono_proto_runtime::rpc::{SystemClock, encode_boxed_bytes, with_dc_endpoints_override};
+    use mono_proto_session::Clock;
+    use mono_proto_transport::{Framing, PaddedIntermediate};
+    use mono_proto_types::dto::UpdateDrainDto;
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::mpsc::sync_channel;
+
+    fn make_message(id: i32, date: i32, text: &str) -> Box<Message> {
+        Box::new(Message::Message(MessageConstructor {
+            flags: 0,
+            out: None,
+            mentioned: None,
+            media_unread: None,
+            silent: None,
+            post: None,
+            from_scheduled: None,
+            legacy: None,
+            edit_hide: None,
+            pinned: None,
+            noforwards: None,
+            invert_media: None,
+            flags2: 0,
+            offline: None,
+            video_processing_pending: None,
+            paid_suggested_post_stars: None,
+            paid_suggested_post_ton: None,
+            id,
+            from_id: None,
+            from_boosts_applied: None,
+            from_rank: None,
+            peer_id: Box::new(Peer::PeerChat(PeerChatConstructor { chat_id: 3 })),
+            saved_peer_id: None,
+            fwd_from: None,
+            via_bot_id: None,
+            via_business_bot_id: None,
+            guestchat_via_from: None,
+            reply_to: None,
+            date,
+            message: text.into(),
+            media: None,
+            reply_markup: None,
+            entities: None,
+            views: None,
+            forwards: None,
+            replies: None,
+            edit_date: None,
+            post_author: None,
+            grouped_id: None,
+            reactions: None,
+            restriction_reason: None,
+            ttl_period: None,
+            quick_reply_shortcut_id: None,
+            effect: None,
+            factcheck: None,
+            report_delivery_until_date: None,
+            paid_message_stars: None,
+            suggested_post: None,
+            schedule_repeat_period: None,
+            summary_from_language: None,
+            rich_message: None,
+        }))
+    }
+
+    fn extract_app_query(msg_id: i64, body: &[u8]) -> Option<(i64, Vec<u8>)> {
+        let body = mono_proto_runtime::rpc::ungzip_if_needed(body).unwrap();
+        if body.len() < 4 {
+            return None;
+        }
+        let ctor = u32::from_le_bytes(body[..4].try_into().unwrap());
+        if ctor == MsgsAckConstructor::ID || ctor == PingRequest::ID || ctor == 0xb921_bd04 {
+            return None;
+        }
+        if ctor == MsgContainerConstructor::ID {
+            let count = u32::from_le_bytes(body[4..8].try_into().unwrap()) as usize;
+            let mut off = 8;
+            for _ in 0..count {
+                let child_id = i64::from_le_bytes(body[off..off + 8].try_into().unwrap());
+                let len = u32::from_le_bytes(body[off + 12..off + 16].try_into().unwrap()) as usize;
+                let child = &body[off + 16..off + 16 + len];
+                off += 16 + len;
+                if let Some(found) = extract_app_query(child_id, child) {
+                    return Some(found);
+                }
+            }
+            return None;
+        }
+        Some((msg_id, body))
+    }
+
+    struct WirePeer<'a> {
+        socket: std::net::TcpStream,
+        incoming: AesCtr,
+        outgoing: AesCtr,
+        auth_key: &'a [u8],
+        msg_counter: &'a AtomicI64,
+        session_id: i64,
+        seq: i32,
+    }
+
+    impl<'a> WirePeer<'a> {
+        fn accept(
+            listener: &std::net::TcpListener,
+            auth_key: &'a [u8],
+            msg_counter: &'a AtomicI64,
+            session_id: i64,
+        ) -> Self {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                .unwrap();
+            socket
+                .set_write_timeout(Some(std::time::Duration::from_secs(3)))
+                .unwrap();
+            let mut header = [0_u8; 64];
+            socket.read_exact(&mut header).unwrap();
+            let mut incoming = AesCtr::new(&header[8..40], &header[40..56]).unwrap();
+            let mut decoded = header;
+            incoming.apply(&mut decoded);
+            assert_eq!(&decoded[56..60], &0xdddddddd_u32.to_le_bytes());
+            let mut reversed = header;
+            reversed.reverse();
+            let outgoing = AesCtr::new(&reversed[8..40], &reversed[40..56]).unwrap();
+            Self {
+                socket,
+                incoming,
+                outgoing,
+                auth_key,
+                msg_counter,
+                session_id,
+                seq: 1,
+            }
+        }
+
+        fn read_query(&mut self) -> (i64, Vec<u8>) {
+            for _ in 0..16 {
+                let mut len = [0_u8; 4];
+                self.socket.read_exact(&mut len).unwrap();
+                self.incoming.apply(&mut len);
+                let len = u32::from_le_bytes(len) as usize;
+                let mut packet = vec![0_u8; len];
+                self.socket.read_exact(&mut packet).unwrap();
+                self.incoming.apply(&mut packet);
+                let sealed_len = 24 + ((packet.len() - 24) / 16) * 16;
+                let msg = decrypt_message(
+                    self.auth_key,
+                    &packet[..sealed_len],
+                    Direction::ClientToServer,
+                    self.session_id,
+                    64 * 1024,
+                )
+                .unwrap();
+                if let Some(found) = extract_app_query(msg.message_id, &msg.body) {
+                    return found;
+                }
+            }
+            panic!("expected query");
+        }
+
+        fn send_body(&mut self, body: &[u8]) {
+            let pad_len = 12 + (16 - ((32 + body.len() + 12) % 16)) % 16;
+            let padding = vec![3_u8; pad_len];
+            let slot = self.msg_counter.fetch_add(1, Ordering::Relaxed);
+            let msg_id = ((SystemClock.unix_micros() / 1_000_000) << 32) | (slot * 4 + 1);
+            let seq = self.seq;
+            self.seq += 2;
+            let encrypted = encrypt_message(
+                self.auth_key,
+                MessageToEncrypt {
+                    server_salt: 0,
+                    session_id: self.session_id,
+                    message_id: msg_id,
+                    sequence: seq,
+                    body,
+                    padding: &padding,
+                },
+                Direction::ServerToClient,
+            )
+            .unwrap();
+            let mut framed = PaddedIntermediate::default().encode(&encrypted).unwrap();
+            self.outgoing.apply(&mut framed);
+            self.socket.write_all(&framed).unwrap();
+        }
+
+        fn send_rpc_result(&mut self, req_msg_id: i64, payload: &[u8]) {
+            let mut body = RpcResultConstructor::ID.to_le_bytes().to_vec();
+            body.extend_from_slice(&req_msg_id.to_le_bytes());
+            body.extend_from_slice(payload);
+            self.send_body(&body);
+        }
+    }
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let auth_key = vec![9_u8; 256];
+    let path = temp_session("idle-reconnect-e2e");
+    let handle = create_client(1, "hash".into(), path.to_string_lossy().into());
+    let client = get_client(handle).unwrap();
+    let session_id = {
+        let mut main = client.main.lock();
+        main.snapshot.auth_key = Some(auth_key.clone());
+        main.snapshot.session_id
+    };
+    {
+        let mut data = client.data.lock();
+        data.home_auth_key = Some(auth_key.clone());
+        data.user_id = Some(42);
+    }
+    client
+        .policy
+        .main_session_allowance
+        .store(1, Ordering::Relaxed);
+    super::start_updates(handle).unwrap();
+
+    let (push_initial_tx, push_initial_rx) = sync_channel::<()>(1);
+    let (push_resumed_tx, push_resumed_rx) = sync_channel::<()>(1);
+    let (drop_idle_tx, drop_idle_rx) = sync_channel::<()>(1);
+    let (idle_dropped_tx, idle_dropped_rx) = sync_channel::<()>(1);
+    let (drop_recovered_tx, drop_recovered_rx) = sync_channel::<()>(1);
+    let (recovered_dropped_tx, recovered_dropped_rx) = sync_channel::<()>(1);
+    let (drop_stale_tx, drop_stale_rx) = sync_channel::<()>(1);
+    let (stale_dropped_tx, stale_dropped_rx) = sync_channel::<()>(1);
+
+    let server_key = auth_key.clone();
+    let server = std::thread::spawn(move || {
+        let counter = AtomicI64::new(1);
+
+        // 1. Initial connection: getState -> getDifference(Empty) -> live push(id=10, pts=101, seq=2).
+        let mut conn1 = WirePeer::accept(&listener, &server_key, &counter, session_id);
+        let (state_id, state_body) = conn1.read_query();
+        assert_eq!(
+            u32::from_le_bytes(state_body[..4].try_into().unwrap()),
+            InvokeWithLayerRequest::<()>::ID
+        );
+        let state_res = encode_boxed_bytes(&UpdatesStateConstructor {
+            pts: 100,
+            qts: 0,
+            date: 1000,
+            seq: 1,
+            unread_count: 0,
+        })
+        .unwrap();
+        conn1.send_rpc_result(state_id, &state_res);
+
+        let (diff1_id, _) = conn1.read_query();
+        let diff1_res =
+            encode_boxed_bytes(&UpdatesDifferenceEmptyConstructor { date: 1000, seq: 1 }).unwrap();
+        conn1.send_rpc_result(diff1_id, &diff1_res);
+
+        push_initial_rx.recv().unwrap();
+        let push10 = Updates::Updates(UpdatesConstructor {
+            updates: Box::new(Vector::Vector(VectorConstructor {
+                field_0: 1,
+                field_1: vec![Box::new(Update::UpdateNewMessage(
+                    UpdateNewMessageConstructor {
+                        message: make_message(10, 1001, "live-10"),
+                        pts: 101,
+                        pts_count: 1,
+                    },
+                ))],
+            })),
+            users: Box::new(Vector::Vector(VectorConstructor {
+                field_0: 0,
+                field_1: Vec::new(),
+            })),
+            chats: Box::new(Vector::Vector(VectorConstructor {
+                field_0: 0,
+                field_1: Vec::new(),
+            })),
+            date: 1001,
+            seq: 2,
+        });
+        let mut enc = Encoder::new();
+        push10.encode(&mut enc).unwrap();
+        conn1.send_body(&enc.into_bytes());
+
+        drop_idle_rx.recv().unwrap();
+        drop(conn1);
+        idle_dropped_tx.send(()).unwrap();
+
+        // 2. After idle drop: getDifference attempt=0 drops, attempt=1 drops, attempt=2 recovers.
+        for _ in 0..2 {
+            let mut failed = WirePeer::accept(&listener, &server_key, &counter, session_id);
+            let (_, body) = failed.read_query();
+            assert_eq!(
+                u32::from_le_bytes(body[..4].try_into().unwrap()),
+                InvokeWithLayerRequest::<()>::ID
+            );
+            drop(failed);
+        }
+        let mut conn2 = WirePeer::accept(&listener, &server_key, &counter, session_id);
+        let (diff2_id, body2) = conn2.read_query();
+        assert_eq!(
+            u32::from_le_bytes(body2[..4].try_into().unwrap()),
+            InvokeWithLayerRequest::<()>::ID
+        );
+        // Include duplicate id=10 and missed id=11 in recovery difference.
+        let diff2_res = encode_boxed_bytes(&UpdatesDifferenceConstructor {
+            new_messages: Box::new(Vector::Vector(VectorConstructor {
+                field_0: 2,
+                field_1: vec![
+                    make_message(10, 1001, "live-10"),
+                    make_message(11, 1010, "missed-11"),
+                ],
+            })),
+            new_encrypted_messages: Box::new(Vector::Vector(VectorConstructor {
+                field_0: 0,
+                field_1: Vec::new(),
+            })),
+            other_updates: Box::new(Vector::Vector(VectorConstructor {
+                field_0: 0,
+                field_1: Vec::new(),
+            })),
+            chats: Box::new(Vector::Vector(VectorConstructor {
+                field_0: 0,
+                field_1: Vec::new(),
+            })),
+            users: Box::new(Vector::Vector(VectorConstructor {
+                field_0: 0,
+                field_1: Vec::new(),
+            })),
+            state: Box::new(UpdatesState::UpdatesState(UpdatesStateConstructor {
+                pts: 102,
+                qts: 0,
+                date: 1010,
+                seq: 3,
+                unread_count: 0,
+            })),
+        })
+        .unwrap();
+        conn2.send_rpc_result(diff2_id, &diff2_res);
+
+        // Resumed live push id=12 on the recovered socket.
+        push_resumed_rx.recv().unwrap();
+        let push12 = Updates::Updates(UpdatesConstructor {
+            updates: Box::new(Vector::Vector(VectorConstructor {
+                field_0: 1,
+                field_1: vec![Box::new(Update::UpdateNewMessage(
+                    UpdateNewMessageConstructor {
+                        message: make_message(12, 1011, "resumed-12"),
+                        pts: 103,
+                        pts_count: 1,
+                    },
+                ))],
+            })),
+            users: Box::new(Vector::Vector(VectorConstructor {
+                field_0: 0,
+                field_1: Vec::new(),
+            })),
+            chats: Box::new(Vector::Vector(VectorConstructor {
+                field_0: 0,
+                field_1: Vec::new(),
+            })),
+            date: 1011,
+            seq: 4,
+        });
+        let mut enc2 = Encoder::new();
+        push12.encode(&mut enc2).unwrap();
+        conn2.send_body(&enc2.into_bytes());
+
+        drop_recovered_rx.recv().unwrap();
+        drop(conn2);
+        recovered_dropped_tx.send(()).unwrap();
+
+        // 3. Direct parked-socket drop on getDifference: attempt=0 (reused) fails -> attempt=1 recovers.
+        let mut conn3 = WirePeer::accept(&listener, &server_key, &counter, session_id);
+        let (diff3_id, body3) = conn3.read_query();
+        assert_eq!(
+            u32::from_le_bytes(body3[..4].try_into().unwrap()),
+            InvokeWithLayerRequest::<()>::ID
+        );
+        let diff3_res =
+            encode_boxed_bytes(&UpdatesDifferenceEmptyConstructor { date: 1020, seq: 4 }).unwrap();
+        conn3.send_rpc_result(diff3_id, &diff3_res);
+
+        drop_stale_rx.recv().unwrap();
+        drop(conn3);
+        stale_dropped_tx.send(()).unwrap();
+
+        // 4. Exhaustion: attempt=0 (dead parked) fails -> attempt=1 & attempt=2 drop -> bounded error.
+        for _ in 0..2 {
+            let mut failed = WirePeer::accept(&listener, &server_key, &counter, session_id);
+            let _ = failed.read_query();
+            drop(failed);
+        }
+    });
+
+    perf::set_enabled(true);
+    let _ = perf::snapshot_json(true);
+
+    // The production drain can yield an empty result while the main lane is busy.
+    let wait_for_drain = |stage: &str, complete: &dyn Fn(&UpdateDrainDto) -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let result = super::drain_updates(handle);
+            if result
+                .as_ref()
+                .map_or(true, |drain| drain.replay_required || complete(drain))
+            {
+                return result;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {stage}: {}",
+                perf::snapshot_json(false)
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    let delivered = |drain: &UpdateDrainDto| !drain.batches.is_empty();
+    let caught_up = |_: &UpdateDrainDto| {
+        client
+            .main
+            .lock()
+            .transport
+            .as_ref()
+            .is_some_and(|transport| transport.updates_caught_up_at.is_some())
+    };
+
+    with_dc_endpoints_override(2, &[&addr, &addr, &addr], || {
+        // Step 1: initial catch-up + live push id=10.
+        let initial = wait_for_drain("initial catch-up", &caught_up).unwrap();
+        assert!(initial.batches.is_empty());
+        push_initial_tx.send(()).unwrap();
+        let live10 = wait_for_drain("initial push", &delivered).unwrap();
+        assert_eq!(live10.batches.len(), 1);
+        assert!(matches!(
+            live10.batches[0].events.as_slice(),
+            [UpdateEventDto::NewMessage { message }] if message.id == 10
+        ));
+        acknowledge_update_batch(
+            handle,
+            live10.batches[0].account_generation,
+            live10.batches[0].batch_id,
+        )
+        .unwrap();
+
+        // Step 2: idle socket drops -> drain_updates fails and clears parked transport.
+        drop_idle_tx.send(()).unwrap();
+        idle_dropped_rx.recv().unwrap();
+        let after_drop = wait_for_drain("idle disconnect", &delivered);
+        assert!(
+            after_drop.is_err(),
+            "expected Err after idle socket drop, got {after_drop:?} (transport={})",
+            client.main.lock().transport.is_some()
+        );
+        assert!(client.main.lock().transport.is_none());
+
+        // Step 3: reconnect through failed attempt=1, recover at attempt=2, deduplicate id=10, deliver id=11.
+        let _ = perf::snapshot_json(true);
+        let recovered = wait_for_drain("recovery delivery", &delivered).unwrap();
+        assert_eq!(recovered.batches.len(), 1);
+        assert!(matches!(
+            recovered.batches[0].events.as_slice(),
+            [UpdateEventDto::NewMessage { message }] if message.id == 11
+        ));
+        assert_eq!(client.data.lock().updates.as_ref().unwrap().pts, 102);
+        assert_eq!(client.data.lock().updates.as_ref().unwrap().seq, 3);
+        let stats: serde_json::Value = serde_json::from_str(&perf::snapshot_json(true)).unwrap();
+        let count_of = |name: &str| -> u64 {
+            stats["counters"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find_map(|e| {
+                    (e[0].as_str() == Some(name))
+                        .then(|| e[1].as_u64())
+                        .flatten()
+                })
+                .unwrap_or(0)
+        };
+        assert_eq!(count_of("rpc.reconnect.attempt"), 2);
+        assert_eq!(count_of("rpc.reconnect.recovered"), 1);
+        acknowledge_update_batch(
+            handle,
+            recovered.batches[0].account_generation,
+            recovered.batches[0].batch_id,
+        )
+        .unwrap();
+
+        // Step 4: resumed live push id=12 on the recovered parked socket.
+        push_resumed_tx.send(()).unwrap();
+        let resumed = wait_for_drain("resumed push", &delivered).unwrap();
+        assert_eq!(resumed.batches.len(), 1);
+        assert!(matches!(
+            resumed.batches[0].events.as_slice(),
+            [UpdateEventDto::NewMessage { message }] if message.id == 12
+        ));
+        acknowledge_update_batch(
+            handle,
+            resumed.batches[0].account_generation,
+            resumed.batches[0].batch_id,
+        )
+        .unwrap();
+
+        // Step 5: direct parked-socket drop on getDifference -> attempt=1 recovery.
+        client
+            .main
+            .lock()
+            .transport
+            .as_mut()
+            .unwrap()
+            .updates_caught_up_at = None;
+        drop_recovered_tx.send(()).unwrap();
+        recovered_dropped_rx.recv().unwrap();
+        let direct = wait_for_drain("parked-socket recovery", &caught_up).unwrap();
+        assert!(direct.batches.is_empty());
+        let stats: serde_json::Value = serde_json::from_str(&perf::snapshot_json(true)).unwrap();
+        let count_of = |name: &str| -> u64 {
+            stats["counters"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find_map(|e| {
+                    (e[0].as_str() == Some(name))
+                        .then(|| e[1].as_u64())
+                        .flatten()
+                })
+                .unwrap_or(0)
+        };
+        assert_eq!(count_of("rpc.reconnect.attempt"), 1);
+        assert_eq!(count_of("rpc.reconnect.recovered"), 1);
+
+        // Step 6: bounded exhaustion leaves cursor and journal intact.
+        client
+            .main
+            .lock()
+            .transport
+            .as_mut()
+            .unwrap()
+            .updates_caught_up_at = None;
+        drop_stale_tx.send(()).unwrap();
+        stale_dropped_rx.recv().unwrap();
+        assert!(wait_for_drain("retry exhaustion", &delivered).is_err());
+        assert!(client.main.lock().transport.is_none());
+        assert_eq!(client.data.lock().updates.as_ref().unwrap().pts, 103);
+        assert_eq!(client.data.lock().updates.as_ref().unwrap().seq, 4);
+        assert!(client.data.lock().journal.batches.is_empty());
+        let stats: serde_json::Value = serde_json::from_str(&perf::snapshot_json(true)).unwrap();
+        let count_of = |name: &str| -> u64 {
+            stats["counters"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find_map(|e| {
+                    (e[0].as_str() == Some(name))
+                        .then(|| e[1].as_u64())
+                        .flatten()
+                })
+                .unwrap_or(0)
+        };
+        assert_eq!(count_of("rpc.reconnect.attempt"), 2);
+        assert_eq!(count_of("rpc.reconnect.recovered"), 0);
+    });
+
+    perf::set_enabled(false);
+    server.join().unwrap();
+    destroy_client(handle);
+    let _ = std::fs::remove_file(path);
 }

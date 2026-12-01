@@ -240,13 +240,14 @@ fn fetch_home_options_once(
     crate::auth_key::create_auth_key(&mut conn, &mut framing, &mut snap)?;
     let mut slot = Some(LiveTransport {
         ping_sent: None,
+        updates_caught_up_at: None,
         updates: Vec::new(),
         updates_bytes: 0,
         dc_id: backup.dc_id,
         endpoint: backup.addr.clone(),
         conn,
         framing,
-        input: Vec::new(),
+        input: Default::default(),
         recv_buf: vec![0_u8; 64 * 1024],
         last_io: std::time::Instant::now(),
     });

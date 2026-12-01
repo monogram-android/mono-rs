@@ -745,8 +745,22 @@ pub fn extract_from_media(media: &MessageMedia) -> Option<(MediaRef, MediaMetric
             };
             let sizes: Vec<PhotoSize> = vector_boxed_items(&ph.sizes).cloned().collect();
             let cache_key = format!("photo:{}", ph.id);
-            let metrics = photo_metrics(&sizes);
-            let (full_ty, full_inline) = pick_photo_size(&sizes)?;
+            let mut metrics = photo_metrics(&sizes);
+            let (selected, full_ty, full_inline) =
+                crate::media_thumbs::selected_photo_size(&sizes)?;
+            metrics.file_size = match selected {
+                PhotoSize::PhotoSize(s) => Some(s.size),
+                PhotoSize::PhotoSizeProgressive(s) => {
+                    let stages = crate::peers::vector_items(&s.sizes);
+                    stages
+                        .last()
+                        .copied()
+                        .filter(|_| stages[0] > 0 && stages.windows(2).all(|p| p[0] < p[1]))
+                }
+                _ => None,
+            }
+            .filter(|size| *size > 0)
+            .map(i64::from);
             let thumb = pick_thumb_size(&sizes);
             let location = photo_file_location(ph, full_ty.clone(), full_inline);
             let thumb_ty = thumb.as_ref().map(|(ty, _)| ty.as_str());
@@ -1136,12 +1150,12 @@ pub fn fetch_custom_emoji(
         })),
     };
     let docs: Vector<Box<Document>> = api_invoke::invoke_api(snapshot, api_id, request)?;
-    let first = vector_boxed_items(&docs)
-        .next()
-        .ok_or_else(|| MtprotoError::Message("empty custom emoji documents".into()))?;
-    let Document::Document(doc) = first else {
-        return Err(MtprotoError::Message("custom emoji document empty".into()));
-    };
+    let doc = vector_boxed_items(&docs)
+        .find_map(|doc| match doc {
+            Document::Document(doc) if doc.id == document_id => Some(doc),
+            _ => None,
+        })
+        .ok_or_else(|| MtprotoError::Message("requested custom emoji document missing".into()))?;
     let mut media = media_ref_from_document(doc);
     media.refresh_source = Some(crate::media_location::MediaRefreshSource::CustomEmoji);
     Ok(media)

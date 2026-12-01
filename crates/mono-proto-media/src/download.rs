@@ -41,9 +41,12 @@ fn resolve_chunk(offset: Option<i64>) -> i32 {
     let forced = forced_chunk();
     let desired = if forced > 0 { forced } else { chunk_size() };
     if let Some(off) = offset
-        && off > 0 && off % i64::from(desired) != 0 && off % i64::from(DEFAULT_CHUNK) == 0 {
-            return DEFAULT_CHUNK;
-        }
+        && off > 0
+        && off % i64::from(desired) != 0
+        && off % i64::from(DEFAULT_CHUNK) == 0
+    {
+        return DEFAULT_CHUNK;
+    }
     desired
 }
 
@@ -251,11 +254,13 @@ pub fn download_media_range_with_fetch(
     }
 
     if let Some(dc) = media_dc(&media.location)
-        && dc != 0 && dc != dc_id {
-            // File DC only — caller copies authorization onto a media lane.
-            // Do not wipe the snapshot auth key here.
-            return Err(MtprotoError::Message(format!("FILE_MIGRATE_{dc}")));
-        }
+        && dc != 0
+        && dc != dc_id
+    {
+        // File DC only — caller copies authorization onto a media lane.
+        // Do not wipe the snapshot auth key here.
+        return Err(MtprotoError::Message(format!("FILE_MIGRATE_{dc}")));
+    }
 
     let location = input_location(&media.location)?;
     write_file_or_cleanup(dest_path, |out| {
@@ -515,9 +520,16 @@ pub fn location_identity(
         crate::media::MediaLocation::Inline { .. } => return None,
     };
     let rendition = match location {
-        crate::media::MediaLocation::Document { thumb_size, .. } => format!("document:{thumb_size}"),
+        crate::media::MediaLocation::Document { thumb_size, .. } => {
+            format!("document:{thumb_size}")
+        }
         crate::media::MediaLocation::Photo { thumb_size, .. } => format!("photo:{thumb_size}"),
-        crate::media::MediaLocation::PeerPhoto { peer_kind, peer_id, big, .. } => {
+        crate::media::MediaLocation::PeerPhoto {
+            peer_kind,
+            peer_id,
+            big,
+            ..
+        } => {
             format!("peer:{peer_kind:?}:{peer_id}:{big}")
         }
         crate::media::MediaLocation::Inline { .. } => return None,
@@ -966,14 +978,13 @@ impl StagedDownload {
         if download_cancelled(destination) {
             return Err(MtprotoError::Message("cancelled".into()));
         }
-        if resume
-            && let Some(path) = take_resume_file(destination) {
-                return Ok(Self {
-                    path,
-                    preserve: false,
-                    _lock: lock,
-                });
-            }
+        if resume && let Some(path) = take_resume_file(destination) {
+            return Ok(Self {
+                path,
+                preserve: false,
+                _lock: lock,
+            });
+        }
         loop {
             let mut name = destination.as_os_str().to_os_string();
             name.push(format!(
@@ -1139,9 +1150,11 @@ pub fn download_media_range_batched_streaming_capped(
         );
     }
     if let Some(dc) = media_dc(&media.location)
-        && dc != 0 && dc != dc_id {
-            return Err(MtprotoError::Message(format!("FILE_MIGRATE_{dc}")));
-        }
+        && dc != 0
+        && dc != dc_id
+    {
+        return Err(MtprotoError::Message(format!("FILE_MIGRATE_{dc}")));
+    }
 
     let location = input_location(&media.location)?;
     if let Some(parent) = dest_path.parent() {
@@ -1154,15 +1167,14 @@ pub fn download_media_range_batched_streaming_capped(
             .unwrap_or(0);
         let identity = location_identity(&media.location, media.file_size.unwrap_or(0), dc_id);
         let mut loaded_ranges = if stream { None } else { load_ranges(dest_path) };
-        if !stream
-            && let Some(identity) = identity.clone() {
-                if file_len > 0 && !resume_allowed(load_identity(dest_path).as_ref(), &identity) {
-                    loaded_ranges = None;
-                    file_len = 0;
-                    let _ = fs::remove_file(ranges_path(dest_path));
-                }
-                store_identity(dest_path, &identity);
+        if !stream && let Some(identity) = identity.clone() {
+            if file_len > 0 && !resume_allowed(load_identity(dest_path).as_ref(), &identity) {
+                loaded_ranges = None;
+                file_len = 0;
+                let _ = fs::remove_file(ranges_path(dest_path));
             }
+            store_identity(dest_path, &identity);
+        }
         let chunk_now = resolve_chunk(offset);
         let origin = if stream {
             offset.unwrap_or(0)
@@ -1177,10 +1189,9 @@ pub fn download_media_range_batched_streaming_capped(
             let end = media.file_size.filter(|size| *size > 0).unwrap_or(i64::MAX);
             Some(MissingRanges::span(origin, end))
         };
-        if !stream
-            && let Some(ranges) = missing.as_ref() {
-                store_ranges(dest_path, ranges);
-            }
+        if !stream && let Some(ranges) = missing.as_ref() {
+            store_ranges(dest_path, ranges);
+        }
         let mut out = if !stream && file_len > 0 {
             use std::io::{Seek, SeekFrom};
             let mut file = fs::OpenOptions::new()
@@ -1390,6 +1401,8 @@ pub fn download_media_range_batched_streaming_capped(
                                     if index < written_parts.len() {
                                         written_parts[index] = true;
                                     }
+                                } else {
+                                    stop_refill = true;
                                 }
                             }
                             if bytes.len() < chunk as usize {
@@ -1522,16 +1535,18 @@ pub fn download_media_range_batched_streaming_capped(
                             return Err(MtprotoError::Message("unexpected media response".into()));
                         }
                         Err(err) => {
-                            if !retried_limit && is_limit_invalid(&err)
+                            if !retried_limit
+                                && is_limit_invalid(&err)
                                 && let Some(next) = limit_invalid_window(DownloadWindow {
                                     chunk,
                                     in_flight: width,
-                                }) {
-                                    set_forced_chunk(next.chunk);
-                                    width = next.in_flight.max(1);
-                                    retried_limit = true;
-                                    continue 'download;
-                                }
+                                })
+                            {
+                                set_forced_chunk(next.chunk);
+                                width = next.in_flight.max(1);
+                                retried_limit = true;
+                                continue 'download;
+                            }
                             if flood_wait_secs(&err).is_some() {
                                 note_transfer_flood(dc_id, TransferClass::Download, &err);
                                 return Err(err);
@@ -1615,11 +1630,12 @@ where
     let mut file = fs::File::create(dest_path).map_err(|e| MtprotoError::Message(e.to_string()))?;
     let written = write(&mut file);
     if written.is_ok()
-        && let Err(e) = file.flush() {
-            drop(file);
-            let _ = fs::remove_file(dest_path);
-            return Err(MtprotoError::Message(e.to_string()));
-        }
+        && let Err(e) = file.flush()
+    {
+        drop(file);
+        let _ = fs::remove_file(dest_path);
+        return Err(MtprotoError::Message(e.to_string()));
+    }
     drop(file);
     match written {
         Ok(()) => Ok(dest_path.display().to_string()),

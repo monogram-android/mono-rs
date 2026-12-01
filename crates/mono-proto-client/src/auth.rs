@@ -167,6 +167,16 @@ pub fn connect_with_binding(
     handle: u64,
     negotiate: impl FnMut(&[u8], i32, i64) -> Result<crate::bind_temp::BoundTemp, MtprotoError>,
 ) -> Result<(), MtprotoError> {
+    connect_session(handle, true)?;
+    crate::bind_temp::prepare_extra_main_sessions(handle, negotiate)
+}
+
+/// Restore the primary session before prewarming optional read lanes.
+pub fn connect_primary(handle: u64) -> Result<(), MtprotoError> {
+    connect_session(handle, false)
+}
+
+fn connect_session(handle: u64, refresh_config: bool) -> Result<(), MtprotoError> {
     with_client_mut(handle, |state| {
         if state.session_dead {
             // A server-revoked key must never be reused. Auth flow will create
@@ -181,7 +191,7 @@ pub fn connect_with_binding(
             let cached =
                 mono_proto_runtime::dns_txt::apply_fresh_cache(&state.session_path, home_dc);
             ensure_ready(state)?;
-            if !cached {
+            if !cached && (refresh_config || state.user_id.is_none()) {
                 mono_proto_runtime::dns_txt::refresh_home_from_backup(
                     &state.session_path,
                     home_dc,
@@ -194,6 +204,7 @@ pub fn connect_with_binding(
             ensure_ready(state)?;
         }
         if state.user_id.is_some()
+            && refresh_config
             && !state.test_dc
             && !mono_proto_runtime::scheduler::main_session_allowance_known()
         {
@@ -211,9 +222,11 @@ pub fn connect_with_binding(
         }
         recover_imported_user(state)?;
         Ok(())
-    })?;
-    crate::bind_temp::prepare_extra_main_sessions(handle, negotiate)?;
-    Ok(())
+    })
+}
+
+pub fn warm_read_lanes(handle: u64) -> Result<(), MtprotoError> {
+    crate::bind_temp::prepare_extra_main_sessions(handle, crate::bind_temp::negotiate_bound_temp)
 }
 
 fn recover_imported_user(state: &mut ClientState) -> Result<(), MtprotoError> {
@@ -246,6 +259,12 @@ pub fn is_authorized(handle: u64) -> Result<bool, MtprotoError> {
     Ok(!data.session_dead
         && data.user_id.is_some()
         && data.home_auth_key.as_ref().map(Vec::len) == Some(256))
+}
+
+pub fn self_user_id(handle: u64) -> Option<i64> {
+    get_client(handle)
+        .ok()
+        .and_then(|client| client.data.lock().user_id)
 }
 
 pub fn is_auth_restart(err: &MtprotoError) -> bool {
@@ -443,13 +462,15 @@ pub fn logout(handle: u64) -> Result<(), MtprotoError> {
 
         let dc = state.snapshot.dc_id;
         if let Ok(Some(token)) = &remote
-            && !token.is_empty() && token.len() <= 256 {
-                state.logout_tokens.push(token.clone());
-                if state.logout_tokens.len() > 20 {
-                    let keep_from = state.logout_tokens.len() - 20;
-                    state.logout_tokens.drain(..keep_from);
-                }
+            && !token.is_empty()
+            && token.len() <= 256
+        {
+            state.logout_tokens.push(token.clone());
+            if state.logout_tokens.len() > 20 {
+                let keep_from = state.logout_tokens.len() - 20;
+                state.logout_tokens.drain(..keep_from);
             }
+        }
         state.user_id = None;
         state.peers.clear();
         state.updates = None;

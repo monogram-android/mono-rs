@@ -1,19 +1,23 @@
 use std::cell::RefCell;
+use std::time::Instant;
 
 use mono_proto_transport::PaddedIntermediate;
+use mono_proto_types::events::{UpdatePacket, UpdatePacketOrigin};
 
 use crate::tcp::ObfuscatedTcp;
 
 /// Reused obfuscated TCP for sequential RPCs on one client (new socket per RPC times out).
 pub struct LiveTransport {
     pub ping_sent: Option<std::time::Instant>,
-    pub updates: Vec<Vec<u8>>,
+    /// Completion of account difference recovery on this transport.
+    pub updates_caught_up_at: Option<Instant>,
+    pub updates: Vec<UpdatePacket>,
     pub updates_bytes: usize,
     pub dc_id: i32,
     pub endpoint: String,
     pub conn: ObfuscatedTcp,
     pub framing: PaddedIntermediate,
-    pub input: Vec<u8>,
+    pub input: super::framing::FramedInput,
     pub recv_buf: Vec<u8>,
     /// Last send/recv on this TCP; stale reuse probes ping first.
     pub last_io: std::time::Instant,
@@ -53,6 +57,17 @@ pub fn drop_live_transport() {
     });
 }
 
+/// Change the recovery boundary for the currently parked transport only.
+pub fn set_update_catch_up(dc_id: i32, completed_at: Option<Instant>) {
+    LIVE.with(|cell| {
+        if let Some(Some(transport)) = cell.borrow_mut().last_mut()
+            && transport.dc_id == dc_id
+        {
+            transport.updates_caught_up_at = completed_at;
+        }
+    });
+}
+
 pub fn take_live(dc_id: i32) -> Option<LiveTransport> {
     LIVE.with(|cell| {
         let mut stack = cell.borrow_mut();
@@ -71,7 +86,7 @@ pub fn queue_rpc_updates(dc_id: i32, body: Vec<u8>) -> Result<(), crate::Mtproto
     let mut transport = take_live(dc_id).ok_or_else(|| {
         crate::MtprotoError::Message("management updates require recovery".into())
     })?;
-    super::framing::queue_update(&mut transport, body)?;
+    super::framing::queue_update(&mut transport, body, UpdatePacketOrigin::RpcResponse)?;
     put_live(transport);
     Ok(())
 }

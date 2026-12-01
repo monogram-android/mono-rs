@@ -388,7 +388,7 @@ fn native_retry_local_reconnect_and_request_cancellation() {
             &mut second.recv_buf,
         )
         .unwrap();
-        let packet = trim_padded_mtproto_packet(&packet);
+        let packet = trim_padded_mtproto_packet(&packet.payload);
         let inbound = engine
             .open_inbound(packet, &SystemClock, true, 4096)
             .unwrap();

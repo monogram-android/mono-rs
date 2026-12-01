@@ -3,6 +3,7 @@
 //! https://core.telegram.org/api/optimisation
 
 use std::cell::RefCell;
+use std::collections::{BTreeMap, btree_map::Entry};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -32,6 +33,7 @@ pub struct TransferPolicy {
     chunk_size: AtomicI32,
     file_part: AtomicUsize,
     progress: RwLock<Option<ProgressCallback>>,
+    progress_by_destination: RwLock<BTreeMap<String, ProgressCallback>>,
     pub floods: parking_lot::Mutex<crate::transfer_window::FloodScope>,
     pub queue_limits: parking_lot::Mutex<(usize, usize)>,
     downloads: parking_lot::Mutex<ActiveDownloads>,
@@ -57,6 +59,7 @@ impl TransferPolicy {
             chunk_size: AtomicI32::new(DEFAULT_CHUNK),
             file_part: AtomicUsize::new(FILE_PART_FAST),
             progress: RwLock::new(None),
+            progress_by_destination: RwLock::new(BTreeMap::new()),
             floods: parking_lot::Mutex::new(crate::transfer_window::FloodScope::new()),
             queue_limits: parking_lot::Mutex::new((5, 2)),
             downloads: parking_lot::Mutex::new(ActiveDownloads::default()),
@@ -247,9 +250,44 @@ impl TransferPolicy {
     }
 
     pub fn notify(&self, path: &str, downloaded: i64, total: i64) {
-        if let Some(callback) = self.progress.read().as_ref() {
+        if let Some(callback) = self.progress_callback() {
             callback(path, downloaded, total);
         }
+        let listener = self.progress_by_destination.read().get(path).cloned();
+        if let Some(callback) = listener {
+            callback(path, downloaded, total);
+        }
+    }
+
+    /// Adds a listener for a caller-owned destination without replacing account progress.
+    pub fn observe_progress(
+        self: &Arc<Self>,
+        path: String,
+        callback: ProgressCallback,
+    ) -> Option<ProgressObserver> {
+        let mut observers = self.progress_by_destination.write();
+        let Entry::Vacant(entry) = observers.entry(path.clone()) else {
+            return None;
+        };
+        entry.insert(callback);
+        Some(ProgressObserver {
+            policy: self.clone(),
+            path,
+        })
+    }
+}
+
+pub struct ProgressObserver {
+    policy: Arc<TransferPolicy>,
+    path: String,
+}
+
+impl Drop for ProgressObserver {
+    fn drop(&mut self) {
+        self.policy
+            .progress_by_destination
+            .write()
+            .remove(&self.path);
     }
 }
 

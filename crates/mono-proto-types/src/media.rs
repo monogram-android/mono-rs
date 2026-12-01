@@ -33,7 +33,12 @@ pub enum MediaLocation {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum MediaRefreshSource {
-    InlineBot { chat_id: i64, bot_id: i64, query: String, offset: String },
+    InlineBot {
+        chat_id: i64,
+        bot_id: i64,
+        query: String,
+        offset: String,
+    },
     SavedGifs,
     CustomEmoji,
 }

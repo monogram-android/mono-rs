@@ -367,3 +367,155 @@ fn album_entry_preserves_caption_entities_and_literal_fallback() {
             .is_err()
     );
 }
+
+fn synthetic_pcm_wav(sample_rate: u32, duration_ms: u32) -> Vec<u8> {
+    let total_frames = (sample_rate * duration_ms) / 1000;
+    let data_bytes = total_frames * 2;
+    let riff_size = 36 + data_bytes;
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&riff_size.to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+    for i in 0..total_frames {
+        let amp = if i < total_frames / 2 { 4_000 } else { 24_000 };
+        let sample: i16 = if (i / 8) % 2 == 0 { amp } else { -amp };
+        wav.extend_from_slice(&sample.to_le_bytes());
+    }
+    wav
+}
+
+#[test]
+fn voice_upload_builds_audio_attribute_with_mime_and_optional_waveform() {
+    use mono_proto::codec::TlEncode;
+
+    let input = InputFile::InputFile(InputFileConstructor {
+        id: 101,
+        parts: 1,
+        name: "voice.ogg".into(),
+        md5_checksum: String::new(),
+    });
+
+    // OGG voice note without local WAV file: audio/ogg and no waveform flag.
+    let mut ogg_item = item(std::path::Path::new("voice.ogg"), "voice");
+    ogg_item.file_name = "voice.ogg".into();
+    ogg_item.duration = 7;
+    let InputMedia::InputMediaUploadedDocument(ogg_doc) =
+        input_media(&ogg_item, input.clone()).unwrap()
+    else {
+        panic!("expected uploaded document for voice");
+    };
+    assert_eq!(ogg_doc.mime_type, "audio/ogg");
+    assert_eq!(ogg_doc.flags, 0);
+    assert!(ogg_doc.force_file.is_none());
+    let Vector::Vector(attrs) = *ogg_doc.attributes;
+    let audio = attrs
+        .field_1
+        .iter()
+        .find_map(|attr| match attr.as_ref() {
+            DocumentAttribute::DocumentAttributeAudio(a) => Some(a),
+            _ => None,
+        })
+        .expect("DocumentAttributeAudio");
+    assert!(audio.voice.is_some());
+    assert_eq!(audio.duration, 7);
+    assert!(audio.waveform.is_none());
+    assert_eq!(audio.flags, DocumentAttributeAudioConstructor::VOICE_FLAG);
+    let mut encoded = mono_proto::codec::Encoder::new();
+    audio
+        .encode(&mut encoded)
+        .expect("TL encode ogg audio attribute");
+
+    let packed = pack_5bit_waveform(&[0., 0.25, 0.5, 1.]);
+    let InputMedia::InputMediaUploadedDocument(recorded) =
+        uploaded_document(&ogg_item, input.clone(), false, Some(&packed))
+    else {
+        panic!("expected recorded voice document");
+    };
+    let Vector::Vector(attributes) = *recorded.attributes;
+    let recorded_audio = attributes
+        .field_1
+        .iter()
+        .find_map(|attribute| match attribute.as_ref() {
+            DocumentAttribute::DocumentAttributeAudio(audio) => Some(audio),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(recorded.mime_type, "audio/ogg");
+    assert_eq!(recorded_audio.duration, 7);
+    assert_eq!(recorded_audio.waveform.as_deref(), Some(packed.as_slice()));
+    assert_eq!(
+        recorded_audio.flags,
+        DocumentAttributeAudioConstructor::VOICE_FLAG
+            | DocumentAttributeAudioConstructor::WAVEFORM_FLAG
+    );
+    recorded_audio
+        .encode(&mut mono_proto::codec::Encoder::new())
+        .unwrap();
+
+    // Local WAV voice note: audio/wav, WAV-derived duration fallback, and 5-bit waveform.
+    let wav_path = temp_file("voice.wav", 0);
+    std::fs::write(&wav_path, synthetic_pcm_wav(16_000, 2_000)).unwrap();
+    let mut wav_item = item(&wav_path, "voice");
+    wav_item.file_name = "voice.wav".into();
+    wav_item.duration = 0;
+    let InputMedia::InputMediaUploadedDocument(wav_doc) =
+        input_media(&wav_item, input.clone()).unwrap()
+    else {
+        panic!("expected uploaded document for wav voice");
+    };
+    assert_eq!(wav_doc.mime_type, "audio/wav");
+    let Vector::Vector(wav_attrs) = *wav_doc.attributes;
+    let wav_audio = wav_attrs
+        .field_1
+        .iter()
+        .find_map(|attr| match attr.as_ref() {
+            DocumentAttribute::DocumentAttributeAudio(a) => Some(a),
+            _ => None,
+        })
+        .expect("DocumentAttributeAudio");
+    assert!(wav_audio.voice.is_some());
+    assert_eq!(wav_audio.duration, 2);
+    assert_eq!(
+        wav_audio.flags,
+        DocumentAttributeAudioConstructor::VOICE_FLAG
+            | DocumentAttributeAudioConstructor::WAVEFORM_FLAG
+    );
+    let waveform = wav_audio.waveform.as_ref().expect("5-bit waveform");
+    assert_eq!(waveform.len(), (VOICE_WAVEFORM_SAMPLES * 5).div_ceil(8));
+    let first_sample = waveform[0] & 0x1F;
+    let last_bit = (VOICE_WAVEFORM_SAMPLES - 1) * 5;
+    let lo = u16::from(waveform[last_bit / 8]);
+    let hi = waveform
+        .get(last_bit / 8 + 1)
+        .copied()
+        .map(u16::from)
+        .unwrap_or(0);
+    let last_sample = ((lo | (hi << 8)) >> (last_bit % 8)) & 0x1F;
+    assert!(last_sample > u16::from(first_sample));
+    let mut wav_encoded = mono_proto::codec::Encoder::new();
+    wav_audio
+        .encode(&mut wav_encoded)
+        .expect("TL encode wav audio attribute");
+
+    // Explicit mime_type overrides extension inference, and voice is rejected in albums.
+    wav_item.mime_type = "audio/ogg".into();
+    wav_item.duration = 9;
+    let InputMedia::InputMediaUploadedDocument(override_doc) =
+        input_media(&wav_item, input).unwrap()
+    else {
+        panic!("expected uploaded document");
+    };
+    assert_eq!(override_doc.mime_type, "audio/ogg");
+    assert!(validate_album(&["voice", "voice"]).is_err());
+
+    let _ = std::fs::remove_file(&wav_path);
+}

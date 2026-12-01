@@ -4,44 +4,81 @@
 use crate::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use mono_proto::latest::api::{
-    Chat as TlChat, ChatPhoto, Dialog, InputPeer, InputPeerEmptyConstructor, Message,
-    MessagesDialogs, MessagesGetDialogsRequest, MessagesGetPinnedDialogsRequest,
-    MessagesPeerDialogs, Peer, PeerNotifySettings, True, TrueConstructor, User, Vector,
+    Chat as TlChat, ChatPhoto, Dialog, DraftMessage, InputPeer, InputPeerEmptyConstructor, Message,
+    MessageEntity, MessageMedia, MessagesDialogs, MessagesGetDialogsRequest,
+    MessagesGetPinnedDialogsRequest, MessagesPeerDialogs, Peer, PeerNotifySettings, True,
+    TrueConstructor, User, Vector,
 };
 use mono_proto_session::Snapshot;
 
 use super::peers::{cache_from_users_chats, index_users_chats, title_for_peer};
-use super::preview::message_preview;
+use super::preview::{chat_list_media_word, message_preview};
 use crate::api_invoke;
-use crate::emoji_status::emoji_status_document_id;
+use crate::emoji_status::emoji_status_parts;
 use crate::media::{self, MediaIndex};
 use crate::peers::{
     self, CachedPeer, chat_id_for_channel, chat_id_for_chat, chat_id_for_user,
     input_peer_from_cached, peer_chat_id, vector_boxed_items, vector_items,
 };
 use crate::presence::user_status_parts;
-use crate::{ChatDto, DialogsCursorDto, DialogsPageDto, MtprotoError};
+use crate::{ChatDto, DialogPreviewCache, DialogsCursorDto, DialogsPageDto, MtprotoError};
+
+fn mute_deadline(settings: &PeerNotifySettings) -> Option<i32> {
+    let PeerNotifySettings::PeerNotifySettings(s) = settings else {
+        return None;
+    };
+    s.mute_until
+}
+
+fn preview_cache(
+    m: &mono_proto::latest::api::MessageConstructor,
+    media_kind: Option<&str>,
+) -> Option<DialogPreviewCache> {
+    if m.noforwards.is_some()
+        || m.ttl_period.is_some()
+        || m.restriction_reason.is_some()
+        || m.legacy.is_some()
+        || m.rich_message.is_some()
+        || m.entities.as_deref().is_some_and(|entities| {
+            vector_boxed_items(entities)
+                .any(|e| matches!(e, MessageEntity::MessageEntitySpoiler(_)))
+        })
+        || matches!(m.media.as_deref(), Some(MessageMedia::MessageMediaPhoto(p)) if p.ttl_seconds.is_some() || p.spoiler.is_some())
+        || matches!(m.media.as_deref(), Some(MessageMedia::MessageMediaDocument(d)) if d.ttl_seconds.is_some() || d.spoiler.is_some())
+    {
+        return Some(DialogPreviewCache::Omit);
+    }
+    let edit_date = m.edit_date.map(i64::from);
+    if matches!(
+        m.media.as_deref(),
+        None | Some(MessageMedia::MessageMediaEmpty(_))
+    ) && !m.message.trim().is_empty()
+    {
+        Some(DialogPreviewCache::Text { edit_date })
+    } else {
+        media_kind
+            .and_then(chat_list_media_word)
+            .map(|label| DialogPreviewCache::Media {
+                label: label.into(),
+                edit_date,
+            })
+    }
+}
 
 pub fn is_muted(settings: &PeerNotifySettings) -> bool {
-    let PeerNotifySettings::PeerNotifySettings(s) = settings else {
-        return false;
-    };
-    let until = s.mute_until.unwrap_or(0);
+    let until = mute_deadline(settings).unwrap_or(0);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i32)
+        .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    until > now
+    i64::from(until) > now
 }
 
 /// True when the dialog carries its own mute setting instead of inheriting the peer type default
 /// (`account.getNotifySettings` for users/chats/broadcasts). Telegram clients treat a missing
 /// `mute_until` flag as "inherited", and an explicitly past `mute_until` as "not muted".
 pub fn is_mute_override(settings: &PeerNotifySettings) -> bool {
-    let PeerNotifySettings::PeerNotifySettings(s) = settings else {
-        return false;
-    };
-    s.mute_until.is_some()
+    mute_deadline(settings).is_some()
 }
 
 pub fn get_dialogs(
@@ -99,6 +136,7 @@ pub fn get_dialogs_page(
 pub enum PinnedDialogs {
     BestEffort,
     Required,
+    Deferred,
 }
 
 pub fn get_dialogs_page_with_pins(
@@ -131,7 +169,14 @@ pub fn get_dialogs_page_with_pins(
         limit: 40,
         hash: 0,
     };
-    let response: MessagesDialogs = api_invoke::invoke_api(snapshot, api_id, request)?;
+    let head = offset_date == 0 && offset_id == 0 && offset_peer_id == 0;
+    let response: MessagesDialogs = if head {
+        trace_dialog_head_rpc("ordinary", folder_id, || {
+            api_invoke::invoke_api(snapshot, api_id, request)
+        })?
+    } else {
+        api_invoke::invoke_api(snapshot, api_id, request)?
+    };
     if matches!(response, MessagesDialogs::MessagesDialogsNotModified(_)) {
         return Ok(DialogsPageDto::default());
     }
@@ -145,16 +190,37 @@ pub fn get_dialogs_page_with_pins(
         },
         pins,
         || {
-            fetch_pinned_dialogs(
-                snapshot,
-                api_id,
-                peers,
-                media_index,
-                channel_pts,
-                folder_id.unwrap_or(0),
-            )
+            trace_dialog_head_rpc("pinned", folder_id, || {
+                fetch_pinned_dialogs(
+                    snapshot,
+                    api_id,
+                    peers,
+                    media_index,
+                    channel_pts,
+                    folder_id.unwrap_or(0),
+                )
+            })
         },
     )
+}
+
+fn trace_dialog_head_rpc<T>(
+    stage: &str,
+    folder_id: Option<i32>,
+    run: impl FnOnce() -> Result<T, MtprotoError>,
+) -> Result<T, MtprotoError> {
+    if std::env::var_os("MONOGRAM_STARTUP_TRACE").as_deref() != Some("1".as_ref()) {
+        return run();
+    }
+    let started = std::time::Instant::now();
+    let result = run();
+    eprintln!(
+        "monogram.dialogs head={stage} folder={} ok={} elapsed_ms={}",
+        folder_id.unwrap_or(0),
+        result.is_ok(),
+        started.elapsed().as_millis(),
+    );
+    result
 }
 
 pub(super) fn finish_dialogs_page(
@@ -166,7 +232,11 @@ pub(super) fn finish_dialogs_page(
     if page.next_cursor == Some(offset) {
         page.next_cursor = None;
     }
-    if offset.offset_date == 0 && offset.offset_id == 0 && offset.offset_peer_id == 0 {
+    if !matches!(pins, PinnedDialogs::Deferred)
+        && offset.offset_date == 0
+        && offset.offset_id == 0
+        && offset.offset_peer_id == 0
+    {
         match fetch_pinned() {
             Ok(pinned) => page.chats = merge_pinned_prefix(pinned, page.chats),
             Err(error) if matches!(pins, PinnedDialogs::Required) => return Err(error),
@@ -246,7 +316,7 @@ fn raw_dialogs_cursor(
     })
 }
 
-fn fetch_pinned_dialogs(
+pub fn fetch_pinned_dialogs(
     snapshot: &mut Snapshot,
     api_id: i32,
     peers: &mut HashMap<i64, CachedPeer>,
@@ -296,12 +366,14 @@ pub fn map_peer_dialogs(
             Option<String>,
             Option<String>,
             Option<i64>,
-            Option<i64>,
+            Option<(i64, Option<i64>)>,
         ),
     > = HashMap::new();
     let mut poll_peers: HashSet<i64> = HashSet::new();
     let mut verified_ids: HashSet<i64> = HashSet::new();
+    let mut peer_warnings: HashMap<i64, (bool, bool)> = HashMap::new();
     let mut known_photos: HashSet<i64> = HashSet::new();
+    let mut retainable_peers: HashSet<i64> = HashSet::new();
     for user in &user_list {
         if let User::User(u) = user {
             let chat_id = chat_id_for_user(u.id);
@@ -311,8 +383,17 @@ pub fn map_peer_dialogs(
             if u.verified.is_some() {
                 verified_ids.insert(chat_id);
             }
+            if u.scam.is_some() || u.fake.is_some() {
+                peer_warnings.insert(chat_id, (u.scam.is_some(), u.fake.is_some()));
+            }
             if u.min.is_none() {
                 known_photos.insert(chat_id);
+                if u.deleted.is_none()
+                    && u.restriction_reason.is_none()
+                    && peers::require_usable_peer(peers, chat_id).is_ok()
+                {
+                    retainable_peers.insert(chat_id);
+                }
             }
             let photo_key = media_index
                 .get(&(chat_id, 0))
@@ -327,7 +408,7 @@ pub fn map_peer_dialogs(
                     photo_key,
                     peer_status,
                     peer_status_at,
-                    emoji_status_document_id(u.emoji_status.as_ref().map(|s| s.as_ref())),
+                    emoji_status_parts(u.emoji_status.as_deref()),
                 ),
             );
         }
@@ -356,6 +437,9 @@ pub fn map_peer_dialogs(
                 if c.verified.is_some() {
                     verified_ids.insert(chat_id);
                 }
+                if c.scam.is_some() || c.fake.is_some() {
+                    peer_warnings.insert(chat_id, (c.scam.is_some(), c.fake.is_some()));
+                }
                 if c.min.is_none() && matches!(c.photo.as_ref(), ChatPhoto::ChatPhotoEmpty(_)) {
                     known_photos.insert(chat_id);
                 }
@@ -370,9 +454,27 @@ pub fn map_peer_dialogs(
                         photo_key,
                         None,
                         None,
-                        emoji_status_document_id(c.emoji_status.as_ref().map(|s| s.as_ref())),
+                        emoji_status_parts(c.emoji_status.as_deref()),
                     ),
                 );
+            }
+            _ => {}
+        }
+    }
+    for chat in &chat_list {
+        match chat {
+            TlChat::Chat(c)
+                if c.noforwards.is_none() && c.left.is_none() && c.deactivated.is_none() =>
+            {
+                retainable_peers.insert(chat_id_for_chat(c.id));
+            }
+            TlChat::Channel(c)
+                if c.min.is_none()
+                    && c.noforwards.is_none()
+                    && c.left.is_none()
+                    && c.restriction_reason.is_none() =>
+            {
+                retainable_peers.insert(chat_id_for_channel(c.id));
             }
             _ => {}
         }
@@ -381,16 +483,45 @@ pub fn map_peer_dialogs(
 
     let mut last_by_peer: crate::IndexMap<
         i64,
-        (Option<String>, Option<i64>, Option<String>, i32, bool),
+        (
+            Option<String>,
+            Option<i64>,
+            Option<String>,
+            i32,
+            bool,
+            Option<String>,
+            Option<DialogPreviewCache>,
+        ),
     > = crate::IndexMap::default();
     for msg in vector_boxed_items(&messages) {
         let indexed = media::index_message_media(msg, media_index);
         if let Some((id, date, text, outgoing)) =
             message_preview(msg, &user_names, &chat_meta, &indexed)
         {
-            let chat_id = match msg {
-                Message::Message(m) => peer_chat_id(&m.peer_id),
-                Message::MessageService(m) => peer_chat_id(&m.peer_id),
+            let (chat_id, sender_name, cache) = match msg {
+                Message::Message(m) => {
+                    let chat_id = peer_chat_id(&m.peer_id);
+                    let sender_name = if outgoing {
+                        None
+                    } else {
+                        m.from_id.as_ref().and_then(|p| {
+                            let sid = peer_chat_id(p);
+                            user_names
+                                .get(&sid)
+                                .or_else(|| match p.as_ref() {
+                                    Peer::PeerUser(u) => user_names.get(&u.user_id),
+                                    _ => None,
+                                })
+                                .map(|s| s.to_string())
+                        })
+                    };
+                    (
+                        chat_id,
+                        sender_name,
+                        preview_cache(m, indexed.kind.as_deref()),
+                    )
+                }
+                Message::MessageService(m) => (peer_chat_id(&m.peer_id), None, None),
                 _ => continue,
             };
             let thumb = indexed.thumb_cache_key;
@@ -398,10 +529,18 @@ pub fn map_peer_dialogs(
                 .entry(chat_id)
                 .and_modify(|e| {
                     if e.1.map(|d| date >= d).unwrap_or(true) {
-                        *e = (text.clone(), Some(date), thumb.clone(), id, outgoing);
+                        *e = (
+                            text.clone(),
+                            Some(date),
+                            thumb.clone(),
+                            id,
+                            outgoing,
+                            sender_name.clone(),
+                            cache.clone(),
+                        );
                     }
                 })
-                .or_insert((text, Some(date), thumb, id, outgoing));
+                .or_insert((text, Some(date), thumb, id, outgoing, sender_name, cache));
         }
     }
 
@@ -428,20 +567,36 @@ pub fn map_peer_dialogs(
         if is_channel {
             merge_channel_pts(channel_pts, chat_id, d.pts);
         }
-        let (preview, date, last_thumb, last_id, last_outgoing) = last_by_peer
-            .shift_remove(&chat_id)
-            .unwrap_or((None, None, None, 0, false));
-        let (
-            is_contact,
-            is_bot,
-            photo_cache_key,
-            peer_status,
-            peer_status_at,
-            emoji_status_document_id,
-        ) = extras
-            .get(&chat_id)
-            .cloned()
-            .unwrap_or((false, false, None, None, None, None));
+        let (preview, date, last_thumb, last_id, last_outgoing, last_sender_name, cache) =
+            last_by_peer.shift_remove(&chat_id).unwrap_or_default();
+        let last_message_cache = if last_id <= 0
+            || last_id != d.top_message
+            || !meta.can_view
+            || meta.left
+            || !meta.write_access_known
+            || !meta.can_forward
+            || !retainable_peers.contains(&chat_id)
+        {
+            Some(DialogPreviewCache::Omit)
+        } else {
+            cache
+        };
+        let draft_text = d.draft.as_deref().and_then(|draft| match draft {
+            DraftMessage::DraftMessage(m) if !m.message.trim().is_empty() => {
+                Some(m.message.clone())
+            }
+            _ => None,
+        });
+        let cloud_draft = d
+            .draft
+            .as_deref()
+            .map(|draft| crate::drafts::draft_from_wire(chat_id, None, false, draft, 0));
+        let (is_contact, is_bot, photo_cache_key, peer_status, peer_status_at, emoji_status) =
+            extras
+                .get(&chat_id)
+                .cloned()
+                .unwrap_or((false, false, None, None, None, None));
+        let (is_scam, is_fake) = peer_warnings.get(&chat_id).copied().unwrap_or_default();
         out.push(ChatDto {
             id: chat_id,
             title: title.into(),
@@ -451,16 +606,20 @@ pub fn map_peer_dialogs(
             left: meta.left,
             unread_count: d.unread_count,
             last_message_preview: preview,
+            last_message_cache,
             last_message_date: date,
             archived: d.folder_id == Some(1),
             muted: is_muted(&d.notify_settings),
             mute_override: is_mute_override(&d.notify_settings),
+            mute_until: mute_deadline(&d.notify_settings),
             unread_mark: d.unread_mark.is_some(),
             unread_mentions_count: d.unread_mentions_count,
             unread_reactions_count: d.unread_reactions_count,
             is_contact,
             is_bot,
             is_verified: verified_ids.contains(&chat_id),
+            is_scam,
+            is_fake,
             photo_known: photo_cache_key.is_some() || known_photos.contains(&chat_id),
             photo_cache_key,
             pinned: d.pinned.is_some(),
@@ -478,12 +637,16 @@ pub fn map_peer_dialogs(
             can_forward: meta.can_forward,
             can_delete_others: meta.can_delete_others,
             can_manage_topics: meta.can_manage_topics,
-            emoji_status_document_id,
+            emoji_status_document_id: emoji_status.map(|(id, _)| id),
+            emoji_status_until: emoji_status.and_then(|(_, until)| until),
             last_message_outgoing: last_outgoing,
             // Dialogs carry the channel flag only; `translations_disabled`
             // needs full peer info and is filled on demand.
             translations_disabled: false,
             autotranslation: meta.autotranslation,
+            draft_text,
+            cloud_draft,
+            last_message_sender_name: last_sender_name.filter(|_| is_group && !is_channel),
         });
     }
     out

@@ -23,7 +23,18 @@ fn upload_lanes_bind_on_first_use_and_remain_available_in_parallel() {
             expires_at: unix_now() + 3600,
         })
     };
-    prepare_extra_main_sessions(handle, negotiate).unwrap();
+    prepare_extra_main_sessions(handle, |key, dc, offset| {
+        let _interactive = client
+            .main_gate
+            .try_acquire(mono_proto_runtime::scheduler::RequestClass::InteractiveRead)
+            .expect("temporary-key network setup must leave the main gate available");
+        let _main = client
+            .main
+            .try_lock()
+            .expect("temporary-key network setup must leave the main session available");
+        negotiate(key, dc, offset)
+    })
+    .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert!(
         client

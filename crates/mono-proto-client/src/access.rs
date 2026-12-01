@@ -178,7 +178,6 @@ pub fn with_client_mut_binding<T>(
     io.snapshot = state.snapshot.clone();
     if snapshot_changed || state.session_dead {
         io.pending_push = Default::default();
-        io.last_difference = None;
     }
     let identity_changed =
         before_user_id != state.user_id || before_snapshot.auth_key != state.snapshot.auth_key;
@@ -305,7 +304,6 @@ pub fn with_client_mut_binding<T>(
                 rpc.temp_expires_at = 0;
                 rpc.transport = None;
                 rpc.pending_push = Default::default();
-                rpc.last_difference = None;
                 if io.temp_expires_at == 0 && io.perm_key.is_none() {
                     rpc.snapshot = fork_session(&io.snapshot);
                 }
@@ -469,7 +467,6 @@ pub fn with_read_lane<T>(
     io.snapshot = state.snapshot.clone();
     if snapshot_changed || state.session_dead {
         io.pending_push = Default::default();
-        io.last_difference = None;
     }
     let persist_needed = {
         let mut d = client.data.lock();

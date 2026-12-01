@@ -8,6 +8,7 @@ use mono_proto_media::media::MediaIndex;
 use mono_proto_media::persistence::media_to_index;
 use mono_proto_runtime::{scheduler, tcp};
 use mono_proto_session::{OsRandom, Snapshot};
+use mono_proto_storage::client_session::ClientSession;
 use mono_proto_types::collections::{HashMap, HashMapExt, HashSet, HashSetExt};
 use parking_lot::Mutex;
 use std::path::PathBuf;
@@ -32,22 +33,33 @@ pub fn create_encrypted_client(
             .map_err(|_| {
                 mono_proto_types::MtprotoError::Message("session key unavailable".into())
             })?;
-    FileSessionStore::new(&session_path)
+    let path = PathBuf::from(session_path);
+    let loaded = FileSessionStore::new(&path)
         .load()
         .map_err(|_| mono_proto_types::MtprotoError::Message("session restore failed".into()))?;
-    let handle = create_client(api_id, api_hash, session_path);
+    let handle = build_client(api_id, api_hash, path, loaded, false);
     drop(guard);
     Ok(handle)
 }
 
 pub fn create_client(api_id: i32, api_hash: String, session_path: String) -> u64 {
-    let connections = Arc::new(tcp::ConnectionControl::default());
     let path = PathBuf::from(session_path);
     let store = FileSessionStore::new(&path);
     let (loaded, load_failed) = match store.load() {
         Ok(session) => (session, false),
         Err(_) => (None, true),
     };
+    build_client(api_id, api_hash, path, loaded, load_failed)
+}
+
+fn build_client(
+    api_id: i32,
+    api_hash: String,
+    path: PathBuf,
+    loaded: Option<ClientSession>,
+    load_failed: bool,
+) -> u64 {
+    let connections = Arc::new(tcp::ConnectionControl::default());
     let channel_flood_until = loaded
         .as_ref()
         .filter(|s| s.user_id.is_some())
@@ -119,7 +131,6 @@ pub fn create_client(api_id: i32, api_hash: String, session_path: String) -> u64
     let upload_lanes = core::array::from_fn(|_| {
         Lane::new(SessionIo {
             pending_push: Default::default(),
-            last_difference: None,
             snapshot: fork_session(&snapshot),
             transport: None,
             temp_expires_at: 0,
@@ -146,6 +157,7 @@ pub fn create_client(api_id: i32, api_hash: String, session_path: String) -> u64
                 session_dead,
                 session_dead_reason: None,
                 last_history_chat_id: 0,
+                explicit_update_dialog: false,
                 channel_pts,
                 channel_recovery,
                 channel_flood_until,
@@ -175,7 +187,6 @@ pub fn create_client(api_id: i32, api_hash: String, session_path: String) -> u64
             main_gate: scheduler::LaneGate::new(),
             main: Mutex::new(SessionIo {
                 pending_push: Default::default(),
-                last_difference: None,
                 snapshot,
                 transport: None,
                 temp_expires_at: 0,
@@ -184,7 +195,6 @@ pub fn create_client(api_id: i32, api_hash: String, session_path: String) -> u64
             rpc: [
                 Lane::new(SessionIo {
                     pending_push: Default::default(),
-                    last_difference: None,
                     snapshot: rpc_snapshot,
                     transport: None,
                     temp_expires_at: 0,
@@ -192,7 +202,6 @@ pub fn create_client(api_id: i32, api_hash: String, session_path: String) -> u64
                 }),
                 Lane::new(SessionIo {
                     pending_push: Default::default(),
-                    last_difference: None,
                     snapshot: rpc_snapshot_b,
                     transport: None,
                     temp_expires_at: 0,
@@ -205,7 +214,6 @@ pub fn create_client(api_id: i32, api_hash: String, session_path: String) -> u64
                     Lane::new(SessionIo {
                         snapshot,
                         pending_push: Default::default(),
-                        last_difference: None,
                         transport: None,
                         temp_expires_at: 0,
                         perm_key: None,

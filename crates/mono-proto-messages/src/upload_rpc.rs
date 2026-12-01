@@ -12,15 +12,15 @@ use std::path::Path;
 use std::time::Duration;
 
 use mono_proto::latest::api::{
-    Bool, Document, DocumentAttribute, DocumentAttributeFilenameConstructor,
-    DocumentAttributeVideoConstructor, InputDocument, InputDocumentConstructor, InputFile,
-    InputFileBigConstructor, InputFileConstructor, InputMedia, InputMediaDocumentConstructor,
-    InputMediaPhotoConstructor, InputMediaUploadedDocumentConstructor,
-    InputMediaUploadedPhotoConstructor, InputPhoto, InputPhotoConstructor, InputSingleMedia,
-    InputSingleMediaConstructor, MessageMedia, MessagesEditMessageRequest,
-    MessagesSendMediaRequest, MessagesSendMultiMediaRequest, MessagesUploadMediaRequest, Photo,
-    True, TrueConstructor, Updates, UploadSaveBigFilePartRequest, UploadSaveFilePartRequest,
-    Vector, VectorConstructor,
+    Bool, Document, DocumentAttribute, DocumentAttributeAudioConstructor,
+    DocumentAttributeFilenameConstructor, DocumentAttributeVideoConstructor, InputDocument,
+    InputDocumentConstructor, InputFile, InputFileBigConstructor, InputFileConstructor, InputMedia,
+    InputMediaDocumentConstructor, InputMediaPhotoConstructor,
+    InputMediaUploadedDocumentConstructor, InputMediaUploadedPhotoConstructor, InputPhoto,
+    InputPhotoConstructor, InputSingleMedia, InputSingleMediaConstructor, MessageMedia,
+    MessagesEditMessageRequest, MessagesSendMediaRequest, MessagesSendMultiMediaRequest,
+    MessagesUploadMediaRequest, Photo, True, TrueConstructor, Updates,
+    UploadSaveBigFilePartRequest, UploadSaveFilePartRequest, Vector, VectorConstructor,
 };
 use mono_proto_session::Snapshot;
 
@@ -167,6 +167,36 @@ pub fn send_uploaded_with_options(
     entities_json: Option<&str>,
     options: &crate::SendOptions,
 ) -> Result<crate::OutgoingMessageResult, MtprotoError> {
+    send_uploaded_with_waveform(
+        snapshot,
+        api_id,
+        peers,
+        media_index,
+        chat_id,
+        item,
+        input,
+        reply_to_msg_id,
+        top_msg_id,
+        entities_json,
+        options,
+        None,
+    )
+}
+
+pub fn send_uploaded_with_waveform(
+    snapshot: &mut Snapshot,
+    api_id: i32,
+    peers: &HashMap<i64, CachedPeer>,
+    media_index: &mut MediaIndex,
+    chat_id: i64,
+    item: &UploadItemDto,
+    input: InputFile,
+    reply_to_msg_id: i32,
+    top_msg_id: i32,
+    entities_json: Option<&str>,
+    options: &crate::SendOptions,
+    voice_waveform: Option<&[u8]>,
+) -> Result<crate::OutgoingMessageResult, MtprotoError> {
     options.validate(item.random_id)?;
     if item.random_id == 0 {
         return Err(MtprotoError::Message(
@@ -174,7 +204,17 @@ pub fn send_uploaded_with_options(
         ));
     }
     let cached = peers::require_usable_peer(peers, chat_id)?;
-    let media = input_media(item, input)?;
+    let media = match voice_waveform {
+        Some(waveform)
+            if item.kind == "voice"
+                && !waveform.is_empty()
+                && waveform.len() <= (VOICE_WAVEFORM_SAMPLES * 5).div_ceil(8) =>
+        {
+            uploaded_document(item, input, false, Some(waveform))
+        }
+        Some(_) => return Err(MtprotoError::Message("invalid voice waveform".into())),
+        None => input_media(item, input)?,
+    };
     let random = if item.random_id != 0 {
         item.random_id
     } else {
@@ -222,9 +262,10 @@ pub fn send_uploaded_with_options(
         media_index,
     );
     if let Ok(ref result) = mapped
-        && let Some(ack) = implicit_ack(&updates, result, random) {
-            crate::rpc::enqueue_response(snapshot.dc_id, &ack)?;
-        }
+        && let Some(ack) = implicit_ack(&updates, result, random)
+    {
+        crate::rpc::enqueue_response(snapshot.dc_id, &ack)?;
+    }
     crate::rpc::enqueue_response(snapshot.dc_id, &updates)?;
     let mut result = mapped?;
     let dto = match &mut result {
@@ -582,7 +623,20 @@ fn mime_type(item: &UploadItemDto) -> String {
     match item.kind.as_str() {
         "photo" => "image/jpeg".into(),
         "video" => "video/mp4".into(),
+        "voice" => voice_mime_type(item),
         _ => "application/octet-stream".into(),
+    }
+}
+
+fn voice_mime_type(item: &UploadItemDto) -> String {
+    let ext = Path::new(&item.path)
+        .extension()
+        .or_else(|| Path::new(&item.file_name).extension())
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("wav") => "audio/wav".into(),
+        _ => "audio/ogg".into(),
     }
 }
 
@@ -726,15 +780,191 @@ fn input_media(item: &UploadItemDto, file: InputFile) -> Result<InputMedia, Mtpr
                 video: None,
             },
         )),
-        "video" => Ok(uploaded_document(item, file, false)),
-        "document" => Ok(uploaded_document(item, file, true)),
+        "video" | "voice" => Ok(uploaded_document(item, file, false, None)),
+        "document" => Ok(uploaded_document(item, file, true, None)),
         other => Err(MtprotoError::Message(format!(
             "unsupported upload kind {other}"
         ))),
     }
 }
 
-fn uploaded_document(item: &UploadItemDto, file: InputFile, force_file: bool) -> InputMedia {
+const MAX_WAV_WAVEFORM_BYTES: u64 = 64 * 1024 * 1024;
+const VOICE_WAVEFORM_SAMPLES: usize = 100;
+
+/// Pack normalized amplitudes (`0.0..=1.0`) into Telegram's 5-bit little-endian waveform bitstream.
+pub fn pack_5bit_waveform(amplitudes: &[f32]) -> Vec<u8> {
+    if amplitudes.is_empty() {
+        return Vec::new();
+    }
+    let total_bits = amplitudes.len() * 5;
+    let mut out = vec![0_u8; total_bits.div_ceil(8)];
+    for (idx, &amp) in amplitudes.iter().enumerate() {
+        let clamped = if amp.is_finite() {
+            amp.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let level = u16::from((clamped * 31.0).round().clamp(0.0, 31.0) as u8);
+        let bit_offset = idx * 5;
+        let byte_idx = bit_offset / 8;
+        let bit_shift = bit_offset % 8;
+        out[byte_idx] |= ((level << bit_shift) & 0xFF) as u8;
+        let high = (level << bit_shift) >> 8;
+        if high != 0 && byte_idx + 1 < out.len() {
+            out[byte_idx + 1] |= high as u8;
+        }
+    }
+    out
+}
+
+fn wav_voice_metadata(path: &Path) -> Option<(Option<Vec<u8>>, Option<i32>)> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() < 44 || meta.len() > MAX_WAV_WAVEFORM_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    parse_wav_waveform_and_duration(&bytes)
+}
+
+fn parse_wav_waveform_and_duration(bytes: &[u8]) -> Option<(Option<Vec<u8>>, Option<i32>)> {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut offset = 12usize;
+    let mut fmt_info: Option<(u16, u16, u32, u16, u16)> = None;
+    let mut data_slice: Option<&[u8]> = None;
+
+    while offset + 8 <= bytes.len() {
+        let chunk_id = &bytes[offset..offset + 4];
+        let chunk_len = u32::from_le_bytes([
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ]) as usize;
+        let payload_start = offset + 8;
+        let payload_end = payload_start.checked_add(chunk_len)?;
+        if payload_end > bytes.len() {
+            return None;
+        }
+        let payload = &bytes[payload_start..payload_end];
+        if chunk_id == b"fmt " {
+            if payload.len() < 16 {
+                return None;
+            }
+            let audio_format = u16::from_le_bytes([payload[0], payload[1]]);
+            let channels = u16::from_le_bytes([payload[2], payload[3]]);
+            let sample_rate = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
+            let block_align = u16::from_le_bytes([payload[12], payload[13]]);
+            let bits_per_sample = u16::from_le_bytes([payload[14], payload[15]]);
+            let valid_pcm = audio_format == 1 && matches!(bits_per_sample, 8 | 16 | 24 | 32);
+            let valid_float = audio_format == 3 && bits_per_sample == 32;
+            let expected_align = channels.saturating_mul(bits_per_sample / 8);
+            if (!valid_pcm && !valid_float)
+                || channels == 0
+                || channels > 8
+                || !(1000..=384_000).contains(&sample_rate)
+                || block_align == 0
+                || block_align != expected_align
+            {
+                return None;
+            }
+            fmt_info = Some((
+                audio_format,
+                channels,
+                sample_rate,
+                block_align,
+                bits_per_sample,
+            ));
+        } else if chunk_id == b"data" {
+            data_slice = Some(payload);
+        }
+        let padded_len = chunk_len.saturating_add(chunk_len & 1);
+        offset = payload_start.checked_add(padded_len)?;
+    }
+
+    let (audio_format, channels, sample_rate, block_align, bits_per_sample) = fmt_info?;
+    let pcm_bytes = data_slice.filter(|d| !d.is_empty())?;
+    let align = usize::from(block_align);
+    let total_frames = pcm_bytes.len() / align;
+    if total_frames == 0 {
+        return None;
+    }
+    let duration_secs = ((total_frames as f64 / f64::from(sample_rate)).round() as i32).max(1);
+    let bar_count = total_frames.min(VOICE_WAVEFORM_SAMPLES);
+    let bytes_per_sample = usize::from(bits_per_sample / 8);
+    let ch_count = usize::from(channels);
+    let stride = (total_frames / 4096).max(1);
+
+    let mut mono = Vec::with_capacity((total_frames / stride).max(1));
+    let mut frame_idx = 0usize;
+    while frame_idx < total_frames {
+        let frame = &pcm_bytes[frame_idx * align..(frame_idx + 1) * align];
+        let mut sum = 0.0f32;
+        for ch in 0..ch_count {
+            let off = ch * bytes_per_sample;
+            let amp = match (audio_format, bits_per_sample) {
+                (1, 8) => (f32::from(frame[off]) - 128.0) / 128.0,
+                (1, 16) => f32::from(i16::from_le_bytes([frame[off], frame[off + 1]])) / 32768.0,
+                (1, 24) => {
+                    let b0 = i32::from(frame[off]);
+                    let b1 = i32::from(frame[off + 1]) << 8;
+                    let b2 = i32::from(frame[off + 2] as i8) << 16;
+                    (b0 | b1 | b2) as f32 / 8_388_608.0
+                }
+                (1, 32) => {
+                    let s = i32::from_le_bytes([
+                        frame[off],
+                        frame[off + 1],
+                        frame[off + 2],
+                        frame[off + 3],
+                    ]);
+                    (s as f64 / 2_147_483_648.0) as f32
+                }
+                (3, 32) => {
+                    let s = f32::from_le_bytes([
+                        frame[off],
+                        frame[off + 1],
+                        frame[off + 2],
+                        frame[off + 3],
+                    ]);
+                    if s.is_finite() {
+                        s.clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    }
+                }
+                _ => 0.0,
+            };
+            sum += amp.abs();
+        }
+        mono.push(sum / ch_count as f32);
+        frame_idx += stride;
+    }
+
+    let max_amp = mono.iter().copied().fold(0.0f32, f32::max);
+    let n = mono.len();
+    let bars: Vec<f32> = (0..bar_count)
+        .map(|bar| {
+            let start = (bar * n) / bar_count;
+            let end = (((bar + 1) * n) / bar_count).max(start + 1).min(n);
+            let peak = mono[start..end].iter().copied().fold(0.0f32, f32::max);
+            if max_amp > 0.0 {
+                (peak / max_amp).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    Some((Some(pack_5bit_waveform(&bars)), Some(duration_secs)))
+}
+
+fn uploaded_document(
+    item: &UploadItemDto,
+    file: InputFile,
+    force_file: bool,
+    voice_waveform: Option<&[u8]>,
+) -> InputMedia {
     let mut attributes = vec![Box::new(DocumentAttribute::DocumentAttributeFilename(
         DocumentAttributeFilenameConstructor {
             file_name: file_name(item),
@@ -754,6 +984,30 @@ fn uploaded_document(item: &UploadItemDto, file: InputFile, force_file: bool) ->
                 preload_prefix_size: None,
                 video_start_ts: None,
                 video_codec: None,
+            },
+        )));
+    } else if item.kind == "voice" {
+        let (waveform, wav_duration) = match voice_waveform {
+            Some(waveform) => (Some(waveform.to_vec()), None),
+            None => wav_voice_metadata(Path::new(&item.path)).unwrap_or((None, None)),
+        };
+        let duration = if item.duration > 0 {
+            item.duration
+        } else {
+            wav_duration.unwrap_or(0)
+        };
+        let mut flags = DocumentAttributeAudioConstructor::VOICE_FLAG;
+        if waveform.is_some() {
+            flags |= DocumentAttributeAudioConstructor::WAVEFORM_FLAG;
+        }
+        attributes.push(Box::new(DocumentAttribute::DocumentAttributeAudio(
+            DocumentAttributeAudioConstructor {
+                flags,
+                voice: Some(Box::new(True::True(TrueConstructor {}))),
+                duration,
+                title: None,
+                performer: None,
+                waveform,
             },
         )));
     }

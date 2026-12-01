@@ -150,8 +150,14 @@ fn help() {
 }
 
 fn schema_command(check: bool) -> Result<(), String> {
-    let layer = env::args().nth(2).map(|value| value.parse::<u32>()
-        .map_err(|_| format!("invalid layer: {value}"))).transpose()?;
+    let layer = env::args()
+        .nth(2)
+        .map(|value| {
+            value
+                .parse::<u32>()
+                .map_err(|_| format!("invalid layer: {value}"))
+        })
+        .transpose()?;
     generate::run(check, layer)
 }
 

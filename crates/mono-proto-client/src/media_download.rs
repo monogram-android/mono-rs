@@ -36,6 +36,23 @@ mod cdn_transfer_tests;
 
 include!("media_lane.rs");
 
+mod exact_photo;
+mod exact_tgs;
+mod peer_poster;
+mod ready_lane;
+mod web_thumbnail;
+pub use exact_photo::ExactPhotoCancellation as ExactTgsCancellation;
+pub use exact_photo::{
+    EXACT_PHOTO_VIEWER_CAP, ExactPhotoCancellation, download_exact_photo,
+    download_exact_photo_for_viewer,
+};
+pub use exact_tgs::download_exact_tgs;
+pub use mono_proto_media::exact_transfer::{sha256_bytes, sha256_file, sha256_file_hex};
+pub use mono_proto_messages::dialogs::{MAX_TGS_BYTES, TgsRevision};
+pub use peer_poster::{download_peer_poster, peer_poster_is_current};
+use ready_lane::lock_ready_download_lane;
+pub use web_thumbnail::download_gif_web_thumbnail;
+
 fn home_lease_ok(state: &ClientState, home_session_id: i64) -> bool {
     state.snapshot.session_id == home_session_id
         || state
@@ -244,45 +261,83 @@ pub fn refresh_file_source(
         if peer_photo {
             let _ = refresh_dialogs(state);
             mono_proto_messages::profile::get_profile(
-                &mut state.snapshot, state.api_id, &state.peers,
-                &mut state.media, state.user_id, chat_id,
+                &mut state.snapshot,
+                state.api_id,
+                &state.peers,
+                &mut state.media,
+                state.user_id,
+                chat_id,
             )?;
             media::fill_zero_peer_photo_hash(&mut state.media, &state.peers, chat_id, message_id);
         } else if let Some(source) = indexed.refresh_source {
             match source {
-                media::MediaRefreshSource::InlineBot { chat_id, bot_id, query, offset } => {
+                media::MediaRefreshSource::InlineBot {
+                    chat_id,
+                    bot_id,
+                    query,
+                    offset,
+                } => {
                     mono_proto_messages::messages::inline_rpc::get_inline_bot_results(
-                        &mut state.snapshot, state.api_id, &mut state.peers, &mut state.media,
-                        chat_id, bot_id, &query, &offset,
+                        &mut state.snapshot,
+                        state.api_id,
+                        &mut state.peers,
+                        &mut state.media,
+                        chat_id,
+                        bot_id,
+                        &query,
+                        &offset,
                     )?;
                 }
                 media::MediaRefreshSource::SavedGifs => {
                     mono_proto_messages::extras_rpc::get_saved_gifs(
-                        &mut state.snapshot, state.api_id, &mut state.media, 0,
+                        &mut state.snapshot,
+                        state.api_id,
+                        &mut state.media,
+                        0,
                     )?;
                 }
                 media::MediaRefreshSource::CustomEmoji => {
                     let media::MediaLocation::Document { id, .. } = indexed.location else {
                         return Err(MtprotoError::Message("invalid emoji source".into()));
                     };
-                    let refreshed = media::fetch_custom_emoji(&mut state.snapshot, state.api_id, id)?;
+                    let refreshed =
+                        media::fetch_custom_emoji(&mut state.snapshot, state.api_id, id)?;
                     media::insert_media(&mut state.media, (chat_id, message_id), refreshed);
                 }
             }
         } else if let Some((set_id, access_hash)) = sticker_set_of(&indexed) {
             mono_proto_messages::messages::sticker_rpc::get_sticker_set(
-                &mut state.snapshot, state.api_id, &mut state.media, set_id, access_hash,
+                &mut state.snapshot,
+                state.api_id,
+                &mut state.media,
+                set_id,
+                access_hash,
             )?;
         } else if indexed.kind == "gif" {
             mono_proto_messages::extras_rpc::get_saved_gifs(
-                &mut state.snapshot, state.api_id, &mut state.media, 0,
+                &mut state.snapshot,
+                state.api_id,
+                &mut state.media,
+                0,
             )?;
-            if !state.media.get(&(chat_id, message_id)).is_some_and(|media|
-                matches!(media.refresh_source, Some(media::MediaRefreshSource::SavedGifs))) {
-                return Err(MtprotoError::Message("media refresh source unavailable".into()));
+            if !state
+                .media
+                .get(&(chat_id, message_id))
+                .is_some_and(|media| {
+                    matches!(
+                        media.refresh_source,
+                        Some(media::MediaRefreshSource::SavedGifs)
+                    )
+                })
+            {
+                return Err(MtprotoError::Message(
+                    "media refresh source unavailable".into(),
+                ));
             }
         } else {
-            return Err(MtprotoError::Message("media refresh source unavailable".into()));
+            return Err(MtprotoError::Message(
+                "media refresh source unavailable".into(),
+            ));
         }
         return Ok(());
     }
@@ -354,6 +409,98 @@ pub fn peek_peer_inline_thumb(handle: u64, peer_id: i64) -> Option<Vec<u8>> {
     peek_message_inline_thumb(handle, peer_id, 0)
 }
 
+/// Read an authorized catalog document's preview without using the foreground lane.
+pub fn download_catalog_thumb(
+    handle: u64,
+    document: i64,
+    catalog: ThumbnailCatalog,
+    cancel: &ExactPhotoCancellation,
+) -> std::io::Result<Vec<u8>> {
+    use mono_proto_media::location::MediaLocation;
+    use std::io;
+
+    const MAX_STATIC_STICKER: i64 = 128 * 1024;
+    cancel.run(|| {
+        let client = get_client(handle).map_err(io::Error::other)?;
+        let _policy = mono_proto_runtime::transfer_policy::bind(client.policy.clone());
+        let locate = |data: &ClientData| {
+            let media = data
+                .media
+                .get(&(document, 0))
+                .filter(|media| match catalog {
+                    ThumbnailCatalog::StickerSet(set) => {
+                        media.sticker_set_id == Some(set) && media.kind.starts_with("sticker")
+                    }
+                    ThumbnailCatalog::SavedGifs => {
+                        media.refresh_source == Some(media::MediaRefreshSource::SavedGifs)
+                    }
+                    ThumbnailCatalog::GifSearch => media.kind == "gif",
+                })?;
+            if let Some(thumb) =
+                media::media_for_download(media, media::MediaDownloadKind::Thumb).ok()
+            {
+                return Some(thumb.location);
+            }
+            (matches!(catalog, ThumbnailCatalog::StickerSet(_))
+                && media.kind == "sticker"
+                && media
+                    .file_size
+                    .is_some_and(|size| (1..=MAX_STATIC_STICKER).contains(&size)))
+            .then(|| media.location.clone())
+        };
+        let (owner, home, origin) = {
+            let data = client.data.lock();
+            data.user_id
+                .zip(home_fork_source(&data))
+                .zip(locate(&data))
+                .map(|((owner, home), origin)| (owner, home, origin))
+                .ok_or(io::ErrorKind::NotFound)?
+        };
+        let session_id = home.session_id;
+        let home = Some((owner, home));
+        let current = || {
+            let data = client.data.lock();
+            exact_photo::photo_home_current(&data, session_id, home.as_ref())
+                && locate(&data).as_ref() == Some(&origin)
+        };
+        let bytes = match &origin {
+            MediaLocation::Inline { bytes, .. } if bytes.len() <= MAX_STATIC_STICKER as usize => {
+                bytes.clone()
+            }
+            MediaLocation::Document { id, .. } if *id == document => {
+                peer_poster::receive(|offset, limit| {
+                    if !current() {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    exact_photo::read_exact_media_chunk(
+                        handle,
+                        &client,
+                        session_id,
+                        home.as_ref(),
+                        &origin,
+                        false,
+                        offset,
+                        limit,
+                    )
+                })?
+            }
+            _ => return Err(io::ErrorKind::NotFound.into()),
+        };
+        mono_proto_runtime::request_control::check().map_err(io::Error::other)?;
+        if !current() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(bytes)
+    })
+}
+
+#[derive(Clone, Copy)]
+pub enum ThumbnailCatalog {
+    SavedGifs,
+    StickerSet(i64),
+    GifSearch,
+}
+
 pub fn indexed_media_for_download(
     data: &ClientData,
     chat_id: i64,
@@ -393,6 +540,40 @@ pub fn download_message_media_range(
     offset: Option<i64>,
 ) -> Result<String, MtprotoError> {
     download_message_media_range_checked(handle, chat_id, message_id, dest_path, kind, offset, None)
+}
+
+/// User-initiated full download into a caller-owned staging path.
+pub fn download_document_checked(
+    handle: u64,
+    chat_id: i64,
+    message_id: i32,
+    staging_path: String,
+    expected_cache_key: &str,
+    cancel: &ExactPhotoCancellation,
+    progress: impl Fn(i64) + Send + Sync + 'static,
+) -> std::io::Result<()> {
+    cancel.run(|| {
+        mono_proto_runtime::request_control::check().map_err(std::io::Error::other)?;
+        let client = get_client(handle).map_err(std::io::Error::other)?;
+        let _observer = client
+            .policy
+            .observe_progress(
+                staging_path.clone(),
+                std::sync::Arc::new(move |_, downloaded, _| progress(downloaded)),
+            )
+            .ok_or(std::io::ErrorKind::AlreadyExists)?;
+        download_message_media_range_checked(
+            handle,
+            chat_id,
+            message_id,
+            staging_path,
+            media::MediaDownloadKind::Full,
+            None,
+            Some(expected_cache_key),
+        )
+        .map_err(std::io::Error::other)?;
+        Ok(())
+    })
 }
 
 pub fn download_message_media_range_checked(
@@ -525,11 +706,15 @@ pub fn download_message_media_range_checked(
         })?
     };
     if expected_cache_key.is_some_and(|key| {
-        if key == media.cache_key { return false; }
+        if key == media.cache_key {
+            return false;
+        }
         let base = match kind {
             media::MediaDownloadKind::Thumb => key.strip_suffix(":thumb"),
-            media::MediaDownloadKind::Display => key.strip_suffix(":display")
-                .or_else(|| key.strip_prefix("avatar:").and_then(|_| key.strip_suffix(":small"))),
+            media::MediaDownloadKind::Display => key.strip_suffix(":display").or_else(|| {
+                key.strip_prefix("avatar:")
+                    .and_then(|_| key.strip_suffix(":small"))
+            }),
             media::MediaDownloadKind::Full => None,
         };
         base != Some(media.cache_key.as_str())
@@ -572,7 +757,9 @@ pub fn download_message_media_range_checked(
                 return Err(err);
             };
             if !same_download_identity(&media, &new_media) {
-                return Err(MtprotoError::Message("media identity changed during refresh".into()));
+                return Err(MtprotoError::Message(
+                    "media identity changed during refresh".into(),
+                ));
             }
             // Always retry getFile once after the source refetch, even if the
             // token looks unchanged (server may have renewed the same bytes).
@@ -631,6 +818,30 @@ pub fn download_custom_emoji(
     document_id: i64,
     dest_path: String,
 ) -> Result<String, MtprotoError> {
+    download_custom_emoji_impl(handle, document_id, Path::new(&dest_path), false)
+}
+
+pub const EMOJI_STATUS_CAP: usize = 256 * 1024;
+
+pub fn download_emoji_status_preview(
+    handle: u64,
+    document_id: i64,
+    dest: &Path,
+    cancel: &ExactPhotoCancellation,
+) -> std::io::Result<()> {
+    cancel.run(|| {
+        download_custom_emoji_impl(handle, document_id, dest, true)
+            .map(|_| ())
+            .map_err(std::io::Error::other)
+    })
+}
+
+fn download_custom_emoji_impl(
+    handle: u64,
+    document_id: i64,
+    dest: &Path,
+    bounded: bool,
+) -> Result<String, MtprotoError> {
     let client = get_client(handle)?;
     let (api_id, fallback, media) = with_client_mut(handle, |state| {
         ensure_ready(state)?;
@@ -646,14 +857,34 @@ pub fn download_custom_emoji(
         let data = client.data.lock();
         home_fork_source(&data).unwrap_or(fallback)
     };
-    match download_media_on_lane(
-        handle,
-        &client,
-        &home,
-        api_id,
-        &media,
-        Path::new(&dest_path),
-    ) {
+    let download = |media: &media::MediaRef| {
+        if !bounded {
+            return download_media_on_lane(handle, &client, &home, api_id, media, dest);
+        }
+        let size = media
+            .file_size
+            .filter(|&size| (1..=EMOJI_STATUS_CAP as i64).contains(&size))
+            .ok_or_else(|| {
+                MtprotoError::Message("unsupported emoji status document size".into())
+            })?;
+        if !matches!(&media.location, media::MediaLocation::Document { id, .. } if *id == document_id)
+        {
+            return Err(MtprotoError::Message(
+                "emoji status document does not match".into(),
+            ));
+        }
+        let _window = media::bind_download_profile(media::DownloadProfile::Thumb);
+        media::set_forced_chunk(EMOJI_STATUS_CAP as i32);
+        let path =
+            download_media_range_on_lane(handle, &client, &home, api_id, media, dest, Some(0))?;
+        if std::fs::metadata(dest).ok().map(|file| file.len()) != Some(size as u64) {
+            return Err(MtprotoError::Message(
+                "incomplete emoji status document".into(),
+            ));
+        }
+        Ok(path)
+    };
+    match download(&media) {
         Err(error) if media::is_file_reference_error(&error) => {
             let refreshed = with_client_mut(handle, |state| {
                 if !home_lease_ok(state, home.session_id) {
@@ -667,14 +898,7 @@ pub fn download_custom_emoji(
                     ))
                 })
             })?;
-            download_media_on_lane(
-                handle,
-                &client,
-                &home,
-                api_id,
-                &refreshed,
-                Path::new(&dest_path),
-            )
+            download(&refreshed)
         }
         result => result,
     }

@@ -179,6 +179,43 @@ fn invoke_media_batch_even_odd(
     result
 }
 
+fn prepare_download_lane(
+    handle: u64,
+    client: &Client,
+    io: &mut LaneLease<'_>,
+    home: &Snapshot,
+    target_dc: i32,
+) -> Result<(), MtprotoError> {
+    if !session_lease_valid(&client.data.lock(), home.session_id) {
+        return Err(expired_session_lease());
+    }
+    if download_temp_ready(io, client, target_dc, home.auth_key.as_deref()) {
+        return Ok(());
+    }
+    match prepare_media_lane_snapshot(&mut io.snapshot, home, target_dc) {
+        MediaLanePrep::NeedExport => {
+            io.snapshot = with_client_mut(handle, |state| {
+                if !home_lease_ok(state, home.session_id) {
+                    return Err(expired_session_lease());
+                }
+                copy_authorization_to_dc(state, target_dc)
+            })?;
+            io.transport = None;
+        }
+        MediaLanePrep::Replaced => io.transport = None,
+        MediaLanePrep::Reuse => {}
+    }
+    crate::bind_temp::ensure_dc_temp_with(
+        client,
+        io,
+        target_dc,
+        Some(home.session_id),
+        &mono_proto_runtime::rpc::SystemClock,
+        crate::bind_temp::negotiate_bound_temp,
+    )?;
+    Ok(())
+}
+
 pub fn download_media_range_on_lane_dc(
     handle: u64,
     client: &Client,
@@ -192,34 +229,8 @@ pub fn download_media_range_on_lane_dc(
     loop {
         let _span = mono_proto_media::perf::span("media_file");
         let mut io = lock_media_lane(client)?;
-        if !session_lease_valid(&client.data.lock(), home.session_id) {
-            return Err(expired_session_lease());
-        }
         let mut first_chunk_span = Some(mono_proto_media::perf::span("media_first_chunk"));
-        let already_temp = download_temp_ready(&io, client, target_dc, home.auth_key.as_deref());
-        if !already_temp {
-            match prepare_media_lane_snapshot(&mut io.snapshot, home, target_dc) {
-                MediaLanePrep::NeedExport => {
-                    io.snapshot = with_client_mut(handle, |state| {
-                        if !home_lease_ok(state, home.session_id) {
-                            return Err(expired_session_lease());
-                        }
-                        copy_authorization_to_dc(state, target_dc)
-                    })?;
-                    io.transport = None;
-                }
-                MediaLanePrep::Replaced => io.transport = None,
-                MediaLanePrep::Reuse => {}
-            }
-            crate::bind_temp::ensure_dc_temp_with(
-                client,
-                &mut io,
-                target_dc,
-                Some(home.session_id),
-                &mono_proto_runtime::rpc::SystemClock,
-                crate::bind_temp::negotiate_bound_temp,
-            )?;
-        }
+        prepare_download_lane(handle, client, &mut io, home, target_dc)?;
         if target_dc == home.dc_id && io.snapshot.auth_key.as_ref() == home.auth_key.as_ref() {
             drop(io);
             return download_media_range_on_home_session(
@@ -510,13 +521,14 @@ fn follow_cdn_redirect(
     create_auth_key_with_pem(&mut conn, &mut framing, &mut snap, &pem)?;
     let mut slot = Some(mono_proto_runtime::rpc::LiveTransport {
         ping_sent: None,
+        updates_caught_up_at: None,
         updates: Vec::new(),
         updates_bytes: 0,
         dc_id: job.dc_id,
         endpoint: endpoint.addr.clone(),
         conn,
         framing,
-        input: Vec::new(),
+        input: Default::default(),
         recv_buf: vec![0_u8; 64 * 1024],
         last_io: std::time::Instant::now(),
     });

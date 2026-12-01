@@ -119,3 +119,99 @@ pub fn extra_reconnect_same_host(pinned: &[&str], extra_addr: &str) -> bool {
     let host = extra_addr.rsplit_once(':').map(|(h, _)| h);
     extra_addr.ends_with(":443") && host == home_host && !pinned.contains(&extra_addr)
 }
+
+#[cfg(any(test, feature = "test-support"))]
+std::thread_local! {
+    static TEST_ENDPOINTS: std::cell::RefCell<Option<(i32, Vec<String>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Scope thread-local synthetic DC endpoints for reconnect and catch-up tests.
+#[cfg(any(test, feature = "test-support"))]
+pub fn with_dc_endpoints_override<T>(
+    dc_id: i32,
+    endpoints: &[&str],
+    body: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<(i32, Vec<String>)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_ENDPOINTS.with(|cell| cell.replace(self.0.take()));
+        }
+    }
+    let next = Some((
+        dc_id,
+        endpoints.iter().map(|addr| (*addr).to_owned()).collect(),
+    ));
+    let _restore = Restore(TEST_ENDPOINTS.with(|cell| cell.replace(next)));
+    body()
+}
+
+pub(crate) fn resolved_same_ip_endpoints(dc_id: i32) -> Vec<std::borrow::Cow<'static, str>> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(override_addrs) = TEST_ENDPOINTS.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .filter(|(id, _)| *id == dc_id)
+            .map(|(_, addrs)| {
+                addrs
+                    .iter()
+                    .cloned()
+                    .map(std::borrow::Cow::Owned)
+                    .collect::<Vec<_>>()
+            })
+    }) {
+        return override_addrs;
+    }
+    same_ip_endpoints(dc_id)
+        .into_iter()
+        .map(std::borrow::Cow::Borrowed)
+        .collect()
+}
+
+pub(crate) fn resolved_endpoints(dc_id: i32) -> Vec<std::borrow::Cow<'static, str>> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(override_addrs) = TEST_ENDPOINTS.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .filter(|(id, _)| *id == dc_id)
+            .map(|(_, addrs)| {
+                addrs
+                    .iter()
+                    .cloned()
+                    .map(std::borrow::Cow::Owned)
+                    .collect::<Vec<_>>()
+            })
+    }) {
+        return override_addrs;
+    }
+    dc_endpoints(dc_id)
+        .iter()
+        .copied()
+        .map(std::borrow::Cow::Borrowed)
+        .collect()
+}
+
+pub(crate) fn rotated_resolved_endpoints(
+    dc_id: i32,
+    skip: usize,
+) -> Vec<std::borrow::Cow<'static, str>> {
+    let all = resolved_endpoints(dc_id);
+    let n = all.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    (0..n).map(|i| all[(i + skip) % n].clone()).collect()
+}
+
+pub(crate) fn rotated_resolved_same_ip(
+    dc_id: i32,
+    skip: usize,
+) -> Vec<std::borrow::Cow<'static, str>> {
+    let all = resolved_same_ip_endpoints(dc_id);
+    let n = all.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    (0..n).map(|i| all[(i + skip) % n].clone()).collect()
+}

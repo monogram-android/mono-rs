@@ -13,7 +13,7 @@ fn admin_tags_default_to_role_and_preserve_custom_rank() {
 fn extra_json_omits_empty_and_keeps_counts() {
     assert_eq!(
         profile_extra_json(
-            None, None, None, None, false, false, false, None, false, None, false, None,
+            None, None, None, None, false, false, None, None, false, None, false, None,
         ),
         None
     );
@@ -24,8 +24,8 @@ fn extra_json_omits_empty_and_keeps_counts() {
         Some("+1"),
         true,
         true,
-        false,
-        Some(9),
+        Some("fake"),
+        Some((9, Some(1_923_456_789))),
         true,
         Some(false),
         true,
@@ -37,8 +37,12 @@ fn extra_json_omits_empty_and_keeps_counts() {
     assert!(raw.contains("\"common\":4"));
     assert!(raw.contains("\"bot\":true"));
     assert!(raw.contains("\"verified\":true"));
+    assert!(raw.contains("\"scam\":true"));
+    assert!(raw.contains("\"peer_warning\":\"fake\""));
     assert!(raw.contains("\"phone\":\"+1\""));
     assert!(raw.contains("\"premium\":true"));
     assert!(raw.contains("\"participants\":false"));
     assert!(raw.contains("\"blocked\":true"));
+    assert!(raw.contains("\"emoji\":9"));
+    assert!(raw.contains("\"emoji_until\":1923456789"));
 }

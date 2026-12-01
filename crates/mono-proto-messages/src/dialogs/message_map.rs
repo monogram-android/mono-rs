@@ -1,8 +1,8 @@
 use crate::{HashMap, HashMapExt};
 
 use mono_proto::latest::api::{
-    Chat as TlChat, Message, MessageFwdHeader, MessageMedia, MessageReplyHeader,
-    MessageReplyHeaderConstructor, MessagesMessages, RichMessage, User,
+    Chat as TlChat, ChatPhoto, Message, MessageFwdHeader, MessageMedia, MessageReplyHeader,
+    MessageReplyHeaderConstructor, MessagesMessages, RichMessage, User, UserProfilePhoto,
 };
 #[cfg(test)]
 use mono_proto::latest::api::{MessageEntity, RichText, Vector};
@@ -15,7 +15,7 @@ use crate::peers::{
     vector_boxed_items,
 };
 use crate::service_messages::service_action_text;
-use crate::{MessageDto, MtprotoError};
+use crate::{MessageDto, MtprotoError, ReplyQuoteSource, ReplyTargetDto};
 
 pub fn message_to_dto(msg: &Message, media_index: &mut MediaIndex) -> Option<MessageDto> {
     message_to_dto_named(
@@ -64,7 +64,7 @@ pub fn message_to_dto_named(
                 match indexed.kind.as_deref() {
                     Some(
                         "sticker" | "sticker_animated" | "sticker_video" | "photo" | "video"
-                        | "gif" | "voice",
+                        | "gif" | "voice" | "dice",
                     ) => None,
                     _ => fallback,
                 }
@@ -78,17 +78,22 @@ pub fn message_to_dto_named(
                 return None;
             }
             let media_kind = match (indexed.kind.as_deref(), text.as_ref()) {
+                (Some("geo"), _)
+                    if matches!(
+                        m.media.as_deref(),
+                        Some(MessageMedia::MessageMediaGeoLive(_))
+                    ) =>
+                {
+                    Some("geo_live".into())
+                }
                 (Some("unsupported"), Some(_)) => None,
                 _ => indexed.kind.clone(),
             };
-            let (
-                reply_to_msg_id,
-                reply_to_top_id,
-                reply_quote,
-                reply_quote_entities_json,
-                forum_topic,
-            ) = reply_meta(m.reply_to.as_deref());
+            let reply = mapped_reply_meta(m.reply_to.as_deref(), chat_id);
             Some(MessageDto {
+                safe_to_retain: None,
+                photo_candidate: None,
+                photo_save_eligible: None,
                 media_preview_restricted: media_preview_restricted(m.media.as_deref()).map(
                     |restricted| restricted || m.noforwards.is_some() || m.ttl_period.is_some(),
                 ),
@@ -102,6 +107,7 @@ pub fn message_to_dto_named(
                 } else {
                     m.edit_date.map(i64::from)
                 },
+                hidden_edit_date: m.edit_date.filter(|_| m.edit_hide.is_some()).map(i64::from),
                 outgoing: m.out.is_some(),
                 media_kind,
                 media_cache_key: indexed.cache_key,
@@ -109,8 +115,10 @@ pub fn message_to_dto_named(
                 media_duration: indexed.duration,
                 media_width: indexed.width,
                 media_height: indexed.height,
-                reply_quote,
-                reply_quote_entities_json,
+                reply_quote: reply.quote,
+                reply_quote_entities_json: reply.entities_json,
+                reply_quote_source: reply.quote_source,
+                reply_target: reply.target,
                 entities_json: match rich.as_ref() {
                     Some(formatted) => (!formatted.entities.is_empty())
                         .then(|| serde_json::to_string(&formatted.entities.as_slice()).ok())
@@ -118,8 +126,8 @@ pub fn message_to_dto_named(
                     None => entities_to_json(m.entities.as_deref()),
                 },
                 noforwards: m.noforwards.is_some(),
-                reply_to_msg_id,
-                reply_to_top_id,
+                reply_to_msg_id: reply.local_id,
+                reply_to_top_id: reply.top_id,
                 fwd_from: fwd_from_label(m.fwd_from.as_deref(), titles),
                 fwd_from_id: fwd_origin(m.fwd_from.as_deref()).0,
                 fwd_date: fwd_origin(m.fwd_from.as_deref()).1,
@@ -148,23 +156,37 @@ pub fn message_to_dto_named(
                 )
                 .1,
                 reply_markup_json: crate::reply_markup::to_json(m.reply_markup.as_deref()),
-                forum_topic,
+                forum_topic: reply.forum_topic,
                 sender_photo_cache_key: sender_photo_cache_key(
                     media_index,
                     m.from_id.as_ref().map(|peer| peer_chat_id(peer)),
                 ),
 
                 summary_from_language: m.summary_from_language.clone(),
+                from_rank: m.from_rank.clone().filter(|s| !s.is_empty()),
+                reply_sender_name: reply.reply_sender.or_else(|| {
+                    fwd_from_label(
+                        m.reply_to.as_deref().and_then(|r| match r {
+                            MessageReplyHeader::MessageReplyHeader(h) => h.reply_from.as_deref(),
+                            _ => None,
+                        }),
+                        titles,
+                    )
+                }),
+                reply_media_kind: reply.reply_media_kind,
             })
         }
         Message::MessageService(m) => {
             let sender_id = m.from_id.as_ref().map(|p| peer_chat_id(p));
             let sender_name = sender_id.and_then(|id| titles.get(&id).map(|name| name.to_string()));
-            let (reply_to_msg_id, reply_to_top_id, _, _, forum_topic) =
-                reply_meta(m.reply_to.as_deref());
+            let chat_id = peer_chat_id(&m.peer_id);
+            let reply = mapped_reply_meta(m.reply_to.as_deref(), chat_id);
             Some(MessageDto {
+                safe_to_retain: None,
+                photo_candidate: None,
+                photo_save_eligible: None,
                 media_preview_restricted: None,
-                chat_id: peer_chat_id(&m.peer_id),
+                chat_id,
                 id: m.id,
                 sender_id,
                 text: Some(service_action_text(
@@ -175,6 +197,7 @@ pub fn message_to_dto_named(
                 )),
                 date: i64::from(m.date),
                 edit_date: None,
+                hidden_edit_date: None,
                 outgoing: m.out.is_some(),
                 media_kind: Some("service".into()),
                 media_cache_key: None,
@@ -182,12 +205,14 @@ pub fn message_to_dto_named(
                 media_duration: None,
                 media_width: None,
                 media_height: None,
-                reply_quote: None,
-                reply_quote_entities_json: None,
+                reply_quote: reply.quote,
+                reply_quote_entities_json: reply.entities_json,
+                reply_quote_source: reply.quote_source,
+                reply_target: reply.target,
                 entities_json: None,
                 noforwards: false,
-                reply_to_msg_id,
-                reply_to_top_id,
+                reply_to_msg_id: reply.local_id,
+                reply_to_top_id: reply.top_id,
                 fwd_from: None,
                 fwd_from_id: None,
                 fwd_date: None,
@@ -203,10 +228,13 @@ pub fn message_to_dto_named(
                 replies_count: 0,
                 discussion_peer_id: None,
                 reply_markup_json: None,
-                forum_topic,
+                forum_topic: reply.forum_topic,
                 sender_photo_cache_key: sender_photo_cache_key(media_index, sender_id),
 
                 summary_from_language: None,
+                from_rank: None,
+                reply_sender_name: None,
+                reply_media_kind: None,
             })
         }
         _ => None,
@@ -232,6 +260,10 @@ fn sender_photo_cache_key(media_index: &MediaIndex, sender_id: Option<i64>) -> O
     key.starts_with("avatar:").then(|| key.to_string())
 }
 
+#[cfg(test)]
+#[path = "../../tests/unit/dialogs_sender_avatar_tests.rs"]
+mod sender_avatar_tests;
+
 pub fn reply_meta(
     header: Option<&MessageReplyHeader>,
 ) -> (
@@ -255,6 +287,61 @@ pub fn reply_meta(
         entities_json,
         h.forum_topic.is_some(),
     )
+}
+
+#[derive(Default)]
+pub(crate) struct MappedReplyMeta {
+    pub local_id: Option<i32>,
+    pub top_id: Option<i32>,
+    pub target: Option<ReplyTargetDto>,
+    pub quote: Option<String>,
+    pub entities_json: Option<String>,
+    pub quote_source: Option<ReplyQuoteSource>,
+    pub forum_topic: bool,
+    pub reply_sender: Option<String>,
+    pub reply_media_kind: Option<String>,
+}
+
+pub(crate) fn mapped_reply_meta(
+    header: Option<&MessageReplyHeader>,
+    chat_id: i64,
+) -> MappedReplyMeta {
+    let Some(MessageReplyHeader::MessageReplyHeader(h)) = header else {
+        return MappedReplyMeta::default();
+    };
+    let (id, top_id, quote, entities_json, forum_topic) = reply_meta(header);
+    let id = id.filter(|id| *id > 0);
+    let peer_id = match h.reply_to_peer_id.as_deref() {
+        Some(peer) => Some(peer_chat_id(peer)).filter(|id| *id != 0),
+        // External reply context without a target peer is not a local reply.
+        None if h.reply_from.is_some() || h.reply_media.is_some() => None,
+        None => Some(chat_id).filter(|id| *id != 0),
+    };
+    let same_peer = peer_id == Some(chat_id);
+    // In a forum, the wire ID can be the topic marker rather than a direct reply.
+    let topic_only = id.is_some()
+        && ((forum_topic && top_id.is_none()) || ((same_peer || forum_topic) && top_id == id));
+    let message_id = id.filter(|_| {
+        !topic_only && h.reply_to_scheduled.is_none() && h.reply_to_ephemeral.is_none()
+    });
+    let reply_media_kind = h
+        .reply_media
+        .as_deref()
+        .and_then(|m| media::media_fallback_text(m));
+    MappedReplyMeta {
+        local_id: message_id.filter(|_| same_peer),
+        top_id: top_id.or(if same_peer && topic_only { id } else { None }),
+        target: peer_id.map(|peer_id| ReplyTargetDto {
+            peer_id,
+            message_id,
+        }),
+        quote_source: quote.as_ref().map(|_| ReplyQuoteSource::Explicit),
+        quote,
+        entities_json,
+        forum_topic,
+        reply_sender: None,
+        reply_media_kind,
+    }
 }
 
 fn quote_meta(h: &MessageReplyHeaderConstructor) -> (Option<String>, Option<String>) {
@@ -382,27 +469,55 @@ pub fn collect_peer_labels(
 
 pub fn fill_missing_reply_quotes(dtos: &mut [MessageDto]) {
     let missing_parent = |dto: &MessageDto| {
-        if dto.reply_quote.as_ref().is_none_or(String::is_empty) {
-            dto.reply_to_msg_id
-        } else {
-            None
+        if dto.reply_quote_source.is_some()
+            || dto.reply_quote.as_ref().is_some_and(|q| !q.is_empty())
+        {
+            return None;
         }
+        // A bare ID in a legacy DTO does not establish the target peer.
+        let target = dto.reply_target?;
+        Some((target.peer_id, target.message_id?))
     };
     if !dtos.iter().any(|dto| missing_parent(dto).is_some()) {
         return;
     }
 
-    let sources: HashMap<i32, usize> = dtos
+    let sources: HashMap<(i64, i32), usize> = dtos
         .iter()
         .enumerate()
-        .filter(|(_, dto)| dto.text.as_ref().is_some_and(|text| !text.is_empty()))
-        .map(|(index, dto)| (dto.id, index))
+        .filter(|(_, dto)| {
+            dto.chat_id != 0
+                && dto.id > 0
+                && (dto.text.as_ref().is_some_and(|text| !text.is_empty())
+                    || dto.media_kind.is_some())
+        })
+        .map(|(index, dto)| ((dto.chat_id, dto.id), index))
         .collect();
     for index in 0..dtos.len() {
-        if let Some(id) = missing_parent(&dtos[index])
-            && let Some(&source) = sources.get(&id)
+        let target_key = dtos[index]
+            .reply_target
+            .and_then(|t| Some((t.peer_id, t.message_id?)));
+        if let Some(key) = target_key
+            && let Some(&source) = sources.get(&key)
+            && source != index
+        {
+            if dtos[index].reply_sender_name.is_none() {
+                dtos[index].reply_sender_name = dtos[source]
+                    .sender_name
+                    .clone()
+                    .or_else(|| dtos[source].fwd_from.clone());
+            }
+            if dtos[index].reply_media_kind.is_none() {
+                dtos[index].reply_media_kind = dtos[source].media_kind.clone();
+            }
+        }
+        if let Some(key) = missing_parent(&dtos[index])
+            && let Some(&source) = sources.get(&key)
+            && source != index
         {
             dtos[index].reply_quote = dtos[source].text.clone();
+            dtos[index].reply_quote_entities_json = dtos[source].entities_json.clone();
+            dtos[index].reply_quote_source = Some(ReplyQuoteSource::Derived);
         }
     }
 }
@@ -422,6 +537,15 @@ pub fn dtos_from_messages_page(
     peers: &mut HashMap<i64, CachedPeer>,
     media_index: &mut MediaIndex,
 ) -> Result<(Vec<MessageDto>, i32, i32), MtprotoError> {
+    map_page(response, peers, media_index, false)
+}
+
+pub(super) fn map_page(
+    response: MessagesMessages,
+    peers: &mut HashMap<i64, CachedPeer>,
+    media_index: &mut MediaIndex,
+    history: bool,
+) -> Result<(Vec<MessageDto>, i32, i32), MtprotoError> {
     let (messages, users, chats, next_rate, total_count) = match response {
         MessagesMessages::MessagesMessages(m) => {
             let count = vector_boxed_items(&m.messages).count() as i32;
@@ -440,6 +564,18 @@ pub fn dtos_from_messages_page(
     };
     let user_list = vector_boxed_items(&users).cloned().collect::<Vec<_>>();
     let chat_list = vector_boxed_items(&chats).cloned().collect::<Vec<_>>();
+    let mut protected = HashMap::default();
+    if history {
+        for chat in &chat_list {
+            match chat {
+                TlChat::Chat(c) => protected.insert(chat_id_for_chat(c.id), c.noforwards.is_some()),
+                TlChat::Channel(c) if c.min.is_none() => {
+                    protected.insert(chat_id_for_channel(c.id), c.noforwards.is_some())
+                }
+                _ => continue,
+            };
+        }
+    }
     cache_from_users_chats(
         peers,
         media_index,
@@ -447,10 +583,124 @@ pub fn dtos_from_messages_page(
         chat_list.iter().cloned(),
     );
     let (titles, usernames, emoji_status) =
-        collect_peer_labels(user_list.into_iter(), chat_list.into_iter());
+        collect_peer_labels(user_list.iter().cloned(), chat_list.iter().cloned());
+    let mut sender_posters = HashMap::default();
+    if history {
+        for user in &user_list {
+            if let User::User(user) = user {
+                let peer = chat_id_for_user(user.id);
+                let key = match user.photo.as_deref() {
+                    Some(UserProfilePhoto::UserProfilePhoto(photo))
+                        if user.min.is_none()
+                            && user.deleted.is_none()
+                            && photo.dc_id > 0
+                            && photo.photo_id != 0 =>
+                    {
+                        Some(media::avatar_cache_key(
+                            peer,
+                            photo.photo_id,
+                            photo.has_video.is_some(),
+                        ))
+                    }
+                    _ => None,
+                };
+                sender_posters.insert(peer, key);
+            }
+        }
+        for chat in &chat_list {
+            if let TlChat::Channel(channel) = chat {
+                let peer = chat_id_for_channel(channel.id);
+                let key = match channel.photo.as_ref() {
+                    ChatPhoto::ChatPhoto(photo)
+                        if channel.min.is_none() && photo.dc_id > 0 && photo.photo_id != 0 =>
+                    {
+                        Some(media::avatar_cache_key(
+                            peer,
+                            photo.photo_id,
+                            photo.has_video.is_some(),
+                        ))
+                    }
+                    _ => None,
+                };
+                sender_posters.insert(peer, key);
+            }
+        }
+    }
     let mut dtos: Vec<MessageDto> = vector_boxed_items(&messages)
         .filter_map(|msg| {
-            message_to_dto_named(msg, media_index, &titles, &usernames, &emoji_status)
+            let mut dto =
+                message_to_dto_named(msg, media_index, &titles, &usernames, &emoji_status)?;
+            if history {
+                // A generic media index entry can predate this response or originate in a min user.
+                let fresh = dto.sender_id.and_then(|id| sender_posters.get(&id))
+                    .and_then(Option::as_deref);
+                if fresh != dto.sender_photo_cache_key.as_deref() {
+                    dto.sender_photo_cache_key = None;
+                }
+            }
+            if history && let Message::Message(m) = msg {
+                let policy = protected.get(&dto.chat_id).copied();
+                if matches!(
+                    dto.media_kind.as_deref(),
+                    Some("video" | "video_note" | "gif" | "voice" | "audio")
+                ) {
+                    let response_allows = if dto.chat_id > 0 {
+                        // Private dialogs have no chat-level forwarding flag.
+                        crate::peers::require_usable_peer(peers, dto.chat_id).is_ok()
+                    } else {
+                        policy == Some(false)
+                    };
+                    dto.media_preview_restricted = Some(
+                        !response_allows
+                            || dto.media_preview_restricted != Some(false)
+                            || m.restriction_reason.is_some()
+                            || m.legacy.is_some()
+                            || m.rich_message.is_some(),
+                    );
+                }
+                dto.photo_save_eligible = (policy == Some(false)
+                    && m.noforwards.is_none()
+                    && m.ttl_period.is_none()
+                    && m.restriction_reason.is_none()
+                    && m.rich_message.is_none()
+                    && m.legacy.is_none()
+                    && matches!(m.media.as_deref(), Some(MessageMedia::MessageMediaPhoto(p))
+                        if p.ttl_seconds.is_none() && p.spoiler.is_none()
+                            && p.live_photo.is_none() && p.video.is_none()
+                            && matches!(p.photo.as_deref(), Some(mono_proto::latest::api::Photo::Photo(photo)) if photo.video_sizes.is_none())))
+                .then_some(true);
+                if dto.photo_save_eligible == Some(true) && dto.id > 0
+                    && let Some(file_size) = dto.file_size.filter(|n| *n > 0)
+                    && let Some(item) = media_index.get(&(dto.chat_id, dto.id))
+                    && let crate::media_location::MediaLocation::Photo { id, thumb_size, .. } = &item.location
+                    && crate::media_thumbs::is_getfile_thumb_size(thumb_size)
+                {
+                    dto.photo_candidate = Some(crate::ExactPhotoCandidate { photo_id: *id, thumb_size: thumb_size.clone(), file_size });
+                }
+                let expires = match m.media.as_deref() {
+                    Some(MessageMedia::MessageMediaPhoto(p)) => p.ttl_seconds.is_some(),
+                    Some(MessageMedia::MessageMediaDocument(d)) => d.ttl_seconds.is_some(),
+                    _ => false,
+                };
+                let can_retain_peer = if dto.chat_id > 0 {
+                    crate::peers::require_usable_peer(peers, dto.chat_id).is_ok()
+                } else {
+                    policy == Some(false)
+                };
+                dto.safe_to_retain = if policy == Some(true)
+                    || expires
+                    || m.noforwards.is_some()
+                    || m.ttl_period.is_some()
+                    || m.restriction_reason.is_some()
+                {
+                    Some(false)
+                } else if can_retain_peer && m.rich_message.is_none() && m.legacy.is_none() {
+                    Some(true)
+                } else {
+                    None
+                };
+            }
+            Some(dto)
         })
         .collect();
     fill_missing_reply_quotes(&mut dtos);

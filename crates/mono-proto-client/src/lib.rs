@@ -4,6 +4,8 @@ pub use mono_proto_messages::messages::{
     checklist_creation::ChecklistSendSpec, contact_send::ContactSendSpec,
     location_send::LocationSendSpec, poll_creation::PollSendSpec,
 };
+pub use mono_proto_messages::notifications::{NotificationDialog, NotificationPeerClass};
+pub use mono_proto_runtime::rpc::is_transport_error;
 pub use mono_proto_runtime::send_options::SendOptions;
 pub mod adapter {
     pub mod protocol {
@@ -42,11 +44,13 @@ pub mod adapter {
 
 pub use mono_proto_types::{
     MtprotoError, collections::CompactString, dto_types::*, event_types::*, message_types::*,
+    peers::is_channel_chat_id,
 };
 
 pub use auth::{connect, is_authorized, send_auth_code, sign_in};
 pub use construct::{create_client, create_encrypted_client};
-pub use dispatch::{get_chats, get_history};
+pub use dispatch::{get_chats, get_history, get_notification_dialog};
+pub use mono_proto_types::auth::DeviceSessionDto;
 pub use updates::start_updates;
 
 pub mod access;

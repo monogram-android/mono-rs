@@ -236,5 +236,19 @@ fn poll_payload_marks_answers_voters_and_quiz() {
     assert_eq!(answers[0]["v"], 7);
     assert_eq!(answers[0]["o"], "01a0");
     assert_eq!(answers[1]["c"], 0);
-    assert_eq!(answers[1]["v"], 0);
+    assert!(answers[1]["v"].is_null());
+    let PollResults::PollResults(results) = media.results.as_mut();
+    results.total_voters = Some(0);
+    let Poll::Poll(poll) = media.poll.as_mut();
+    let TextWithEntities::TextWithEntities(question) = poll.question.as_mut();
+    question.entities = vector(&[MessageEntity::MessageEntitySpoiler(
+        MessageEntitySpoilerConstructor {
+            offset: 0,
+            length: 5,
+        },
+    )]);
+    let json = poll_to_json(&media);
+    assert!(!json.contains("ready?"));
+    let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed["n"], 0);
 }

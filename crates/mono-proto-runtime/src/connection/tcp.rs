@@ -185,6 +185,11 @@ pub struct ObfuscatedTcp {
 }
 
 impl ObfuscatedTcp {
+    /// Shares the parked streaming socket for readiness observation only.
+    pub fn update_readiness_socket(&self) -> Option<Arc<TcpStream>> {
+        matches!(self.inner, NativeTransportConnection::Obfuscated(_)).then(|| self.stream.clone())
+    }
+
     pub fn set_io_timeout(&mut self, secs: u64) {
         self.set_io_timeout_ms(secs.saturating_mul(1000));
     }

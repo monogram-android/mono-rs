@@ -6,8 +6,9 @@ use mono_proto::latest::api::{
     InputMessagesFilterMusicConstructor, InputMessagesFilterPhotoVideoConstructor,
     InputMessagesFilterPhotosConstructor, InputMessagesFilterPinnedConstructor,
     InputMessagesFilterUrlConstructor, InputMessagesFilterVideoConstructor,
-    InputMessagesFilterVoiceConstructor, MessagesFilter, MessagesGetSearchCountersRequest,
-    MessagesSearchCounter, MessagesSearchRequest, Vector, VectorConstructor,
+    InputMessagesFilterVoiceConstructor, InputPeer, MessagesFilter,
+    MessagesGetSearchCountersRequest, MessagesSearchCounter, MessagesSearchRequest, Vector,
+    VectorConstructor,
 };
 use mono_proto_session::Snapshot;
 
@@ -200,12 +201,41 @@ pub fn search_messages_page(
     add_offset: i32,
     limit: i32,
 ) -> Result<crate::dto_types::MessagesPageDto, MtprotoError> {
-    let (messages, total_count) = search_messages_with_filter_and_count(
+    search_messages_page_in_topic(
         snapshot,
         api_id,
         peers,
         media_index,
         chat_id,
+        0,
+        query,
+        filter,
+        offset_id,
+        add_offset,
+        limit,
+    )
+}
+
+pub fn search_messages_page_in_topic(
+    snapshot: &mut Snapshot,
+    api_id: i32,
+    peers: &mut HashMap<i64, CachedPeer>,
+    media_index: &mut MediaIndex,
+    chat_id: i64,
+    topic_id: i32,
+    query: &str,
+    filter: &str,
+    offset_id: i32,
+    add_offset: i32,
+    limit: i32,
+) -> Result<crate::dto_types::MessagesPageDto, MtprotoError> {
+    let (messages, total_count) = search_with_scope(
+        snapshot,
+        api_id,
+        peers,
+        media_index,
+        chat_id,
+        topic_id,
         query,
         offset_id,
         add_offset,
@@ -257,15 +287,73 @@ pub fn search_messages_with_filter_and_count(
     limit: i32,
     filter: MessagesFilter,
 ) -> Result<(Vec<MessageDto>, i32), MtprotoError> {
+    search_with_scope(
+        snapshot,
+        api_id,
+        peers,
+        media_index,
+        chat_id,
+        0,
+        query,
+        offset_id,
+        add_offset,
+        limit,
+        filter,
+    )
+}
+
+fn search_with_scope(
+    snapshot: &mut Snapshot,
+    api_id: i32,
+    peers: &mut HashMap<i64, CachedPeer>,
+    media_index: &mut MediaIndex,
+    chat_id: i64,
+    topic_id: i32,
+    query: &str,
+    offset_id: i32,
+    add_offset: i32,
+    limit: i32,
+    filter: MessagesFilter,
+) -> Result<(Vec<MessageDto>, i32), MtprotoError> {
     let cached = peers::require_usable_peer(peers, chat_id)?;
-    let request = MessagesSearchRequest {
-        flags: 0,
-        peer: Box::new(input_peer_from_cached(cached)),
+    let request = search_request(
+        input_peer_from_cached(cached),
+        topic_id,
+        query,
+        offset_id,
+        add_offset,
+        limit,
+        filter,
+    );
+    let response: mono_proto::latest::api::MessagesMessages =
+        api_invoke::invoke_api(snapshot, api_id, request)?;
+    let (dtos, _, total_count) =
+        crate::dialogs::dtos_from_messages_page(response, peers, media_index)?;
+    Ok((dtos, total_count))
+}
+
+fn search_request(
+    peer: InputPeer,
+    topic_id: i32,
+    query: &str,
+    offset_id: i32,
+    add_offset: i32,
+    limit: i32,
+    filter: MessagesFilter,
+) -> MessagesSearchRequest {
+    let top_msg_id = (topic_id > 0).then_some(topic_id);
+    MessagesSearchRequest {
+        flags: if top_msg_id.is_some() {
+            MessagesSearchRequest::TOP_MSG_ID_FLAG
+        } else {
+            0
+        },
+        peer: Box::new(peer),
         q: query.to_string(),
         from_id: None,
         saved_peer_id: None,
         saved_reaction: None,
-        top_msg_id: None,
+        top_msg_id,
         filter: Box::new(filter),
         min_date: 0,
         max_date: 0,
@@ -275,10 +363,44 @@ pub fn search_messages_with_filter_and_count(
         max_id: 0,
         min_id: 0,
         hash: 0,
-    };
-    let response: mono_proto::latest::api::MessagesMessages =
-        api_invoke::invoke_api(snapshot, api_id, request)?;
-    let (dtos, _, total_count) =
-        crate::dialogs::dtos_from_messages_page(response, peers, media_index)?;
-    Ok((dtos, total_count))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mono_proto::codec::{Boxed, Decoder, Encoder, Limits, TlDecode};
+    use mono_proto::latest::api::InputPeerChannelConstructor;
+
+    #[test]
+    fn search_requests_encode_forum_topic_including_general() {
+        for (topic_id, expected) in [(0, None), (1, Some(1)), (42, Some(42))] {
+            let request = search_request(
+                InputPeer::InputPeerChannel(InputPeerChannelConstructor {
+                    channel_id: 17,
+                    access_hash: 23,
+                }),
+                topic_id,
+                "query",
+                25,
+                -2,
+                40,
+                messages_filter("photos"),
+            );
+            let mut wire = Encoder::new();
+            request.encode_boxed(&mut wire).unwrap();
+            let bytes = wire.into_bytes();
+            let mut wire = Decoder::new(&bytes, Limits::default()).unwrap();
+            assert_eq!(u32::decode(&mut wire).unwrap(), MessagesSearchRequest::ID);
+            let decoded = MessagesSearchRequest::decode(&mut wire).unwrap();
+            assert_eq!(decoded.top_msg_id, expected);
+            assert_eq!(decoded.peer, request.peer);
+            assert_eq!(decoded.q, "query");
+            assert_eq!(decoded.filter, request.filter);
+            assert_eq!(
+                (decoded.offset_id, decoded.add_offset, decoded.limit),
+                (25, -2, 40)
+            );
+        }
+    }
 }

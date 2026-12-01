@@ -9,7 +9,8 @@ use mono_proto::latest::api::{
     ChannelsDeleteMessagesRequest, InputChannel, InputChannelConstructor, InputMedia,
     InputMediaWebPageConstructor, MessagesAffectedMessages, MessagesDeleteMessagesRequest,
     MessagesEditMessageRequest, MessagesForwardMessagesRequest, MessagesSendMediaRequest, True,
-    TrueConstructor, Updates, Vector, VectorConstructor,
+    TrueConstructor, Update, UpdateDeleteChannelMessagesConstructor,
+    UpdateDeleteMessagesConstructor, UpdateShortConstructor, Updates, Vector, VectorConstructor,
 };
 use mono_proto_session::Snapshot;
 
@@ -18,7 +19,8 @@ use crate::dialogs::message_to_dto;
 use crate::media::MediaIndex;
 use crate::message_entities::input_entities_from_json;
 use crate::peers::{
-    self, CachedPeer, PeerKind, channel_id_from_chat_id, input_peer_from_cached, vector_boxed_items,
+    self, CachedPeer, PeerKind, channel_id_from_chat_id, input_peer_from_cached,
+    is_channel_chat_id, vector_boxed_items,
 };
 use crate::{MessageDto, MtprotoError};
 
@@ -193,6 +195,9 @@ pub fn edit_text(
         rich_message: None,
     };
     let updates: Updates = api_invoke::invoke_api(snapshot, api_id, request)?;
+    // A successfully accepted edit must not be reported as failed if its
+    // response cannot be buffered. Losing the live transport triggers recovery.
+    let _ = crate::rpc::enqueue_response(snapshot.dc_id, &updates);
     Ok(message_from_updates(updates, chat_id, text, media_index))
 }
 
@@ -204,15 +209,52 @@ pub fn delete_message(
     message_id: i32,
     revoke: bool,
 ) -> Result<(), MtprotoError> {
+    // The legacy single-message API treats every channel deletion as global.
+    delete_message_ids(snapshot, api_id, peers, chat_id, vec![message_id], revoke)
+}
+
+/// Delete a nonempty, strictly ascending set of server-assigned message IDs.
+pub fn delete_messages(
+    snapshot: &mut Snapshot,
+    api_id: i32,
+    peers: &HashMap<i64, CachedPeer>,
+    chat_id: i64,
+    message_ids: Vec<i32>,
+    revoke: bool,
+) -> Result<(), MtprotoError> {
+    if message_ids.is_empty()
+        || message_ids.iter().any(|id| *id <= 0)
+        || message_ids.windows(2).any(|pair| pair[0] >= pair[1])
+    {
+        return Err(MtprotoError::Message(
+            "ordered, unique message ids required".into(),
+        ));
+    }
+    if !revoke && is_channel_chat_id(chat_id) {
+        return Err(MtprotoError::Message(
+            "channel deletion requires everyone".into(),
+        ));
+    }
+    delete_message_ids(snapshot, api_id, peers, chat_id, message_ids, revoke)
+}
+
+fn delete_message_ids(
+    snapshot: &mut Snapshot,
+    api_id: i32,
+    peers: &HashMap<i64, CachedPeer>,
+    chat_id: i64,
+    message_ids: Vec<i32>,
+    revoke: bool,
+) -> Result<(), MtprotoError> {
     let cached = peers::require_usable_peer(peers, chat_id)?;
     let ids = Box::new(Vector::Vector(VectorConstructor {
-        field_0: 1,
-        field_1: vec![message_id],
+        field_0: message_ids.len() as u32,
+        field_1: message_ids,
     }));
-    if cached.kind == PeerKind::Channel {
+    let update = if cached.kind == PeerKind::Channel {
         let channel_id = channel_id_from_chat_id(chat_id)
             .ok_or_else(|| MtprotoError::Message("not a channel".into()))?;
-        let _: MessagesAffectedMessages = api_invoke::invoke_api(
+        let MessagesAffectedMessages::MessagesAffectedMessages(affected) = api_invoke::invoke_api(
             snapshot,
             api_id,
             ChannelsDeleteMessagesRequest {
@@ -220,29 +262,45 @@ pub fn delete_message(
                     channel_id,
                     access_hash: cached.access_hash,
                 })),
-                id: ids,
+                id: ids.clone(),
             },
         )?;
-        return Ok(());
-    }
-    let revoke_flag = if revoke {
-        Some(Box::new(True::True(TrueConstructor {})))
+        Update::UpdateDeleteChannelMessages(UpdateDeleteChannelMessagesConstructor {
+            channel_id,
+            messages: ids,
+            pts: affected.pts,
+            pts_count: affected.pts_count,
+        })
     } else {
-        None
-    };
-    let _: MessagesAffectedMessages = api_invoke::invoke_api(
-        snapshot,
-        api_id,
-        MessagesDeleteMessagesRequest {
-            flags: if revoke {
-                MessagesDeleteMessagesRequest::REVOKE_FLAG
-            } else {
-                0
+        let MessagesAffectedMessages::MessagesAffectedMessages(affected) = api_invoke::invoke_api(
+            snapshot,
+            api_id,
+            MessagesDeleteMessagesRequest {
+                flags: if revoke {
+                    MessagesDeleteMessagesRequest::REVOKE_FLAG
+                } else {
+                    0
+                },
+                revoke: revoke.then(|| Box::new(True::True(TrueConstructor {}))),
+                id: ids.clone(),
             },
-            revoke: revoke_flag,
-            id: ids,
-        },
-    )?;
+        )?;
+        Update::UpdateDeleteMessages(UpdateDeleteMessagesConstructor {
+            messages: ids,
+            pts: affected.pts,
+            pts_count: affected.pts_count,
+        })
+    };
+    // The RPC supplies a message-box counter but has no date or outer sequence.
+    // A zero date leaves the current date unchanged during push replay.
+    // The normal update path can deduplicate the push or recover a counter gap.
+    let _ = crate::rpc::enqueue_response(
+        snapshot.dc_id,
+        &Updates::UpdateShort(UpdateShortConstructor {
+            update: Box::new(update),
+            date: 0,
+        }),
+    );
     Ok(())
 }
 
@@ -323,6 +381,9 @@ pub fn messages_from_forward_updates(
 pub fn first_new_from_short(updates: Updates, chat_id: i64) -> Option<MessageDto> {
     match updates {
         Updates::UpdateShortSentMessage(s) => Some(MessageDto {
+            safe_to_retain: None,
+            photo_candidate: None,
+            photo_save_eligible: None,
             media_preview_restricted: None,
             chat_id,
             id: s.id,
@@ -330,6 +391,7 @@ pub fn first_new_from_short(updates: Updates, chat_id: i64) -> Option<MessageDto
             text: None,
             date: i64::from(s.date),
             edit_date: None,
+            hidden_edit_date: None,
             outgoing: true,
             media_kind: None,
             media_cache_key: None,
@@ -339,6 +401,8 @@ pub fn first_new_from_short(updates: Updates, chat_id: i64) -> Option<MessageDto
             media_height: None,
             reply_quote: None,
             reply_quote_entities_json: None,
+            reply_quote_source: None,
+            reply_target: None,
             entities_json: None,
             noforwards: false,
             reply_to_msg_id: None,
@@ -359,8 +423,8 @@ pub fn first_new_from_short(updates: Updates, chat_id: i64) -> Option<MessageDto
             reply_markup_json: None,
             forum_topic: false,
             sender_photo_cache_key: None,
-
             summary_from_language: None,
+            ..Default::default()
         }),
         _ => None,
     }

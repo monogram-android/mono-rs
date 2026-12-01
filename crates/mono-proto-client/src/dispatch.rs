@@ -17,14 +17,42 @@ use crate::state::ClientState;
 use std::sync::Arc;
 
 pub fn get_chats(handle: u64) -> Result<Vec<ChatDto>, MtprotoError> {
-    first_chats_page(handle, PinnedDialogs::BestEffort).map(|page| page.chats)
+    first_chats_page(handle, 0, PinnedDialogs::BestEffort).map(|page| page.chats)
 }
 
 pub fn get_chats_page(handle: u64) -> Result<DialogsPageDto, MtprotoError> {
-    first_chats_page(handle, PinnedDialogs::Required)
+    first_chats_page(handle, 0, PinnedDialogs::Required)
 }
 
-fn first_chats_page(handle: u64, pins: PinnedDialogs) -> Result<DialogsPageDto, MtprotoError> {
+pub fn get_unpinned_dialog_head(
+    handle: u64,
+    archived: bool,
+) -> Result<DialogsPageDto, MtprotoError> {
+    first_chats_page(handle, i32::from(archived), PinnedDialogs::Deferred)
+}
+
+pub fn get_pinned_chats(handle: u64, archived: bool) -> Result<Vec<ChatDto>, MtprotoError> {
+    with_read_lane(handle, |state| {
+        mono_proto_runtime::rpc::with_rpc_timeout_secs(8, || {
+            call_with_migrate(state, |state| {
+                dialogs::fetch_pinned_dialogs(
+                    &mut state.snapshot,
+                    state.api_id,
+                    &mut state.peers,
+                    &mut state.media,
+                    &mut state.channel_pts,
+                    i32::from(archived),
+                )
+            })
+        })
+    })
+}
+
+fn first_chats_page(
+    handle: u64,
+    folder_id: i32,
+    pins: PinnedDialogs,
+) -> Result<DialogsPageDto, MtprotoError> {
     with_read_lane(handle, |state| {
         mono_proto_runtime::rpc::with_rpc_timeout_secs(8, || {
             call_with_migrate(state, |state| {
@@ -37,7 +65,7 @@ fn first_chats_page(handle: u64, pins: PinnedDialogs) -> Result<DialogsPageDto, 
                     0,
                     0,
                     0,
-                    Some(0),
+                    Some(folder_id),
                     pins,
                 )
             })
@@ -48,7 +76,13 @@ fn first_chats_page(handle: u64, pins: PinnedDialogs) -> Result<DialogsPageDto, 
 pub fn update_folder(handle: u64, folder: FolderDto) -> Result<(), MtprotoError> {
     with_client_mut(handle, |state| {
         call_with_migrate(state, |state| {
-            dialogs::update_folder(&mut state.snapshot, state.api_id, &state.peers, &folder)
+            dialogs::update_folder(
+                &mut state.snapshot,
+                state.api_id,
+                &state.peers,
+                state.user_id,
+                &folder,
+            )
         })?;
         Ok(())
     })
@@ -76,10 +110,48 @@ pub fn get_folders(handle: u64) -> Result<Vec<FolderDto>, MtprotoError> {
     with_read_lane(handle, |state| {
         let folders = mono_proto_runtime::rpc::with_rpc_timeout_secs(8, || {
             call_with_migrate(state, |state| {
-                dialogs::get_folders(&mut state.snapshot, state.api_id, &state.peers)
+                dialogs::get_folders_for_user(&mut state.snapshot, state.api_id, state.user_id)
             })
         })?;
         Ok(folders)
+    })
+}
+
+pub fn get_folder_dialogs(handle: u64, ids: &[i64]) -> Result<Vec<ChatDto>, MtprotoError> {
+    with_read_lane(handle, |state| {
+        mono_proto_runtime::rpc::with_rpc_timeout_secs(8, || {
+            call_with_migrate(state, |state| {
+                dialogs::get_folder_dialogs(
+                    &mut state.snapshot,
+                    state.api_id,
+                    state.user_id,
+                    &mut state.peers,
+                    &mut state.media,
+                    &mut state.channel_pts,
+                    ids,
+                )
+            })
+        })
+    })
+}
+
+pub fn get_exact_dialog(handle: u64, id: i64) -> Result<Vec<ChatDto>, MtprotoError> {
+    with_read_lane(handle, |state| {
+        mono_proto_runtime::rpc::with_rpc_timeout_secs(8, || {
+            call_with_migrate(state, |state| {
+                with_peer_refresh(state, id, |state| {
+                    dialogs::get_exact_dialog(
+                        &mut state.snapshot,
+                        state.api_id,
+                        state.user_id,
+                        &mut state.peers,
+                        &mut state.media,
+                        &mut state.channel_pts,
+                        id,
+                    )
+                })
+            })
+        })
     })
 }
 
@@ -119,6 +191,191 @@ pub fn get_profile(handle: u64, peer_id: i64) -> Result<ProfileDto, MtprotoError
             })
         })?;
         Ok(profile)
+    })
+}
+
+/// Update only the signed-in user's bio. An empty value clears it.
+pub fn update_self_bio(
+    handle: u64,
+    about: &str,
+    current: impl Fn() -> bool,
+) -> Result<(), MtprotoError> {
+    use mono_proto::latest::api::AccountUpdateProfileRequest;
+    update_self_profile(
+        handle,
+        AccountUpdateProfileRequest {
+            flags: AccountUpdateProfileRequest::ABOUT_FLAG,
+            first_name: None,
+            last_name: None,
+            about: Some(about.to_owned()),
+        },
+        current,
+    )
+    .map(|_| ())
+}
+
+pub fn update_self_name(
+    handle: u64,
+    first: &str,
+    last: &str,
+    current: impl Fn() -> bool,
+) -> Result<(String, String), MtprotoError> {
+    use mono_proto::latest::api::AccountUpdateProfileRequest;
+    let first = first.trim();
+    let last = last.trim();
+    if first.is_empty() {
+        return Err(MtprotoError::Message("Enter a first name".into()));
+    }
+    update_self_profile(
+        handle,
+        AccountUpdateProfileRequest {
+            flags: AccountUpdateProfileRequest::FIRST_NAME_FLAG
+                | AccountUpdateProfileRequest::LAST_NAME_FLAG,
+            first_name: Some(first.to_owned()),
+            last_name: Some(last.to_owned()),
+            about: None,
+        },
+        current,
+    )
+}
+
+fn update_self_profile(
+    handle: u64,
+    request: mono_proto::latest::api::AccountUpdateProfileRequest,
+    current: impl Fn() -> bool,
+) -> Result<(String, String), MtprotoError> {
+    use mono_proto::latest::api::User;
+    with_client_mut(handle, |state| {
+        mono_proto_runtime::rpc::with_rpc_timeout_secs(8, || {
+            call_with_migrate(state, |state| {
+                let user_id = state.user_id.filter(|_| current()).ok_or_else(|| {
+                    MtprotoError::Message("Profile edit is no longer current".into())
+                })?;
+                let user: User = mono_proto_runtime::api_invoke::invoke_api(
+                    &mut state.snapshot,
+                    state.api_id,
+                    request.clone(),
+                )?;
+                match user {
+                    User::User(user) if user.id == user_id => Ok((
+                        user.first_name.unwrap_or_default(),
+                        user.last_name.unwrap_or_default(),
+                    )),
+                    _ => Err(MtprotoError::Message("Unexpected profile response".into())),
+                }
+            })
+        })
+    })
+}
+
+/// Update the self account's editable public username. An empty value removes it.
+pub fn update_self_username(
+    handle: u64,
+    username: &str,
+    current: impl Fn() -> bool,
+) -> Result<(String, String), MtprotoError> {
+    use mono_proto::latest::api::{AccountUpdateUsernameRequest, User};
+    with_client_mut(handle, |state| {
+        mono_proto_runtime::rpc::with_rpc_timeout_secs(8, || {
+            call_with_migrate(state, |state| {
+                let user_id = state.user_id.filter(|_| current()).ok_or_else(|| {
+                    MtprotoError::Message("Profile edit is no longer current".into())
+                })?;
+                let user: User = mono_proto_runtime::api_invoke::invoke_api(
+                    &mut state.snapshot,
+                    state.api_id,
+                    AccountUpdateUsernameRequest {
+                        username: username.to_owned(),
+                    },
+                )?;
+                match &user {
+                    User::User(value) if value.id == user_id => {
+                        Ok(mono_proto_messages::profile::self_usernames(&user))
+                    }
+                    _ => Err(MtprotoError::Message("Unexpected username response".into())),
+                }
+            })
+        })
+    })
+}
+
+pub fn upload_self_photo(
+    handle: u64,
+    item: crate::UploadItemDto,
+    current: impl Fn() -> bool,
+) -> Result<(), MtprotoError> {
+    use mono_proto::latest::api::{Photo, PhotosPhoto, PhotosUploadProfilePhotoRequest};
+    use mono_proto_media::media_index::{avatar_cache_key, index_avatar, media_ref_from_photo};
+    let client = get_client(handle)?;
+    let (owner, api_id, user_id) = {
+        let data = client.data.lock();
+        let user_id = data.user_id.ok_or_else(expired_session_lease)?;
+        (
+            UploadOwner {
+                generation: data.journal.account_generation,
+                session_id: data.home_session_id,
+            },
+            data.api_id,
+            user_id,
+        )
+    };
+    let require_current = || {
+        if !current() {
+            return Err(MtprotoError::Message(
+                "Profile photo edit is no longer current".into(),
+            ));
+        }
+        check_upload_owner(&client, owner)
+    };
+    require_current()?;
+    let staging = save_items_with_owner(
+        &client,
+        api_id,
+        std::slice::from_ref(&item),
+        Some(owner),
+        |snapshot, batch| {
+            require_current()?;
+            mono_proto_runtime::rpc::with_rpc_timeout_secs(15, || {
+                mono_proto_messages::upload_rpc::save_batch(snapshot, api_id, batch)
+            })
+        },
+    )?;
+    let staged = &staging[0];
+    with_interactive_client_mut(handle, |state| {
+        mono_proto_runtime::rpc::with_rpc_timeout_secs(12, || {
+            call_with_migrate(state, |state| {
+                require_current()?;
+                if state.user_id != Some(user_id) {
+                    return Err(expired_session_lease());
+                }
+                let file = mono_proto_messages::upload_rpc::staged_input_file(&item, staged);
+                let PhotosPhoto::PhotosPhoto(result) = mono_proto_runtime::api_invoke::invoke_api(
+                    &mut state.snapshot,
+                    state.api_id,
+                    PhotosUploadProfilePhotoRequest {
+                        flags: PhotosUploadProfilePhotoRequest::FILE_FLAG,
+                        fallback: None,
+                        bot: None,
+                        file: Some(Box::new(file)),
+                        video: None,
+                        video_start_ts: None,
+                        video_emoji_markup: None,
+                    },
+                )?;
+                let Photo::Photo(photo) = result.photo.as_ref() else {
+                    return Err(MtprotoError::Message(
+                        "Unexpected profile photo response".into(),
+                    ));
+                };
+                if let Some(avatar) = media_ref_from_photo(
+                    result.photo.as_ref(),
+                    avatar_cache_key(user_id, photo.id, false),
+                ) {
+                    index_avatar(&mut state.media, user_id, avatar);
+                }
+                Ok(())
+            })
+        })
     })
 }
 
@@ -191,7 +448,7 @@ pub fn get_common_chats(
                     mono_proto_messages::profile::get_common_chats(
                         &mut state.snapshot,
                         state.api_id,
-                        &state.peers,
+                        &mut state.peers,
                         &mut state.media,
                         user_id,
                         max_id,
@@ -288,9 +545,7 @@ pub fn get_history_page(
     offset_date: i32,
     add_offset: i32,
 ) -> Result<HistoryPageDto, MtprotoError> {
-    if let Ok(client) = get_client(handle) {
-        client.data.lock().last_history_chat_id = chat_id;
-    }
+    crate::updates::observe_history_dialog(handle, chat_id);
     with_read_lane(handle, |state| {
         // Match Kotlin historyTimeoutMs=20s. Busy chats still have a mid-frame
         // rpc_result after ~100KiB of msg_container (emulator last_ctor=0x73f1f8dc).
@@ -478,15 +733,31 @@ pub fn search_messages_page(
     add_offset: i32,
     limit: i32,
 ) -> Result<mono_proto_types::dto::MessagesPageDto, MtprotoError> {
+    search_messages_page_in_topic(
+        handle, chat_id, 0, query, filter, offset_id, add_offset, limit,
+    )
+}
+
+pub fn search_messages_page_in_topic(
+    handle: u64,
+    chat_id: i64,
+    topic_id: i32,
+    query: String,
+    filter: String,
+    offset_id: i32,
+    add_offset: i32,
+    limit: i32,
+) -> Result<mono_proto_types::dto::MessagesPageDto, MtprotoError> {
     with_client_mut(handle, |state| {
         let page = call_with_migrate(state, |state| {
             with_peer_refresh(state, chat_id, |state| {
-                crate::message_ops::search_messages_page(
+                crate::message_ops::search_messages_page_in_topic(
                     &mut state.snapshot,
                     state.api_id,
                     &mut state.peers,
                     &mut state.media,
                     chat_id,
+                    topic_id,
                     &query,
                     &filter,
                     offset_id,
@@ -1360,6 +1631,40 @@ pub fn send_uploaded_media(
     })
 }
 
+pub fn send_recorded_voice(
+    handle: u64,
+    chat_id: i64,
+    item: crate::UploadItemDto,
+    reply_to_msg_id: i32,
+    top_msg_id: i32,
+    waveform: &[u8],
+) -> Result<MessageDto, MtprotoError> {
+    let client = get_client(handle)?;
+    let api_id = client.data.lock().api_id;
+    let staging = save_items(&client, api_id, std::slice::from_ref(&item))?;
+    send_uploaded_metadata(handle, chat_id, &staging, |state, staging| {
+        match mono_proto_messages::upload_rpc::send_uploaded_with_waveform(
+            &mut state.snapshot,
+            state.api_id,
+            &state.peers,
+            &mut state.media,
+            chat_id,
+            &item,
+            mono_proto_messages::upload_rpc::staged_input_file(&item, &staging[0]),
+            reply_to_msg_id,
+            top_msg_id,
+            None,
+            &crate::SendOptions::default(),
+            Some(waveform),
+        )? {
+            crate::OutgoingMessageResult::Sent { message } => Ok(message),
+            _ => Err(MtprotoError::Message(
+                "unexpected scheduled voice message".into(),
+            )),
+        }
+    })
+}
+
 pub fn send_uploaded_album(
     handle: u64,
     chat_id: i64,
@@ -1647,6 +1952,28 @@ pub fn delete_message(
     })
 }
 
+pub fn delete_messages(
+    handle: u64,
+    chat_id: i64,
+    message_ids: Vec<i32>,
+    revoke: bool,
+) -> Result<(), MtprotoError> {
+    with_client_mut(handle, |state| {
+        mono_proto_runtime::rpc::with_rpc_timeout_secs(15, || {
+            call_with_migrate(state, |state| {
+                crate::message_ops::delete_messages(
+                    &mut state.snapshot,
+                    state.api_id,
+                    &state.peers,
+                    chat_id,
+                    message_ids.clone(),
+                    revoke,
+                )
+            })
+        })
+    })
+}
+
 pub fn read_history(handle: u64, chat_id: i64, max_id: i32) -> Result<(), MtprotoError> {
     with_client_mut(handle, |state| {
         call_with_migrate(state, |state| {
@@ -1735,10 +2062,18 @@ pub fn get_unread_mentions(
 }
 
 pub fn read_mentions(handle: u64, chat_id: i64, top_msg_id: i32) -> Result<(), MtprotoError> {
+    read_mentions_page(handle, chat_id, top_msg_id).map(|_| ())
+}
+
+pub fn read_mentions_page(
+    handle: u64,
+    chat_id: i64,
+    top_msg_id: i32,
+) -> Result<bool, MtprotoError> {
     with_client_mut(handle, |state| {
         call_with_migrate(state, |state| {
             with_peer_refresh(state, chat_id, |state| {
-                crate::message_ops::read_mentions(
+                crate::message_ops::read_mentions_page(
                     &mut state.snapshot,
                     state.api_id,
                     &state.peers,
@@ -1746,8 +2081,7 @@ pub fn read_mentions(handle: u64, chat_id: i64, top_msg_id: i32) -> Result<(), M
                     top_msg_id,
                 )
             })
-        })?;
-        Ok(())
+        })
     })
 }
 
@@ -1784,10 +2118,18 @@ pub fn get_unread_reactions(
 }
 
 pub fn read_reactions(handle: u64, chat_id: i64, top_msg_id: i32) -> Result<(), MtprotoError> {
+    read_reactions_page(handle, chat_id, top_msg_id).map(|_| ())
+}
+
+pub fn read_reactions_page(
+    handle: u64,
+    chat_id: i64,
+    top_msg_id: i32,
+) -> Result<bool, MtprotoError> {
     with_client_mut(handle, |state| {
         call_with_migrate(state, |state| {
             with_peer_refresh(state, chat_id, |state| {
-                crate::message_ops::read_reactions(
+                crate::message_ops::read_reactions_page(
                     &mut state.snapshot,
                     state.api_id,
                     &state.peers,
@@ -1795,8 +2137,7 @@ pub fn read_reactions(handle: u64, chat_id: i64, top_msg_id: i32) -> Result<(), 
                     top_msg_id,
                 )
             })
-        })?;
-        Ok(())
+        })
     })
 }
 
@@ -1875,6 +2216,26 @@ pub fn unregister_device(
     })
 }
 
+/// Fetch body-free notification metadata for one exact peer. `None` is not
+/// eligibility evidence; an inherited mute still requires a fresh class default.
+pub fn get_notification_dialog(
+    handle: u64,
+    chat_id: i64,
+) -> Result<Option<crate::NotificationDialog>, MtprotoError> {
+    with_read_lane(handle, |state| {
+        mono_proto_runtime::rpc::with_rpc_timeout_secs(8, || {
+            call_with_migrate(state, |state| {
+                mono_proto_messages::notifications::get_notification_dialog(
+                    &mut state.snapshot,
+                    state.api_id,
+                    &state.peers,
+                    chat_id,
+                )
+            })
+        })
+    })
+}
+
 pub fn get_notify_settings(
     handle: u64,
     peer_kind: String,
@@ -1889,6 +2250,27 @@ pub fn get_notify_settings(
                 peer_kind.clone(),
                 chat_id,
             )
+        })
+    })
+}
+
+/// Fetch a class default for the catalog on a bounded read lane.
+pub fn get_dialog_mute_default(handle: u64, peer_kind: &str) -> Result<i32, MtprotoError> {
+    if !matches!(peer_kind, "users" | "chats" | "broadcasts") {
+        return Err(MtprotoError::Message("Invalid notification class".into()));
+    }
+    with_read_lane(handle, |state| {
+        mono_proto_runtime::rpc::with_rpc_timeout_secs(4, || {
+            call_with_migrate(state, |state| {
+                mono_proto_messages::notifications::get_notify_settings(
+                    &mut state.snapshot,
+                    state.api_id,
+                    &state.peers,
+                    peer_kind.to_owned(),
+                    0,
+                )
+                .map(|settings| settings.mute_until)
+            })
         })
     })
 }
@@ -1921,9 +2303,60 @@ pub fn update_notify_settings(
     })
 }
 
+pub fn set_dialog_mute(
+    handle: u64,
+    chat_id: i64,
+    mute_until: i32,
+    is_current: impl Fn() -> bool,
+) -> Result<(), MtprotoError> {
+    set_notify_mute(handle, "peer", chat_id, mute_until, is_current)
+}
+
+pub fn set_dialog_mute_default(
+    handle: u64,
+    peer_kind: &str,
+    mute_until: i32,
+    is_current: impl Fn() -> bool,
+) -> Result<(), MtprotoError> {
+    if !matches!(peer_kind, "users" | "chats" | "broadcasts") {
+        return Err(MtprotoError::Message("Invalid notification class".into()));
+    }
+    mono_proto_runtime::rpc::with_rpc_timeout_secs(4, || {
+        set_notify_mute(handle, peer_kind, 0, mute_until, is_current)
+    })
+}
+
+fn set_notify_mute(
+    handle: u64,
+    peer_kind: &str,
+    chat_id: i64,
+    mute_until: i32,
+    is_current: impl Fn() -> bool,
+) -> Result<(), MtprotoError> {
+    with_client_mut(handle, |state| {
+        call_with_migrate(state, |state| {
+            mono_proto_messages::notifications::set_notify_mute(
+                &mut state.snapshot,
+                state.api_id,
+                &state.peers,
+                peer_kind,
+                chat_id,
+                mute_until,
+                &is_current,
+            )
+        })
+    })
+}
+
 pub fn join_chat(handle: u64, chat_id: i64) -> Result<JoinChatDto, MtprotoError> {
     with_client_mut(handle, |state| {
         call_with_migrate(state, |state| super::membership::join_chat(state, chat_id))
+    })
+}
+
+pub fn block_user(handle: u64, chat_id: i64) -> Result<(), MtprotoError> {
+    with_client_mut(handle, |state| {
+        call_with_migrate(state, |state| super::membership::block_user(state, chat_id))
     })
 }
 

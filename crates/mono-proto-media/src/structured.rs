@@ -53,12 +53,25 @@ pub fn todo_to_json(media: &mono_proto::latest::api::MessageMediaToDoConstructor
     .to_string()
 }
 
+fn poll_text(text: &mono_proto::latest::api::TextWithEntitiesConstructor) -> String {
+    if vector_boxed_items(&text.entities).any(|entity| {
+        matches!(
+            entity,
+            mono_proto::latest::api::MessageEntity::MessageEntitySpoiler(_)
+        )
+    }) {
+        "[spoiler]".into()
+    } else {
+        text.text.chars().take(256).collect()
+    }
+}
+
 /// Poll/quiz payload for the chat bubble.
 pub fn poll_to_json(media: &mono_proto::latest::api::MessageMediaPollConstructor) -> String {
     let Poll::Poll(poll) = media.poll.as_ref();
     let TextWithEntities::TextWithEntities(question) = poll.question.as_ref();
     let PollResults::PollResults(results) = media.results.as_ref();
-    let by_option: HashMap<&[u8], (bool, bool, i32)> = results
+    let by_option: HashMap<&[u8], (bool, bool, Option<i32>)> = results
         .results
         .as_ref()
         .map(|vector| {
@@ -70,7 +83,7 @@ pub fn poll_to_json(media: &mono_proto::latest::api::MessageMediaPollConstructor
                         (
                             voters.chosen.is_some(),
                             voters.correct.is_some(),
-                            voters.voters.unwrap_or(0),
+                            voters.voters,
                         ),
                     )
                 })
@@ -78,6 +91,7 @@ pub fn poll_to_json(media: &mono_proto::latest::api::MessageMediaPollConstructor
         })
         .unwrap_or_default();
     let answers: Vec<serde_json::Value> = vector_boxed_items(&poll.answers)
+        .take(16)
         .filter_map(|item| {
             let PollAnswer::PollAnswer(answer) = item else {
                 return None;
@@ -86,9 +100,9 @@ pub fn poll_to_json(media: &mono_proto::latest::api::MessageMediaPollConstructor
             let (chosen, correct, voters) = by_option
                 .get(answer.option.as_slice())
                 .copied()
-                .unwrap_or((false, false, 0));
+                .unwrap_or((false, false, None));
             Some(serde_json::json!({
-                "t": text.text,
+                "t": poll_text(text),
                 "c": if chosen { 1 } else { 0 },
                 "k": if correct { 1 } else { 0 },
                 "v": voters,
@@ -100,9 +114,9 @@ pub fn poll_to_json(media: &mono_proto::latest::api::MessageMediaPollConstructor
         "id": poll.id.to_string(),
         "creator": if poll.creator.is_some() { 1 } else { 0 },
         "r": if poll.revoting_disabled.is_some() { 1 } else { 0 },
-        "q": question.text,
+        "q": poll_text(question),
         "a": answers,
-        "n": results.total_voters.unwrap_or(0),
+        "n": results.total_voters,
         "z": if poll.quiz.is_some() { 1 } else { 0 },
         "m": if poll.multiple_choice.is_some() { 1 } else { 0 },
         "x": if poll.closed.is_some() { 1 } else { 0 },

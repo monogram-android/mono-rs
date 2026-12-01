@@ -24,6 +24,7 @@ pub struct ClientData {
     /// Catalog token of the error that killed the session (`AUTH_KEY_DUPLICATED`).
     pub session_dead_reason: Option<String>,
     pub last_history_chat_id: i64,
+    pub explicit_update_dialog: bool,
     pub channel_pts: HashMap<i64, i32>,
     pub channel_recovery: VecDeque<ChannelRecovery>,
     // Independent of queue entries, which can be promoted, dropped, or recreated.

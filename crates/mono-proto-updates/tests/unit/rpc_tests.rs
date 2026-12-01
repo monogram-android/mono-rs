@@ -91,6 +91,58 @@ fn cloud_draft_changes_are_typed_serializable_events_instead_of_ignored_updates(
 }
 
 #[test]
+fn typing_keeps_channel_and_bot_forum_thread_ids() {
+    use mono_proto::latest::api::{
+        SendMessageAction, SendMessageTypingActionConstructor, UpdateChannelUserTypingConstructor,
+        UpdateUserTypingConstructor,
+    };
+    let action = Box::new(SendMessageAction::SendMessageTypingAction(
+        SendMessageTypingActionConstructor {},
+    ));
+    let channel = Update::UpdateChannelUserTyping(UpdateChannelUserTypingConstructor {
+        flags: 1,
+        channel_id: 123,
+        top_msg_id: Some(99),
+        from_id: Box::new(Peer::PeerUser(PeerUserConstructor { user_id: 7 })),
+        action: action.clone(),
+    });
+    let user = Update::UpdateUserTyping(UpdateUserTypingConstructor {
+        flags: 1,
+        user_id: 8,
+        top_msg_id: Some(101),
+        action,
+    });
+    let mut events = Vec::new();
+    collect_other_updates(
+        [&channel, &user].into_iter(),
+        &mut MediaIndex::default(),
+        &mut Vec::new(),
+        &mut events,
+    );
+    assert!(matches!(
+        events.as_slice(),
+        [
+            UpdateEventDto::PeerTyping {
+                chat_id,
+                user_id: 7,
+                thread_id: Some(99),
+                typing: true,
+                action,
+            },
+            UpdateEventDto::PeerTyping { chat_id: 8, thread_id: Some(101), .. },
+        ] if *chat_id == chat_id_for_channel(123) && action == "typing"
+    ));
+    let old_event = r#"{"PeerTyping":{"chat_id":7,"user_id":7,"typing":true,"action":"typing"}}"#;
+    assert!(matches!(
+        serde_json::from_str(old_event),
+        Ok(UpdateEventDto::PeerTyping {
+            thread_id: None,
+            ..
+        })
+    ));
+}
+
+#[test]
 fn difference_too_long_advances_authoritative_pts_and_emits_cache_invalidation() {
     let mut state = cursor();
     state.pts = 10;
@@ -112,6 +164,45 @@ fn difference_too_long_advances_authoritative_pts_and_emits_cache_invalidation()
             UpdateEventDto::ChatsChanged,
         ] if kind == "difference_too_long"
     ));
+}
+
+#[test]
+fn normal_channel_difference_schedules_nested_gap_without_global_invalidation() {
+    use mono_proto::latest::api::UpdatesChannelDifferenceConstructor;
+
+    fn vector<T>(items: Vec<T>) -> Box<Vector<T>> {
+        Box::new(Vector::Vector(VectorConstructor {
+            field_0: items.len() as u32,
+            field_1: items,
+        }))
+    }
+
+    let pending = Update::UpdateChannelTooLong(UpdateChannelTooLongConstructor {
+        flags: 0,
+        channel_id: 8,
+        pts: None,
+    });
+    let response =
+        UpdatesChannelDifference::UpdatesChannelDifference(UpdatesChannelDifferenceConstructor {
+            flags: 0,
+            final_: None,
+            pts: 40,
+            timeout: None,
+            new_messages: vector(Vec::new()),
+            other_updates: vector(vec![Box::new(pending)]),
+            chats: vector(Vec::new()),
+            users: vector(Vec::new()),
+        });
+    let page = apply_channel_difference_response(
+        &mut HashMap::new(),
+        &mut MediaIndex::default(),
+        chat_id_for_channel(7),
+        10,
+        response,
+    );
+    assert_eq!(page.pts, 40);
+    assert_eq!(page.pending_channels, vec![chat_id_for_channel(8)]);
+    assert!(page.events.is_empty());
 }
 
 #[test]
@@ -173,11 +264,9 @@ fn channel_too_long_response_invalidates_before_recovered_messages() {
     assert_eq!(page.timeout, Some(30));
     assert!(page.pending_channels.is_empty());
     assert!(matches!(page.events.as_slice(), [
-        UpdateEventDto::Ignored { kind },
-        UpdateEventDto::ChatsChanged,
+        UpdateEventDto::ChannelHistoryLost { chat_id: lost },
         UpdateEventDto::NewMessage { message },
-    ] if kind == &format!("channel_difference_too_long:{chat_id}")
-        && message.chat_id == chat_id && message.id == 41));
+    ] if *lost == chat_id && message.chat_id == chat_id && message.id == 41));
 }
 
 #[test]
@@ -215,11 +304,11 @@ fn discussion_receipt_preserves_thread_and_read_boundary() {
             channel_id, top_message_id: 100, read_max_id: 120,
         }) if *channel_id == chat_id_for_channel(42)
     ));
-    assert!(matches!(events.get(1), Some(UpdateEventDto::ChatsChanged)));
+    assert_eq!(events.len(), 1);
 }
 
 #[test]
-fn reaction_snapshot_requests_one_authoritative_dialog_refresh_even_when_empty() {
+fn reaction_snapshot_keeps_the_peer_scope_even_when_empty() {
     let reactions = MessageReactions::MessageReactions(MessageReactionsConstructor {
         flags: 0,
         min: None,
@@ -247,16 +336,14 @@ fn reaction_snapshot_requests_one_authoritative_dialog_refresh_even_when_empty()
         &mut Vec::new(),
         &mut events,
     );
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| matches!(event, UpdateEventDto::ChatsChanged))
-            .count(),
-        1,
-    );
-    assert!(events.iter().all(|event| !matches!(
+    assert_eq!(events.len(), 2);
+    assert!(events.iter().all(|event| matches!(
         event,
-        UpdateEventDto::Ignored { kind } if kind.starts_with("unread_reactions_delta:")
+        UpdateEventDto::MessageReactions {
+            chat_id: 42,
+            message_id: 9,
+            ..
+        }
     )));
 }
 
@@ -300,8 +387,12 @@ fn remote_message_contents_reads_request_authoritative_dialog_refresh() {
         &mut Vec::new(),
         &mut events,
     );
-    assert_eq!(events.len(), 1);
-    assert!(matches!(events.first(), Some(UpdateEventDto::ChatsChanged)));
+    assert!(matches!(
+        events.as_slice(),
+        [UpdateEventDto::Ignored { kind: common }, UpdateEventDto::Ignored { kind: scoped }]
+            if common == "dialog_counters_refresh"
+                && *scoped == format!("dialog_refresh:{}", chat_id_for_channel(42))
+    ));
 }
 
 #[test]
@@ -385,8 +476,21 @@ fn apply(bytes: &[u8], cursor: &mut UpdatesStateDto) -> Result<Vec<UpdateEventDt
 #[test]
 fn push_continuity_and_duplicate_suppression() {
     let mut state = cursor();
+    let receipt = encode(Updates::UpdateShort(UpdateShortConstructor {
+        update: Box::new(delete(11)),
+        date: 0,
+    }));
+    let events = apply(&receipt, &mut state).unwrap();
+    assert!(matches!(
+        events.as_slice(),
+        [UpdateEventDto::MessagesDeleted {
+            chat_id: None,
+            message_ids,
+        }] if message_ids == &[7]
+    ));
+    assert_eq!((state.pts, state.seq, state.date), (11, 3, 100));
     let bytes = packet(4, vec![delete(11)]);
-    assert_eq!(apply(&bytes, &mut state).unwrap().len(), 1);
+    assert!(apply(&bytes, &mut state).unwrap().is_empty());
     assert_eq!((state.pts, state.seq, state.date), (11, 4, 101));
     assert!(apply(&bytes, &mut state).unwrap().is_empty());
     // Pts belongs to a separate sequence even if outer seq was seen.
@@ -520,4 +624,69 @@ fn push_channel_too_long_and_malformed_payload() {
     malformed.push(0);
     assert!(apply(&malformed, &mut state).is_err());
     assert!(apply(&[0; 8], &mut state).is_err());
+}
+
+#[test]
+fn dialog_unread_mark_ignores_saved_subdialogs_and_invalid_peers() {
+    use mono_proto::latest::api::{
+        DialogPeer, DialogPeerConstructor, DialogPeerFolderConstructor, PeerChannelConstructor,
+        True, TrueConstructor, UpdateDialogUnreadMarkConstructor,
+    };
+    let unread = |peer: Box<DialogPeer>, saved_peer_id: Option<Box<Peer>>, mark: bool| {
+        let mut flags = 0;
+        if mark {
+            flags |= UpdateDialogUnreadMarkConstructor::UNREAD_FLAG;
+        }
+        if saved_peer_id.is_some() {
+            flags |= UpdateDialogUnreadMarkConstructor::SAVED_PEER_ID_FLAG;
+        }
+        Update::UpdateDialogUnreadMark(UpdateDialogUnreadMarkConstructor {
+            flags,
+            unread: mark.then(|| Box::new(True::True(TrueConstructor {}))),
+            peer,
+            saved_peer_id,
+        })
+    };
+    let channel_peer = Box::new(DialogPeer::DialogPeer(DialogPeerConstructor {
+        peer: Box::new(Peer::PeerChannel(PeerChannelConstructor { channel_id: 42 })),
+    }));
+    let zero_peer = Box::new(DialogPeer::DialogPeer(DialogPeerConstructor {
+        peer: Box::new(Peer::PeerUser(PeerUserConstructor { user_id: 0 })),
+    }));
+    let folder_peer = Box::new(DialogPeer::DialogPeerFolder(DialogPeerFolderConstructor {
+        folder_id: 1,
+    }));
+    let saved_subpeer = Some(Box::new(Peer::PeerUser(PeerUserConstructor {
+        user_id: 99,
+    })));
+
+    let mut state = cursor();
+    let events = apply_push(
+        &packet(
+            4,
+            vec![
+                unread(channel_peer.clone(), saved_subpeer, true),
+                unread(zero_peer, None, true),
+                unread(folder_peer, None, true),
+                unread(channel_peer.clone(), None, true),
+                unread(channel_peer, None, false),
+            ],
+        ),
+        &mut HashMap::new(),
+        &mut MediaIndex::default(),
+        &mut state,
+        &mut HashMap::new(),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(state.seq, 4);
+    let expected = chat_id_for_channel(42);
+    assert!(matches!(
+        events.as_slice(),
+        [
+            UpdateEventDto::Ignored { kind: first },
+            UpdateEventDto::Ignored { kind: second },
+        ] if first == &format!("dialog_unread_mark:{expected}:1")
+            && second == &format!("dialog_unread_mark:{expected}:0")
+    ));
 }

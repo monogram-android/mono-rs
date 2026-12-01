@@ -229,6 +229,33 @@ pub fn set_topic_notifications(
     })
 }
 
+pub fn set_topic_mute(
+    handle: u64,
+    chat_id: i64,
+    topic_id: i32,
+    mute_until: i32,
+    is_current: impl Fn() -> bool,
+) -> Result<(), MtprotoError> {
+    validate_topic(topic_id)?;
+    with_client_mut(handle, |state| {
+        call_with_migrate(state, |state| {
+            let peer = group_peer(state, chat_id)?;
+            mono_proto_messages::notifications::set_input_notify_mute(
+                &mut state.snapshot,
+                state.api_id,
+                Box::new(InputNotifyPeer::InputNotifyForumTopic(
+                    InputNotifyForumTopicConstructor {
+                        peer: Box::new(peer),
+                        top_msg_id: topic_id,
+                    },
+                )),
+                mute_until,
+                &is_current,
+            )
+        })
+    })
+}
+
 fn topic_updates<Req: TlEncode + Boxed + Clone>(
     handle: u64,
     chat_id: i64,

@@ -189,7 +189,6 @@ pub fn ensure_dc_temp_with(
             io.temp_expires_at = bound.expires_at;
             io.perm_key = Some(permanent);
             io.pending_push = Default::default();
-            io.last_difference = None;
             Ok::<_, mono_proto_transport::Error>(())
         })
         .map_err(|e| MtprotoError::Message(e.to_string()))?
@@ -201,11 +200,58 @@ fn promote_main(
     client: &crate::client::Client,
     negotiate: &mut impl FnMut(&[u8], i32, i64) -> Result<BoundTemp, MtprotoError>,
 ) -> Result<bool, MtprotoError> {
+    let (permanent, dc, session_id, time_offset) = {
+        let data = client.data.lock();
+        if data.user_id.is_none() || data.session_dead {
+            return Ok(false);
+        }
+        let permanent = dc_permanent_key(&data, data.home_dc)
+            .ok_or_else(crate::persist::expired_session_lease)?;
+        (
+            permanent.to_vec(),
+            data.home_dc,
+            data.home_session_id,
+            data.home_time_offset,
+        )
+    };
+    if client.main.try_lock().is_some_and(|io| {
+        io.perm_key.as_deref() == Some(permanent.as_slice())
+            && io.snapshot.dc_id == dc
+            && io
+                .snapshot
+                .auth_key
+                .as_ref()
+                .is_some_and(|key| key.len() == 256 && key != &permanent)
+            && temp_key_valid(&io.snapshot, io.temp_expires_at)
+    }) {
+        return Ok(false);
+    }
+    // The handshake uses its own temporary key and connection. Hold the main
+    // lane only while validating and installing the result.
+    mono_proto_runtime::request_control::check()
+        .map_err(|e| MtprotoError::Message(e.to_string()))?;
+    let bound = mono_proto_runtime::tcp::with_connection_control(&client.connections, || {
+        negotiate(&permanent, dc, time_offset)
+    })?;
     let _gate = client
         .main_gate
         .acquire(mono_proto_runtime::scheduler::RequestClass::BackgroundRead)?;
     let mut main = crate::lanes::lock_request_lane(&client.main, "lane_wait.pfs")?;
-    ensure_main_temp_with(client, &mut main, true, &SystemClock, negotiate)
+    ensure_main_temp_with(
+        client,
+        &mut main,
+        true,
+        &SystemClock,
+        |key, current_dc, _| {
+            if key != permanent
+                || current_dc != dc
+                || client.data.lock().home_session_id != session_id
+            {
+                return Err(crate::persist::expired_session_lease());
+            }
+            Ok(bound)
+        },
+    )
 }
 
 fn bind_lane(

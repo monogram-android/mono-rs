@@ -51,15 +51,16 @@ pub fn get_web_page(
     );
     let dto = map_messages_web_page(body.webpage.as_ref(), media, hash);
     if let WebPage::WebPage(page) = body.webpage.as_ref()
-        && let Some(Page::Page(cached)) = page.cached_page.as_ref().map(|p| p.as_ref()) {
-            index_map_previews(
-                snapshot,
-                api_id,
-                media,
-                &page.url,
-                vector_boxed_items(&cached.blocks),
-            );
-        }
+        && let Some(Page::Page(cached)) = page.cached_page.as_ref().map(|p| p.as_ref())
+    {
+        index_map_previews(
+            snapshot,
+            api_id,
+            media,
+            &page.url,
+            vector_boxed_items(&cached.blocks),
+        );
+    }
     Ok(dto)
 }
 

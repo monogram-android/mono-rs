@@ -7,7 +7,6 @@ use parking_lot::Mutex;
 /// Additional main sessions require explicit server permission (tmp_sessions).
 pub struct SessionIo {
     pub pending_push: mono_proto_storage::update_buffer::PushBuffer,
-    pub last_difference: Option<std::time::Instant>,
     pub snapshot: Snapshot,
     pub transport: Option<mono_proto_runtime::rpc::LiveTransport>,
     /// Unix time when this lane's temporary auth key expires. Zero means none.

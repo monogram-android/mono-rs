@@ -1,4 +1,37 @@
 use super::*;
+
+#[test]
+fn reordering_preserves_rpc_origin_and_the_original_authentication_instant() {
+    let mut buffer = PushBuffer::default();
+    let now = Instant::now();
+    let unsolicited = UpdatePacketOrigin::AuthenticatedUnsolicited {
+        authenticated_at: now,
+        first_observed_at: Some(now - Duration::from_millis(50)),
+    };
+    buffer.append_packets([UpdatePacket {
+        body: vec![2],
+        origin: unsolicited,
+    }]);
+    assert!(!buffer.resolve_packets(now, |_| Ok::<_, ()>(false)).unwrap());
+    buffer.append_packets([UpdatePacket {
+        body: vec![1],
+        origin: UpdatePacketOrigin::RpcResponse,
+    }]);
+    let mut origins = Vec::new();
+    assert!(
+        !buffer
+            .resolve_packets(now + Duration::from_millis(200), |packet| {
+                if packet.body[0] == 2 && origins.is_empty() {
+                    return Ok::<_, ()>(false);
+                }
+                origins.push(packet.origin);
+                Ok(true)
+            })
+            .unwrap()
+    );
+    assert_eq!(origins, [UpdatePacketOrigin::RpcResponse, unsolicited]);
+    assert!(buffer.is_empty());
+}
 #[test]
 fn missing_packet_closes_gap_without_difference() {
     let mut buffer = PushBuffer::default();

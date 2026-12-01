@@ -7,7 +7,7 @@ license = "GPL-3.0-only"
 publish = false
 
 [features]
-test-support = []
+test-support = ["mono-proto-runtime/test-support"]
 
 [dev-dependencies]
 sha2 = "0.11"

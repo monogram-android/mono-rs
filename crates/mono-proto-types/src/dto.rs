@@ -84,6 +84,9 @@ pub struct ForumTopicDto {
     pub hidden: bool,
     pub short: bool,
     pub deleted: bool,
+    /// Present only when the response includes authoritative notification settings.
+    /// An omitted deadline within those settings inherits the parent chat's mute.
+    pub mute_until: Option<Option<i32>>,
     pub last_message_preview: Option<String>,
 }
 
@@ -97,6 +100,7 @@ pub struct ForumTopicsPageDto {
 pub struct DiscussionDto {
     pub chat_id: i64,
     pub message_id: i32,
+    pub read_inbox_max_id: Option<i32>,
 }
 
 #[derive(Debug, Clone)]
@@ -120,11 +124,41 @@ pub struct UpdateBatchDto {
     pub channel_pts_after: Vec<ChannelCursorDto>,
 }
 
+/// Body-free identity of an incoming regular message admitted from push and
+/// persisted in the identified journal batch returned by this drain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AdmittedPushMessageDto {
+    pub account_generation: i64,
+    pub batch_id: i64,
+    pub chat_id: i64,
+    pub message_id: i32,
+}
+
+/// Transient timing evidence for the exact occurrence that entered the journal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdmittedPushTiming {
+    pub message: AdmittedPushMessageDto,
+    /// A positive topic root, zero for an unmarked message, or no usable topic evidence.
+    pub forum_topic_hint: Option<i32>,
+    /// First userspace observation of bytes for the authenticated envelope.
+    pub first_observed_at: std::time::Instant,
+    /// Creation second from the authenticated regular message.
+    pub sent_at_unix_seconds: i64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct UpdateDrainDto {
     pub batches: Vec<UpdateBatchDto>,
     pub live_events: Vec<UpdateEventDto>,
     pub replay_required: bool,
+    /// Drain-only provenance, never reconstructed on journal replay. A push
+    /// may have been buffered; this proves neither receive age nor membership
+    /// in the current foreground ownership window.
+    pub admitted_push_messages: Vec<AdmittedPushMessageDto>,
+    /// Timing is available only for pushes observed at the socket in this process.
+    pub admitted_push_timing: Vec<AdmittedPushTiming>,
+    /// A completed recovery boundary that stayed current during this drain.
+    pub catch_up_completed_at: Option<std::time::Instant>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -184,6 +218,12 @@ pub struct ResolvedPeerDto {
 }
 
 #[derive(Debug, Clone)]
+pub struct InlineWebThumbnailDto {
+    pub url: String,
+    pub access_hash: i64,
+}
+
+#[derive(Debug, Clone)]
 pub struct InlineBotResultDto {
     pub id: String,
     pub kind: String,
@@ -192,6 +232,7 @@ pub struct InlineBotResultDto {
     pub url: Option<String>,
     pub document_id: Option<i64>,
     pub thumb_cache_key: Option<String>,
+    pub proxied_thumbnail: Option<InlineWebThumbnailDto>,
 }
 
 #[derive(Debug, Clone)]

@@ -1,6 +1,33 @@
 use super::updates_session_should_abort;
 
 #[test]
+fn new_server_session_retires_update_catch_up_on_the_same_transport() {
+    use mono_proto::transport::NewSessionCreatedConstructor;
+    use mono_proto_session::{OsRandom, Snapshot};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut transport = super::super::framing::open_live_addr(
+        2,
+        &listener.local_addr().unwrap().to_string(),
+        None,
+        1,
+    )
+    .unwrap();
+    let (_peer, _) = listener.accept().unwrap();
+    transport.updates_caught_up_at = Some(std::time::Instant::now());
+    let mut snapshot = Snapshot::new(2, &mut OsRandom).unwrap();
+    let body = super::super::inbound::encode_boxed_bytes(&NewSessionCreatedConstructor {
+        first_msg_id: 4,
+        unique_id: 12,
+        server_salt: 42,
+    })
+    .unwrap();
+    super::apply_transport_salt(&mut snapshot, &mut transport, &body).unwrap();
+    assert_eq!(snapshot.server_salt, 42);
+    assert!(transport.updates_caught_up_at.is_none());
+    assert!(super::super::inbound::take_new_session_metadata().is_some());
+}
+
+#[test]
 fn streaming_refill_is_sent_before_waiting_for_another_packet() {
     use mono_proto_crypto::{Direction, MessageToEncrypt, encrypt_message};
     use mono_proto_engine::{Engine, ExponentialBackoff};
@@ -36,10 +63,10 @@ fn streaming_refill_is_sent_before_waiting_for_another_packet() {
         Direction::ServerToClient,
     )
     .unwrap();
+    let read = [(packet.len() as u32).to_le_bytes().as_slice(), &packet].concat();
     transport
         .input
-        .extend_from_slice(&(packet.len() as u32).to_le_bytes());
-    transport.input.extend_from_slice(&packet);
+        .record_read(&read, std::time::Instant::now());
     let mut engine = Engine::new(
         snapshot,
         ExponentialBackoff {

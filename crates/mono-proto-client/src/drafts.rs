@@ -49,4 +49,13 @@ pub fn save_cloud_draft(handle: u64, draft: CloudDraft) -> Result<(), MtprotoErr
     })
 }
 
-pub use mono_proto_messages::drafts::{draft_from_update, drafts_from_updates, save_request};
+pub fn clear_cloud_draft(handle: u64, chat_id: i64, thread_id: i32) -> Result<(), MtprotoError> {
+    if thread_id < 0 {
+        return Err(MtprotoError::Message("invalid draft reply context".into()));
+    }
+    save_cloud_draft(handle, empty_cloud_draft(chat_id, thread_id))
+}
+
+pub use mono_proto_messages::drafts::{
+    draft_from_update, drafts_from_updates, empty_cloud_draft, save_request,
+};

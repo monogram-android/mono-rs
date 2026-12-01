@@ -36,18 +36,20 @@ pub fn photo_size_type(size: &PhotoSize) -> Option<(String, i32, Option<Vec<u8>>
 }
 
 pub fn pick_photo_size(sizes: &[PhotoSize]) -> Option<(String, Option<Vec<u8>>)> {
-    let mut best: Option<(String, i32, Option<Vec<u8>>)> = None;
-    for size in sizes {
-        let Some((ty, area, bytes, _, _)) = photo_size_type(size) else {
-            continue;
-        };
-        match &best {
-            None => best = Some((ty, area, bytes)),
-            Some((_, best_area, _)) if area >= *best_area => best = Some((ty, area, bytes)),
-            _ => {}
-        }
-    }
-    best.map(|(ty, _, bytes)| (ty, bytes))
+    selected_photo_size(sizes).map(|(_, ty, bytes)| (ty, bytes))
+}
+
+pub(crate) fn selected_photo_size(
+    sizes: &[PhotoSize],
+) -> Option<(&PhotoSize, String, Option<Vec<u8>>)> {
+    sizes
+        .iter()
+        .filter_map(|size| {
+            let (ty, area, bytes, _, _) = photo_size_type(size)?;
+            Some((area, size, ty, bytes))
+        })
+        .max_by_key(|(area, ..)| *area)
+        .map(|(_, size, ty, bytes)| (size, ty, bytes))
 }
 
 /// Sizes `upload.getFile` can fetch. Skip stripped/path (`i`/`j`) and video

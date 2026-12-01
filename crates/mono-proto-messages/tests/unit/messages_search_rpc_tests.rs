@@ -85,6 +85,9 @@ fn empty_page_clears_offsets() {
 #[test]
 fn next_page_uses_last_message_and_rate() {
     let last = MessageDto {
+        safe_to_retain: None,
+        photo_candidate: None,
+        photo_save_eligible: None,
         media_preview_restricted: None,
         chat_id: -1_000_000_000_042,
         id: 88,
@@ -92,6 +95,7 @@ fn next_page_uses_last_message_and_rate() {
         text: None,
         date: 1,
         edit_date: None,
+        hidden_edit_date: None,
         outgoing: false,
         media_kind: None,
         media_cache_key: None,
@@ -101,6 +105,8 @@ fn next_page_uses_last_message_and_rate() {
         media_height: None,
         reply_quote: None,
         reply_quote_entities_json: None,
+        reply_quote_source: None,
+        reply_target: None,
         entities_json: None,
         noforwards: false,
         reply_to_msg_id: None,
@@ -121,8 +127,8 @@ fn next_page_uses_last_message_and_rate() {
         reply_markup_json: None,
         forum_topic: false,
         sender_photo_cache_key: None,
-
         summary_from_language: None,
+        ..Default::default()
     };
     let (rate, peer, id) = next_global_page(&[last], 17);
     assert_eq!(rate, 17);

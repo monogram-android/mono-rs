@@ -27,9 +27,13 @@ use mono_proto_storage::client_session::ChannelRecovery;
 use mono_proto_storage::update_journal::{DurableBatch, is_durable};
 use mono_proto_types::MtprotoError;
 use mono_proto_types::collections::{HashMap, HashSet};
-use mono_proto_types::dto::{ChannelCursorDto, UpdateBatchDto, UpdateDrainDto};
-use mono_proto_types::events::{OutgoingMessageResult, UpdateEventDto};
-use mono_proto_types::peers::channel_id_from_chat_id;
+use mono_proto_types::dto::{
+    AdmittedPushMessageDto, AdmittedPushTiming, ChannelCursorDto, UpdateBatchDto, UpdateDrainDto,
+};
+use mono_proto_types::events::{
+    OutgoingMessageResult, UpdateEventDto, UpdatePacket, UpdatePacketOrigin,
+};
+use mono_proto_types::peers::{channel_id_from_chat_id, chat_id_for_channel};
 use mono_proto_types::updates_state::UpdatesStateDto;
 use mono_proto_updates::{recovery::*, rpc as updates_rpc};
 use std::collections::VecDeque;
@@ -89,10 +93,19 @@ struct AppliedDrain {
     channel_pts: HashMap<i64, i32>,
     recovery: VecDeque<ChannelRecovery>,
     seen_messages: HashSet<(i64, i32)>,
+    admitted_push_messages: Vec<AdmittedPush>,
     lazy_queue: HashSet<i64>,
     lazy_retry_at: Option<(Instant, Duration)>,
     stopped_channel: Option<i64>,
     cursor: Option<UpdatesStateDto>,
+}
+
+struct AdmittedPush {
+    chat_id: i64,
+    message_id: i32,
+    forum_topic_hint: Option<i32>,
+    first_observed_at: Option<Instant>,
+    sent_at_unix_seconds: i64,
 }
 
 pub fn start_updates(handle: u64) -> Result<(), MtprotoError> {
@@ -110,11 +123,158 @@ pub fn start_updates(handle: u64) -> Result<(), MtprotoError> {
     Ok(())
 }
 
+/// Reports work ready on the home lane or a due gap in the open channel.
+/// Only the normal drain consumes packets and advances the journal.
+pub fn updates_ready(handle: u64, open_chat: Option<i64>) -> bool {
+    let Ok(client) = get_client(handle) else {
+        return false;
+    };
+    if interactive_request_pending(&client) {
+        return false;
+    }
+    let Some(io) = client.main.try_lock() else {
+        return false;
+    };
+    let buffered = io
+        .transport
+        .as_ref()
+        .is_some_and(|transport| !transport.updates.is_empty());
+    if !buffered && open_chat.and_then(channel_id_from_chat_id).is_none() {
+        return false;
+    }
+    let Some(data) = client.data.try_lock() else {
+        return false;
+    };
+    update_wake_allowed(&data)
+        && (buffered
+            || (open_chat == Some(data.last_history_chat_id)
+                && open_channel_gap_due(&data, recovery_now(), Instant::now())))
+}
+
+/// Borrows the authenticated home connection for OS readiness monitoring.
+/// The caller must leave reads, writes and socket options with the transport.
+pub fn update_readiness_socket(handle: u64) -> Option<std::sync::Arc<std::net::TcpStream>> {
+    let client = get_client(handle).ok()?;
+    if interactive_request_pending(&client) {
+        return None;
+    }
+    let io = client.main.try_lock()?;
+    let transport = io.transport.as_ref()?;
+    let data = client.data.try_lock()?;
+    if !update_wake_allowed(&data) || data.journal.has_undelivered() {
+        return None;
+    }
+    transport.conn.update_readiness_socket()
+}
+
+/// The current authenticated connection's settled recovery boundary.
+/// Contention, catch-up and pending replay all make the boundary unavailable.
+pub fn notification_recovery_boundary(handle: u64) -> Option<Instant> {
+    let client = get_client(handle).ok()?;
+    if interactive_request_pending(&client) {
+        return None;
+    }
+    let io = client.main.try_lock()?;
+    let boundary = io.transport.as_ref()?.updates_caught_up_at?;
+    let data = client.data.try_lock()?;
+    (update_wake_allowed(&data)
+        && !data.is_syncing
+        && !data.journal.has_undelivered()
+        && io.pending_push.is_empty()
+        && boundary.elapsed() < Duration::from_secs(60))
+    .then_some(boundary)
+}
+
+fn update_wake_allowed(data: &ClientData) -> bool {
+    data.user_id.is_some()
+        && data.updates_started
+        && !data.session_dead
+        && data.journal.admission_open()
+        && data
+            .difference_flood_wait
+            .is_none_or(|(start, wait)| start.elapsed() >= wait)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateHealth {
+    Current,
+    CatchingUp,
+    Delayed,
+}
+
+/// Snapshot of account recovery from the update pump. Reading it does not
+/// poll the socket or acquire the foreground transport.
+pub fn update_health(handle: u64) -> Option<UpdateHealth> {
+    let client = get_client(handle).ok()?;
+    let data = client.data.try_lock()?;
+    if data.user_id.is_none() || !data.updates_started {
+        return None;
+    }
+    Some(
+        if data.session_dead
+            || data
+                .difference_flood_wait
+                .is_some_and(|(started, wait)| started.elapsed() < wait)
+        {
+            UpdateHealth::Delayed
+        } else if data.is_syncing {
+            UpdateHealth::CatchingUp
+        } else {
+            UpdateHealth::Current
+        },
+    )
+}
+
+fn open_channel_gap_due(data: &ClientData, wall_now: u64, monotonic_now: Instant) -> bool {
+    let chat_id = data.last_history_chat_id;
+    if channel_id_from_chat_id(chat_id).is_none() {
+        return false;
+    }
+    let eligible = data.channel_flood_waits.get(&chat_id).map_or_else(
+        || {
+            data.channel_flood_until
+                .get(&chat_id)
+                .is_none_or(|&until| until <= wall_now)
+        },
+        |(start, wait)| monotonic_now.saturating_duration_since(*start) >= *wait,
+    );
+    eligible
+        && match data
+            .channel_recovery
+            .iter()
+            .find(|entry| entry.chat_id == chat_id)
+        {
+            Some(entry) if !entry.watching => entry.due_at <= wall_now,
+            _ => data.lazy_channel_recovery.contains(&chat_id),
+        }
+}
+
 /// A cursor becomes durable only after `getDifference` applies it. Fetching
 /// `updates.getState` is used solely as the in-memory bootstrap cursor in
 /// `drain_updates`; persisting that server head could skip a crash-window gap.
 pub fn begin_updates(state: &mut ClientState) {
     state.updates_started = true;
+}
+
+/// The caller owns the visible conversation. History reads on other lanes
+/// must not change its channel recovery priority.
+pub fn set_visible_update_dialog(handle: u64, peer: Option<i64>) {
+    if let Ok(client) = get_client(handle) {
+        let mut data = client.data.lock();
+        data.explicit_update_dialog = true;
+        data.last_history_chat_id = peer
+            .filter(|&id| channel_id_from_chat_id(id).is_some())
+            .unwrap_or_default();
+    }
+}
+
+pub(crate) fn observe_history_dialog(handle: u64, peer: i64) {
+    if let Ok(client) = get_client(handle) {
+        let mut data = client.data.lock();
+        if !data.explicit_update_dialog {
+            data.last_history_chat_id = peer;
+        }
+    }
 }
 
 pub fn clear_active_dialog(handle: u64) -> Result<(), MtprotoError> {
@@ -304,53 +464,95 @@ pub fn acknowledge_update_batch(
     Ok(())
 }
 
-fn filter_update_events(events: &mut Vec<UpdateEventDto>, seen_messages: &mut HashSet<(i64, i32)>) {
+fn filter_update_events(
+    events: &mut Vec<UpdateEventDto>,
+    seen_messages: &mut HashSet<(i64, i32)>,
+    origin_at: impl Fn(usize) -> UpdatePacketOrigin,
+) -> Vec<AdmittedPush> {
+    let mut admitted_push_messages = Vec::new();
+    let mut event_index = 0;
     let mut saw_chats = false;
     if seen_messages.len() > 4_000 {
         seen_messages.clear();
     }
-    events.retain(|event| match event {
-        UpdateEventDto::ChatsChanged if saw_chats => false,
-        UpdateEventDto::ChatsChanged => {
-            saw_chats = true;
-            true
-        }
-        UpdateEventDto::NewMessage { message } => {
-            seen_messages.insert((message.chat_id, message.id))
-        }
-        UpdateEventDto::MessageEdited { message } => {
-            seen_messages.insert((message.chat_id, message.id));
-            true
-        }
-        UpdateEventDto::MessagesDeleted {
-            chat_id,
-            message_ids,
-        } => {
-            let inferred_chat = *chat_id;
-            for message_id in message_ids {
-                if let Some(chat) = inferred_chat {
-                    seen_messages.remove(&(chat, *message_id));
-                } else {
-                    seen_messages.retain(|(_, id)| id != message_id);
+    events.retain(|event| {
+        let origin = origin_at(event_index);
+        event_index += 1;
+        match event {
+            UpdateEventDto::ChannelHistoryLost { chat_id } => {
+                seen_messages.retain(|(peer, _)| peer != chat_id);
+                true
+            }
+            UpdateEventDto::ChatsChanged if saw_chats => false,
+            UpdateEventDto::ChatsChanged => {
+                saw_chats = true;
+                true
+            }
+            UpdateEventDto::NewMessage { message } => {
+                let key = (message.chat_id, message.id);
+                let keep = seen_messages.insert(key);
+                // NewMessage is always durable. Record the retained occurrence,
+                // not an intersection of keys that recovery could also produce.
+                if keep
+                    && let UpdatePacketOrigin::AuthenticatedUnsolicited {
+                        first_observed_at, ..
+                    } = origin
+                    && !message.outgoing
+                    && message.media_kind.as_deref() != Some("service")
+                    && message.id > 0
+                    && ![0, chat_id_for_channel(0), i64::MIN].contains(&message.chat_id)
+                {
+                    admitted_push_messages.push(AdmittedPush {
+                        chat_id: message.chat_id,
+                        message_id: message.id,
+                        forum_topic_hint: if message.forum_topic {
+                            message
+                                .reply_to_top_id
+                                .filter(|&id| id > 0 && id < message.id)
+                        } else {
+                            Some(0)
+                        },
+                        first_observed_at,
+                        sent_at_unix_seconds: message.date,
+                    });
                 }
+                keep
             }
-            true
-        }
-        UpdateEventDto::Ignored { kind } if kind == "difference_too_long" => {
-            seen_messages.clear();
-            true
-        }
-        UpdateEventDto::Ignored { kind } => {
-            if let Some(chat_id) = kind
-                .strip_prefix("channel_difference_too_long:")
-                .and_then(|value| value.parse::<i64>().ok())
-            {
-                seen_messages.retain(|(chat, _)| *chat != chat_id);
+            UpdateEventDto::MessageEdited { message } => {
+                seen_messages.insert((message.chat_id, message.id));
+                true
             }
-            true
+            UpdateEventDto::MessagesDeleted {
+                chat_id,
+                message_ids,
+            } => {
+                let inferred_chat = *chat_id;
+                for message_id in message_ids {
+                    if let Some(chat) = inferred_chat {
+                        seen_messages.remove(&(chat, *message_id));
+                    } else {
+                        seen_messages.retain(|(_, id)| id != message_id);
+                    }
+                }
+                true
+            }
+            UpdateEventDto::Ignored { kind } if kind == "difference_too_long" => {
+                seen_messages.clear();
+                true
+            }
+            UpdateEventDto::Ignored { kind } => {
+                if let Some(chat_id) = kind
+                    .strip_prefix("channel_difference_too_long:")
+                    .and_then(|value| value.parse::<i64>().ok())
+                {
+                    seen_messages.retain(|(chat, _)| *chat != chat_id);
+                }
+                true
+            }
+            _ => true,
         }
-        _ => true,
     });
+    admitted_push_messages
 }
 
 fn lazy_retry_due(deadline: Option<(Instant, Duration)>, now: Instant) -> bool {
@@ -364,11 +566,35 @@ fn lazy_retry_deadline(received: Instant, error: Option<&MtprotoError>) -> (Inst
     )
 }
 
+fn trace_update_stage<T>(stage: &str, run: impl FnOnce() -> T) -> T {
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*TRACE
+        .get_or_init(|| std::env::var_os("MONOGRAM_STARTUP_TRACE").as_deref() == Some("1".as_ref()))
+    {
+        return run();
+    }
+    let started = Instant::now();
+    let result = run();
+    let elapsed = started.elapsed().as_millis();
+    if elapsed >= 250 {
+        eprintln!("monogram.updates {stage} elapsed_ms={elapsed}");
+    }
+    result
+}
+
 pub fn drain_updates(handle: u64) -> Result<UpdateDrainDto, MtprotoError> {
     drain_updates_with(
         handle,
         recovery_now,
         Instant::now,
+        |snapshot, needs_difference| {
+            if needs_difference {
+                Ok(None)
+            } else {
+                let _span = mono_proto_media::perf::span("updates.receive");
+                mono_proto_runtime::rpc::receive_update_packets(snapshot).map(Some)
+            }
+        },
         updates_rpc::get_updates_state,
         updates_rpc::drain_difference,
         updates_rpc::drain_channel_difference,
@@ -379,6 +605,11 @@ fn drain_updates_with(
     handle: u64,
     wall_now: impl Fn() -> u64,
     monotonic_now: impl Fn() -> Instant,
+    // None takes the difference path; Some supplies raw live-lane packets.
+    receive_pushes: impl FnOnce(
+        &mut mono_proto_session::Snapshot,
+        bool,
+    ) -> Result<Option<Vec<UpdatePacket>>, MtprotoError>,
     get_updates_state: impl FnOnce(
         &mut mono_proto_session::Snapshot,
         i32,
@@ -438,9 +669,10 @@ fn drain_updates_with(
         let before = d.channel_flood_until.len();
         d.channel_flood_until.retain(|chat_id, until| {
             // On first use after restore, translate the wall deadline once.
-            let (received, wait) = d.channel_flood_waits.entry(*chat_id).or_insert_with(|| {
-                (now, Duration::from_secs(until.saturating_sub(wall_now())))
-            });
+            let (received, wait) = d
+                .channel_flood_waits
+                .entry(*chat_id)
+                .or_insert_with(|| (now, Duration::from_secs(until.saturating_sub(wall_now()))));
             if now.saturating_duration_since(*received) < *wait {
                 true
             } else {
@@ -503,6 +735,7 @@ fn drain_updates_with(
                 |chat_id| !d.channel_flood_waits.contains_key(&chat_id),
             )
             .is_some()
+                || open_channel_gap_due(&d, now, monotonic_now())
                 || (channel_id_from_chat_id(d.last_history_chat_id).is_some()
                     && !d.channel_flood_waits.contains_key(&d.last_history_chat_id)
                     && !d
@@ -514,7 +747,9 @@ fn drain_updates_with(
                 && lazy_retry_due(d.lazy_retry_at, monotonic_now()),
         )
     };
-    crate::bind_temp::ensure_main_temp(&client, &mut io, false)?;
+    trace_update_stage("temporary key", || {
+        crate::bind_temp::ensure_main_temp(&client, &mut io, false)
+    })?;
     if io.temp_expires_at == 0 && io.perm_key.is_none() {
         apply_home_auth(
             &mut io.snapshot,
@@ -524,17 +759,18 @@ fn drain_updates_with(
             home_off,
         );
     }
-    let mut needs_difference = io.transport.is_none()
-        || io
-            .last_difference
-            .map(|last| last.elapsed() >= std::time::Duration::from_secs(60))
-            .unwrap_or(true);
+    let previous_catch_up = io
+        .transport
+        .as_ref()
+        .and_then(|transport| transport.updates_caught_up_at);
+    let mut needs_difference =
+        previous_catch_up.is_none_or(|last| last.elapsed() >= std::time::Duration::from_secs(60));
     let record_flood_wait = |io: &mut SessionIo, error: &MtprotoError| {
         if let Some(wait) = mono_proto_media::download::flood_wait_secs(error) {
             client.data.lock().difference_flood_wait =
                 Some((monotonic_now(), Duration::from_secs(wait)));
             // An interactive RPC can reopen the transport before the next drain.
-            io.last_difference = None;
+            mono_proto_runtime::rpc::set_update_catch_up(io.snapshot.dc_id, None);
         }
     };
     let mut slot = io.transport.take();
@@ -543,16 +779,23 @@ fn drain_updates_with(
     let drained = with_client_transport(&client, &mut slot, || {
         // Receive stays on the idle budget; recovery RPCs use their own 8s scope
         // so a waiting interactive caller can take the lane between pages.
-        ensure_auth_key_on(&mut io.snapshot)?;
+        trace_update_stage("ensure home auth", || ensure_auth_key_on(&mut io.snapshot))?;
+        if needs_difference {
+            mono_proto_runtime::rpc::set_update_catch_up(io.snapshot.dc_id, None);
+        }
         let cursor = match previous.clone() {
             Some(cursor) => cursor,
-            None => get_updates_state(&mut io.snapshot, api_id)
-                .inspect_err(|error| record_flood_wait(&mut io, error))?,
+            None => trace_update_stage("initial cursor", || {
+                get_updates_state(&mut io.snapshot, api_id)
+            })
+            .inspect_err(|error| record_flood_wait(&mut io, error))?,
         };
-        if !needs_difference {
-            let _span = mono_proto_media::perf::span("updates.receive");
-            let pushes = mono_proto_runtime::rpc::receive_updates(&mut io.snapshot)?;
-            io.pending_push.append(pushes);
+        let pushes = trace_update_stage("socket receive", || {
+            receive_pushes(&mut io.snapshot, needs_difference)
+        })?;
+        needs_difference = pushes.is_none();
+        if let Some(pushes) = pushes {
+            io.pending_push.append_packets(pushes);
         }
         let has_work =
             needs_difference || !io.pending_push.is_empty() || due_recovery || lazy_pending;
@@ -611,28 +854,48 @@ fn drain_updates_with(
         {
             sync.start(already_syncing, &mut events);
         }
+        let mut unsolicited_messages = HashMap::default();
         if !needs_difference {
             let _span = mono_proto_media::perf::span("updates.apply");
-            let resolve = io.pending_push.resolve(std::time::Instant::now(), |push| {
-                match updates_rpc::apply_push(
-                    push,
-                    &mut peers,
-                    &mut media,
-                    &mut live,
-                    &mut channel_pts,
-                    &mut pending_channels,
-                ) {
-                    Ok(applied) => {
-                        events.extend(applied);
-                        Ok(true)
-                    }
-                    Err(MtprotoError::Message(message)) if message == "updates gap" => Ok(false),
-                    Err(error) => Err(error),
-                }
-            });
+            let resolve = io
+                .pending_push
+                .resolve_packets(
+                    std::time::Instant::now(),
+                    |push| match updates_rpc::apply_push(
+                        &push.body,
+                        &mut peers,
+                        &mut media,
+                        &mut live,
+                        &mut channel_pts,
+                        &mut pending_channels,
+                    ) {
+                        Ok(applied) => {
+                            if matches!(
+                                push.origin,
+                                UpdatePacketOrigin::AuthenticatedUnsolicited { .. }
+                            ) {
+                                unsolicited_messages.extend(applied.iter().enumerate().filter_map(
+                                    |(index, event)| {
+                                        matches!(event, UpdateEventDto::NewMessage { .. })
+                                            .then_some((events.len() + index, push.origin))
+                                    },
+                                ));
+                            }
+                            events.extend(applied);
+                            Ok(true)
+                        }
+                        Err(MtprotoError::Message(message)) if message == "updates gap" => {
+                            Ok(false)
+                        }
+                        Err(error) => Err(error),
+                    },
+                );
             match resolve {
                 Ok(recovery_required) => {
                     needs_difference = recovery_required;
+                    if recovery_required {
+                        mono_proto_runtime::rpc::set_update_catch_up(io.snapshot.dc_id, None);
+                    }
                 }
                 Err(error) => {
                     // An invalid constructor or malformed packet cannot be
@@ -663,22 +926,27 @@ fn drain_updates_with(
         if needs_difference {
             sync.start(client.data.lock().is_syncing, &mut events);
             let _span = mono_proto_media::perf::span("updates.difference");
-            let (page, has_more) = mono_proto_runtime::rpc::with_rpc_timeout_secs(8, || {
-                drain_difference(
-                    &mut io.snapshot,
-                    api_id,
-                    &mut peers,
-                    &mut media,
-                    &mut live,
-                    &mut pending_channels,
-                )
+            let (page, has_more) = trace_update_stage("account difference", || {
+                mono_proto_runtime::rpc::with_rpc_timeout_secs(8, || {
+                    drain_difference(
+                        &mut io.snapshot,
+                        api_id,
+                        &mut peers,
+                        &mut media,
+                        &mut live,
+                        &mut pending_channels,
+                    )
+                })
             })
             .inspect_err(|error| record_flood_wait(&mut io, error))?;
             // The difference is authoritative for the cursor. Discard
             // packets retained behind the gap before using the new state.
             io.pending_push = Default::default();
             events.extend(page);
-            io.last_difference = (!has_more).then(std::time::Instant::now);
+            mono_proto_runtime::rpc::set_update_catch_up(
+                io.snapshot.dc_id,
+                (!has_more).then(&monotonic_now),
+            );
         }
         let now = wall_now();
         let pending_channels = route_lazy_channels(
@@ -730,15 +998,17 @@ fn drain_updates_with(
             let chat_id = entry.chat_id;
             let pts = channel_pts.get(&chat_id).copied().unwrap_or(1);
             let _span = mono_proto_media::perf::span("updates.channel_diff");
-            match mono_proto_runtime::rpc::with_rpc_timeout_secs(8, || {
-                drain_channel_difference(
-                    &mut io.snapshot,
-                    api_id,
-                    &mut peers,
-                    &mut media,
-                    chat_id,
-                    pts,
-                )
+            match trace_update_stage("channel difference", || {
+                mono_proto_runtime::rpc::with_rpc_timeout_secs(8, || {
+                    drain_channel_difference(
+                        &mut io.snapshot,
+                        api_id,
+                        &mut peers,
+                        &mut media,
+                        chat_id,
+                        pts,
+                    )
+                })
             }) {
                 Ok(page) => {
                     channel_pts.insert(chat_id, page.pts.max(pts));
@@ -772,8 +1042,10 @@ fn drain_updates_with(
                             if d.user_id != user_id || !session_lease_valid(&d, session_id) {
                                 return Err(expired_session_lease());
                             }
-                            d.channel_flood_waits.insert(chat_id, (received, Duration::from_secs(wait)));
-                            d.channel_flood_until.insert(chat_id, wall_now().saturating_add(wait));
+                            d.channel_flood_waits
+                                .insert(chat_id, (received, Duration::from_secs(wait)));
+                            d.channel_flood_until
+                                .insert(chat_id, wall_now().saturating_add(wait));
                             d.persist_epoch = d.persist_epoch.saturating_add(1);
                             received_channel_wait = true;
                             // Only the monotonic gate controls flood retry eligibility.
@@ -819,15 +1091,17 @@ fn drain_updates_with(
         };
         if !lazy_batch.is_empty() {
             let _span = mono_proto_media::perf::span("updates.lazy_channels");
-            match mono_proto_runtime::rpc::with_rpc_timeout_secs(8, || {
-                updates_rpc::drain_lazy_channels(
-                    &mut io.snapshot,
-                    api_id,
-                    &mut peers,
-                    &mut media,
-                    &channel_pts,
-                    &lazy_batch,
-                )
+            match trace_update_stage("channel dialog previews", || {
+                mono_proto_runtime::rpc::with_rpc_timeout_secs(8, || {
+                    updates_rpc::drain_lazy_channels(
+                        &mut io.snapshot,
+                        api_id,
+                        &mut peers,
+                        &mut media,
+                        &channel_pts,
+                        &lazy_batch,
+                    )
+                })
             }) {
                 Ok(page) => {
                     lazy_retry_at = Some(lazy_retry_deadline(monotonic_now(), None));
@@ -849,7 +1123,13 @@ fn drain_updates_with(
                 }
             }
         }
-        filter_update_events(&mut events, &mut seen_messages);
+        let admitted_push_messages =
+            filter_update_events(&mut events, &mut seen_messages, |index| {
+                unsolicited_messages
+                    .get(&index)
+                    .copied()
+                    .unwrap_or(UpdatePacketOrigin::Unspecified)
+            });
         Ok((
             events,
             Some(AppliedDrain {
@@ -861,6 +1141,7 @@ fn drain_updates_with(
                 channel_pts,
                 recovery,
                 seen_messages,
+                admitted_push_messages,
                 lazy_queue,
                 lazy_retry_at,
                 stopped_channel,
@@ -916,6 +1197,7 @@ fn drain_updates_with(
     let mut journal_batch = None;
     let mut journal_generation = 0;
     let sync_event;
+    let catch_up_completed_at;
     {
         let mut d = client.data.lock();
         // A completed old-account poll must not repopulate state after logout
@@ -928,9 +1210,15 @@ fn drain_updates_with(
             io.transport = None;
             return Err(expired_session_lease());
         }
-        applied.recovery.retain(|entry| !entry.watching || entry.chat_id == d.last_history_chat_id);
+        applied
+            .recovery
+            .retain(|entry| !entry.watching || entry.chat_id == d.last_history_chat_id);
+        let current_catch_up = io
+            .transport
+            .as_ref()
+            .and_then(|transport| transport.updates_caught_up_at);
         let is_syncing_now = catch_up_active(
-            io.last_difference.is_some(),
+            current_catch_up.is_some(),
             visible_gap_recovery_pending(
                 &applied.recovery,
                 d.last_history_chat_id,
@@ -939,6 +1227,15 @@ fn drain_updates_with(
             ),
             false,
         );
+        catch_up_completed_at = current_catch_up.filter(|&completed_at| {
+            previous_catch_up == Some(completed_at)
+                && previous.is_some()
+                && new_session.is_none()
+                && !d.is_syncing
+                && !applied.sync.started
+                && !is_syncing_now
+                && io.pending_push.is_empty()
+        });
         let peers_changed =
             merge_changed_entries(&mut d.peers, &applied.before_peers, applied.peers);
         let media_changed =
@@ -1012,12 +1309,98 @@ fn drain_updates_with(
         });
     };
     mono_proto_media::perf::count("updates.persist");
-    persist_journal_sync(&client, session_id)?;
-    std::sync::Arc::make_mut(&mut client.data.lock().journal).mark_delivered(batch.batch_id);
+    trace_update_stage("persist update journal", || {
+        persist_journal_sync(&client, session_id)
+    })?;
+    let (admitted_push_messages, admitted_push_timing) = {
+        let mut d = client.data.lock();
+        let mut evidence = Vec::new();
+        let mut timing = Vec::new();
+        // An account reset or concurrent acknowledgement can retire this
+        // batch before the synchronous save. Do not attest to a retired batch.
+        if !applied.admitted_push_messages.is_empty()
+            && d.journal.account_generation == journal_generation
+            && session_lease_valid(&d, session_id)
+            && d.journal
+                .batches
+                .iter()
+                .any(|b| b.batch_id == batch.batch_id)
+        {
+            for push in applied.admitted_push_messages {
+                let message = AdmittedPushMessageDto {
+                    account_generation: journal_generation,
+                    batch_id: batch.batch_id,
+                    chat_id: push.chat_id,
+                    message_id: push.message_id,
+                };
+                evidence.push(message);
+                if let Some(first_observed_at) = push.first_observed_at {
+                    timing.push(AdmittedPushTiming {
+                        message,
+                        forum_topic_hint: push.forum_topic_hint,
+                        first_observed_at,
+                        sent_at_unix_seconds: push.sent_at_unix_seconds,
+                    });
+                }
+            }
+        }
+        std::sync::Arc::make_mut(&mut d.journal).mark_delivered(batch.batch_id);
+        (evidence, timing)
+    };
     Ok(UpdateDrainDto {
         batches: vec![batch_dto(journal_generation, &batch)],
         live_events: events,
         replay_required: false,
+        admitted_push_messages,
+        admitted_push_timing,
+        catch_up_completed_at,
+    })
+}
+
+/// Refresh the exact channel dialog previews used by lazy update recovery.
+/// A preview does not advance the applied channel checkpoints.
+pub fn refresh_channel_dialogs(
+    handle: u64,
+    peers: &[i64],
+) -> Result<Vec<crate::ChatDto>, MtprotoError> {
+    let requested: Vec<_> = peers
+        .iter()
+        .copied()
+        .filter(|id| *id < chat_id_for_channel(0) && *id != i64::MIN)
+        .collect();
+    refresh_dialog_rows(handle, &requested)
+}
+
+/// Re-read only the requested catalog rows without advancing update checkpoints.
+pub fn refresh_dialog_rows(
+    handle: u64,
+    peers: &[i64],
+) -> Result<Vec<crate::ChatDto>, MtprotoError> {
+    let requested: Vec<_> = peers
+        .iter()
+        .copied()
+        .filter(|id| ![0, chat_id_for_channel(0), i64::MIN].contains(id))
+        .collect();
+    if requested.is_empty() {
+        return Ok(Vec::new());
+    }
+    with_read_lane(handle, |state| {
+        mono_proto_runtime::rpc::with_rpc_timeout_secs(8, || {
+            call_with_migrate(state, |state| {
+                updates_rpc::drain_lazy_channels(
+                    &mut state.snapshot,
+                    state.api_id,
+                    &mut state.peers,
+                    &mut state.media,
+                    &state.channel_pts,
+                    &requested,
+                )
+                .map(|mut page| {
+                    page.chats.retain(|chat| requested.contains(&chat.id));
+                    page.chats
+                })
+            })
+        })
     })
 }
 

@@ -58,9 +58,11 @@ fn web_result_maps_article_fields() {
 }
 
 #[test]
-fn web_thumb_url_maps_http_cache_key() {
-    use mono_proto::latest::api::{Vector, VectorConstructor, WebDocumentNoProxyConstructor};
-    let item = BotInlineResult::BotInlineResult(BotInlineResultConstructor {
+fn web_thumb_url_retains_proxy_identity() {
+    use mono_proto::latest::api::{
+        Vector, VectorConstructor, WebDocumentConstructor, WebDocumentNoProxyConstructor,
+    };
+    let mut item = BotInlineResultConstructor {
         flags: BotInlineResultConstructor::THUMB_FLAG,
         id: "2".into(),
         type_: "photo".into(),
@@ -91,12 +93,34 @@ fn web_thumb_url_maps_http_cache_key() {
                 },
             ),
         ),
-    });
-    let dto = map_inline_result(&item, &mut MediaIndex::default());
+    };
+    let dto = map_inline_result(
+        &BotInlineResult::BotInlineResult(item.clone()),
+        &mut MediaIndex::default(),
+    );
     assert_eq!(
         dto.thumb_cache_key.as_deref(),
         Some("https://cdn.example/t.jpg")
     );
+    assert!(dto.proxied_thumbnail.is_none());
+
+    item.thumb = Some(Box::new(WebDocument::WebDocument(WebDocumentConstructor {
+        url: "https://cdn.example/t.jpg".into(),
+        access_hash: 42,
+        size: 12,
+        mime_type: "image/jpeg".into(),
+        attributes: Box::new(Vector::Vector(VectorConstructor {
+            field_0: 0,
+            field_1: Vec::new(),
+        })),
+    })));
+    let dto = map_inline_result(
+        &BotInlineResult::BotInlineResult(item),
+        &mut MediaIndex::default(),
+    );
+    let web = dto.proxied_thumbnail.expect("Telegram web-file descriptor");
+    assert_eq!(web.url, "https://cdn.example/t.jpg");
+    assert_eq!(web.access_hash, 42);
 }
 
 #[test]

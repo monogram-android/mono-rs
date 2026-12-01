@@ -51,12 +51,15 @@ pub fn failure_class(err: &MtprotoError) -> FailureClass {
     {
         return FailureClass::Protocol;
     }
-    if !is_waitable_io(message)
-        && (lower.contains("rpc timeout")
-            || lower.contains("timeout")
-            || lower.contains("connection")
-            || lower.contains("broken pipe")
-            || lower.contains("reset"))
+    // The socket open has already ended. A connect timeout can use the
+    // remaining retry budget, even though the same OS error is waitable when reading.
+    if lower.starts_with("connection open failed:")
+        || (!is_waitable_io(message)
+            && (lower.contains("rpc timeout")
+                || lower.contains("timeout")
+                || lower.contains("connection")
+                || lower.contains("broken pipe")
+                || lower.contains("reset")))
     {
         FailureClass::Transport
     } else {

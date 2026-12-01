@@ -31,7 +31,7 @@ pub fn read_history(
         // https://core.telegram.org/method/channels.readHistory
         let channel_id = channel_id_from_chat_id(chat_id)
             .ok_or_else(|| MtprotoError::Message("not a channel".into()))?;
-        let _: Bool = api_invoke::invoke_api(
+        let result: Bool = api_invoke::invoke_api(
             snapshot,
             api_id,
             ChannelsReadHistoryRequest {
@@ -42,7 +42,7 @@ pub fn read_history(
                 max_id,
             },
         )?;
-        return Ok(());
+        return confirm_read_change(result);
     }
     // https://core.telegram.org/method/messages.readHistory
     let _: MessagesAffectedMessages = api_invoke::invoke_api(
@@ -107,7 +107,7 @@ pub fn mark_dialog_unread(
     unread: bool,
 ) -> Result<(), MtprotoError> {
     let cached = peers::require_usable_peer(peers, chat_id)?;
-    let _: Bool = api_invoke::invoke_api(
+    let result: Bool = api_invoke::invoke_api(
         snapshot,
         api_id,
         MessagesMarkDialogUnreadRequest {
@@ -121,7 +121,16 @@ pub fn mark_dialog_unread(
             )),
         },
     )?;
-    Ok(())
+    confirm_read_change(result)
+}
+
+fn confirm_read_change(result: Bool) -> Result<(), MtprotoError> {
+    match result {
+        Bool::BoolTrue(_) => Ok(()),
+        Bool::BoolFalse(_) => Err(MtprotoError::Message(
+            "read status change was not applied".into(),
+        )),
+    }
 }
 
 /// https://core.telegram.org/method/messages.readDiscussion
@@ -134,7 +143,7 @@ pub fn read_discussion(
     read_max_id: i32,
 ) -> Result<(), MtprotoError> {
     let cached = peers::require_usable_peer(peers, chat_id)?;
-    let _: Bool = api_invoke::invoke_api(
+    let result: Bool = api_invoke::invoke_api(
         snapshot,
         api_id,
         MessagesReadDiscussionRequest {
@@ -143,7 +152,7 @@ pub fn read_discussion(
             read_max_id,
         },
     )?;
-    Ok(())
+    confirm_read_change(result)
 }
 
 pub fn set_typing(
@@ -223,9 +232,19 @@ pub fn read_mentions(
     chat_id: i64,
     top_msg_id: i32,
 ) -> Result<(), MtprotoError> {
+    read_mentions_page(snapshot, api_id, peers, chat_id, top_msg_id).map(|_| ())
+}
+
+pub fn read_mentions_page(
+    snapshot: &mut Snapshot,
+    api_id: i32,
+    peers: &HashMap<i64, CachedPeer>,
+    chat_id: i64,
+    top_msg_id: i32,
+) -> Result<bool, MtprotoError> {
     let cached = peers::require_usable_peer(peers, chat_id)?;
     let (flags, top) = top_msg_flag(top_msg_id);
-    let _: MessagesAffectedHistory = api_invoke::invoke_api(
+    let MessagesAffectedHistory::MessagesAffectedHistory(result) = api_invoke::invoke_api(
         snapshot,
         api_id,
         MessagesReadMentionsRequest {
@@ -234,7 +253,7 @@ pub fn read_mentions(
             top_msg_id: top,
         },
     )?;
-    Ok(())
+    Ok(result.offset > 0)
 }
 
 /// https://core.telegram.org/method/messages.getUnreadReactions
@@ -281,9 +300,19 @@ pub fn read_reactions(
     chat_id: i64,
     top_msg_id: i32,
 ) -> Result<(), MtprotoError> {
+    read_reactions_page(snapshot, api_id, peers, chat_id, top_msg_id).map(|_| ())
+}
+
+pub fn read_reactions_page(
+    snapshot: &mut Snapshot,
+    api_id: i32,
+    peers: &HashMap<i64, CachedPeer>,
+    chat_id: i64,
+    top_msg_id: i32,
+) -> Result<bool, MtprotoError> {
     let cached = peers::require_usable_peer(peers, chat_id)?;
     let (flags, top) = top_msg_flag(top_msg_id);
-    let _: MessagesAffectedHistory = api_invoke::invoke_api(
+    let MessagesAffectedHistory::MessagesAffectedHistory(result) = api_invoke::invoke_api(
         snapshot,
         api_id,
         MessagesReadReactionsRequest {
@@ -293,5 +322,5 @@ pub fn read_reactions(
             saved_peer_id: None,
         },
     )?;
-    Ok(())
+    Ok(result.offset > 0)
 }

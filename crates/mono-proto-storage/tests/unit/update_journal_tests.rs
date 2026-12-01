@@ -147,6 +147,7 @@ fn only_state_mutations_are_durable() {
     assert!(!is_durable(&UpdateEventDto::PeerTyping {
         chat_id: 1,
         user_id: 2,
+        thread_id: Some(3),
         typing: true,
         action: String::new()
     }));

@@ -1,7 +1,7 @@
 use crate::{MessageDto, MtprotoError};
 
 use crate::{
-    access::{ensure_ready, with_client_mut},
+    access::{ensure_ready, with_client_mut, with_read_lane},
     media_download::with_peer_refresh,
     persist::persist,
     session::call_with_migrate,
@@ -257,6 +257,90 @@ pub fn get_message(
     })
 }
 
+pub fn get_history_photo(
+    handle: u64,
+    chat_id: i64,
+    message_id: i32,
+) -> Result<Option<crate::MessageDto>, MtprotoError> {
+    with_client_mut(handle, |state| {
+        call_with_migrate(state, |state| {
+            with_peer_refresh(state, chat_id, |state| {
+                mono_proto_messages::dialogs::get_history_photo(
+                    &mut state.snapshot,
+                    state.api_id,
+                    &state.peers,
+                    &mut state.media,
+                    chat_id,
+                    message_id,
+                )
+            })
+        })
+    })
+}
+
+pub use mono_proto_messages::dialogs::MAX_HISTORY_MEDIA_LOOKUP;
+
+pub fn get_history_media_batch(
+    handle: u64,
+    chat_id: i64,
+    message_ids: &[i32],
+) -> Result<Vec<crate::MessageDto>, MtprotoError> {
+    with_client_mut(handle, |state| {
+        call_with_migrate(state, |state| {
+            with_peer_refresh(state, chat_id, |state| {
+                mono_proto_messages::dialogs::get_history_media_batch(
+                    &mut state.snapshot,
+                    state.api_id,
+                    &state.peers,
+                    &mut state.media,
+                    chat_id,
+                    message_ids,
+                )
+            })
+        })
+    })
+}
+
+pub fn get_playable_message(
+    handle: u64,
+    chat_id: i64,
+    message_id: i32,
+) -> Result<Option<crate::MessageDto>, MtprotoError> {
+    with_client_mut(handle, |state| {
+        call_with_migrate(state, |state| {
+            with_peer_refresh(state, chat_id, |state| {
+                mono_proto_messages::dialogs::get_playable_message(
+                    &mut state.snapshot,
+                    state.api_id,
+                    &state.peers,
+                    chat_id,
+                    message_id,
+                )
+            })
+        })
+    })
+}
+
+pub fn get_unread_playable_note(
+    handle: u64,
+    chat_id: i64,
+    message_id: i32,
+) -> Result<Option<crate::MessageDto>, MtprotoError> {
+    with_client_mut(handle, |state| {
+        call_with_migrate(state, |state| {
+            with_peer_refresh(state, chat_id, |state| {
+                mono_proto_messages::dialogs::get_unread_playable_note(
+                    &mut state.snapshot,
+                    state.api_id,
+                    &state.peers,
+                    chat_id,
+                    message_id,
+                )
+            })
+        })
+    })
+}
+
 pub fn send_poll_vote(
     handle: u64,
     chat_id: i64,
@@ -426,6 +510,89 @@ pub fn send_inline_bot_result(
     reply_to_msg_id: i32,
     top_msg_id: i32,
 ) -> Result<MessageDto, MtprotoError> {
+    send_inline_bot_result_with_identity(
+        handle,
+        chat_id,
+        query_id,
+        result_id,
+        reply_to_msg_id,
+        top_msg_id,
+        mono_proto_messages::messages::mapping::random_id(),
+        true,
+    )
+}
+
+#[derive(Clone, Copy)]
+pub struct GifSearchBot {
+    peer_id: i64,
+    pub web_file_dc: i32,
+}
+
+pub fn search_gifs(
+    handle: u64,
+    chat_id: i64,
+    cached_bot: Option<GifSearchBot>,
+    query: &str,
+    offset: &str,
+) -> Result<(GifSearchBot, crate::InlineBotResultsDto), MtprotoError> {
+    use mono_proto::latest::api::{Config, HelpGetConfigRequest};
+    use mono_proto_messages::messages::inline_rpc;
+    use mono_proto_runtime::{api_invoke::invoke_api, request_control, rpc::with_rpc_timeout_secs};
+
+    with_rpc_timeout_secs(4, || {
+        with_read_lane(handle, |state| {
+            ensure_ready(state)?;
+            let bot = match cached_bot {
+                Some(bot) => bot,
+                None => {
+                    let Config::Config(config) =
+                        invoke_api(&mut state.snapshot, state.api_id, HelpGetConfigRequest {})?;
+                    let username = config
+                        .gif_search_username
+                        .filter(|username| !username.is_empty())
+                        .ok_or_else(|| MtprotoError::Message("GIF search unavailable".into()))?;
+                    let peer = inline_rpc::resolve_username(
+                        &mut state.snapshot,
+                        state.api_id,
+                        &mut state.peers,
+                        &mut state.media,
+                        &username,
+                    )?;
+                    if !peer.is_bot {
+                        return Err(MtprotoError::Message("GIF search bot unavailable".into()));
+                    }
+                    GifSearchBot {
+                        peer_id: peer.peer_id,
+                        web_file_dc: config.webfile_dc_id,
+                    }
+                }
+            };
+            request_control::check().map_err(|error| MtprotoError::Message(error.to_string()))?;
+            inline_rpc::get_inline_bot_results(
+                &mut state.snapshot,
+                state.api_id,
+                &mut state.peers,
+                &mut state.media,
+                chat_id,
+                bot.peer_id,
+                query,
+                offset,
+            )
+            .map(|page| (bot, page))
+        })
+    })
+}
+
+pub fn send_inline_bot_result_with_identity(
+    handle: u64,
+    chat_id: i64,
+    query_id: i64,
+    result_id: String,
+    reply_to_msg_id: i32,
+    top_msg_id: i32,
+    random_id: i64,
+    clear_draft: bool,
+) -> Result<MessageDto, MtprotoError> {
     with_client_mut(handle, |state| {
         let dto = call_with_migrate(state, |state| {
             with_peer_refresh(state, chat_id, |state| {
@@ -439,6 +606,8 @@ pub fn send_inline_bot_result(
                     &result_id,
                     reply_to_msg_id,
                     top_msg_id,
+                    random_id,
+                    clear_draft,
                 )
             })
         })?;
@@ -469,6 +638,51 @@ pub fn send_saved_gif(
             })
         })?;
         Ok(dto)
+    })
+}
+
+pub fn send_sticker(
+    handle: u64,
+    chat_id: i64,
+    pack: (i64, i64),
+    document_id: i64,
+    reply_to_msg_id: i32,
+    top_msg_id: i32,
+) -> Result<MessageDto, MtprotoError> {
+    let (set_id, access_hash) = pack;
+    let random_id = mono_proto_messages::messages_mapping::random_id();
+    with_client_mut(handle, |state| {
+        call_with_migrate(state, |state| {
+            with_peer_refresh(state, chat_id, |state| {
+                let send = |state: &mut crate::state::ClientState| {
+                    mono_proto_messages::extras_rpc::send_catalog_document(
+                        &mut state.snapshot,
+                        state.api_id,
+                        &state.peers,
+                        &mut state.media,
+                        chat_id,
+                        document_id,
+                        reply_to_msg_id,
+                        top_msg_id,
+                        Some(set_id),
+                        random_id,
+                    )
+                };
+                match send(state) {
+                    Err(error) if mono_proto_media::media::is_file_reference_error(&error) => {
+                        mono_proto_messages::messages::sticker_rpc::get_sticker_set(
+                            &mut state.snapshot,
+                            state.api_id,
+                            &mut state.media,
+                            set_id,
+                            access_hash,
+                        )?;
+                        send(state)
+                    }
+                    result => result,
+                }
+            })
+        })
     })
 }
 

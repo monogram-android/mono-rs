@@ -3,6 +3,109 @@ use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[test]
+fn buffered_update_probe_neither_consumes_packets_nor_waits_for_the_lane() {
+    use mono_proto_runtime::{rpc, tcp};
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    let handle = crate::construct::create_client(1, "test-api-hash".into(), String::new());
+    let client = crate::registry::get_client(handle).expect("client");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let conn = tcp::connect_obfuscated_timeout_obf(&address, 2, Some(2), None).unwrap();
+    let (_peer, _) = listener.accept().unwrap();
+    let mut main = client.main.lock();
+    main.transport = Some(rpc::LiveTransport {
+        ping_sent: None,
+        updates_caught_up_at: None,
+        updates: Vec::new(),
+        updates_bytes: 0,
+        dc_id: 2,
+        endpoint: address,
+        conn,
+        framing: Default::default(),
+        input: Default::default(),
+        recv_buf: Vec::new(),
+        last_io: Instant::now(),
+    });
+    rpc::with_live_transport(&mut main.transport, || {
+        rpc::queue_rpc_updates(2, vec![1, 2, 3, 4]).unwrap();
+    });
+    assert!(!super::updates_ready(handle, None));
+    assert_eq!(super::update_health(handle), None);
+    drop(main);
+    assert!(!super::updates_ready(handle, None));
+    assert!(super::update_readiness_socket(handle).is_none());
+    client.data.lock().user_id = Some(1);
+    super::start_updates(handle).unwrap();
+    assert!(super::notification_recovery_boundary(handle).is_none());
+    let caught_up = Instant::now();
+    {
+        let mut main = client.main.lock();
+        rpc::with_live_transport(&mut main.transport, || {
+            rpc::set_update_catch_up(2, Some(caught_up));
+        });
+    }
+    assert_eq!(
+        super::notification_recovery_boundary(handle),
+        Some(caught_up)
+    );
+    assert!(super::updates_ready(handle, None));
+    assert_eq!(
+        super::update_health(handle),
+        Some(super::UpdateHealth::Current)
+    );
+    assert_eq!(
+        super::update_readiness_socket(handle)
+            .unwrap()
+            .peer_addr()
+            .unwrap(),
+        listener.local_addr().unwrap()
+    );
+    assert!(super::updates_ready(handle, None));
+    client.interactive_waiters.store(1, Ordering::Release);
+    assert!(!super::updates_ready(handle, None));
+    assert!(super::update_readiness_socket(handle).is_none());
+    assert!(super::notification_recovery_boundary(handle).is_none());
+    client.interactive_waiters.store(0, Ordering::Release);
+    {
+        let mut data = client.data.lock();
+        data.is_syncing = true;
+        data.difference_flood_wait = Some((Instant::now(), Duration::from_secs(60)));
+    }
+    assert_eq!(
+        super::update_health(handle),
+        Some(super::UpdateHealth::Delayed)
+    );
+    assert!(!super::updates_ready(handle, None));
+    assert!(super::notification_recovery_boundary(handle).is_none());
+    client.data.lock().difference_flood_wait = None;
+    assert_eq!(
+        super::update_health(handle),
+        Some(super::UpdateHealth::CatchingUp)
+    );
+    assert!(super::updates_ready(handle, None));
+    {
+        let main = client.main.lock();
+        let updates = &main.transport.as_ref().unwrap().updates;
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].body, [1, 2, 3, 4]);
+        assert_eq!(
+            updates[0].origin,
+            mono_proto_types::events::UpdatePacketOrigin::RpcResponse
+        );
+    }
+    {
+        let mut main = client.main.lock();
+        rpc::with_live_transport(&mut main.transport, rpc::drop_live_transport);
+    }
+    assert!(super::notification_recovery_boundary(handle).is_none());
+    crate::registry::destroy_client(handle);
+    assert!(!super::updates_ready(handle, None));
+    assert_eq!(super::update_health(handle), None);
+}
+
+#[test]
 fn interactive_admission_cancels_active_background_update_request() {
     let path = std::env::temp_dir().join(format!(
         "monogram-update-cancel-{}.session",

@@ -104,6 +104,15 @@ pub fn detach_sockets() {
     });
 }
 
+pub(crate) fn detach_socket(stream: &Arc<TcpStream>) -> Result<(), Error> {
+    CURRENT
+        .with(|cell| match &cell.borrow().1 {
+            Some(control) => control.detach_socket(stream),
+            None => Ok(()),
+        })
+        .map_err(|_| Error::Connection("request cancelled".into()))
+}
+
 pub fn check() -> Result<(), Error> {
     while_active(|| ())
 }

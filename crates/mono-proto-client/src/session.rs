@@ -410,6 +410,7 @@ pub fn drop_updates_transport(handle: u64) {
 pub fn drop_all_transports(handle: u64) {
     mono_proto_runtime::rpc::drop_live_transport();
     if let Ok(client) = get_client(handle) {
+        client.connections.refresh_config();
         client.main.lock().transport = None;
         for lane in client.rpc.iter() {
             lane.io.lock().transport = None;

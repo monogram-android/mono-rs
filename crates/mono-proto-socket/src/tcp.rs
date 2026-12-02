@@ -14,6 +14,7 @@ pub struct ControlState {
     pub closed: bool,
     pub closing: bool,
     pub streams: Vec<Weak<TcpStream>>,
+    pub live_config: Option<TransportConfig>,
 }
 
 pub struct ConnectionControl {
@@ -35,8 +36,22 @@ impl Default for ConnectionControl {
 }
 
 impl ConnectionControl {
+    pub fn refresh_config(&self) {
+        self.state.lock().live_config = Some(CONFIG.lock().clone());
+    }
+
     pub fn detach_sockets(&self) {
         self.state.lock().streams.clear();
+    }
+
+    pub fn detach_socket(&self, stream: &Arc<TcpStream>) -> Result<(), TransportError> {
+        let mut state = self.state.lock();
+        if state.closed || state.closing {
+            return Err(closed_error());
+        }
+        let socket = Arc::downgrade(stream);
+        state.streams.retain(|entry| !entry.ptr_eq(&socket));
+        Ok(())
     }
     pub fn while_open<T>(&self, operation: impl FnOnce() -> T) -> Result<T, TransportError> {
         self.while_active(false, operation)
@@ -118,9 +133,23 @@ pub fn set_proxy(config: Option<ProxyConfig>) -> Result<(), TransportError> {
 pub fn set_transport_mode(mode: TransportMode) {
     CONFIG.lock().mode = mode;
 }
+pub fn set_ipv6_policy(try_ipv6: bool, prefer_ipv6: bool) {
+    let mut cfg = CONFIG.lock();
+    cfg.try_ipv6 = try_ipv6;
+    cfg.prefer_ipv6 = try_ipv6 && prefer_ipv6;
+}
 pub fn config() -> TransportConfig {
     CONTROL
-        .with(|cell| cell.borrow().as_ref().map(|control| control.config.clone()))
+        .with(|cell| {
+            cell.borrow().as_ref().map(|control| {
+                control
+                    .state
+                    .lock()
+                    .live_config
+                    .clone()
+                    .unwrap_or_else(|| control.config.clone())
+            })
+        })
         .unwrap_or_else(|| CONFIG.lock().clone())
 }
 pub fn with_connection_control<T>(control: &Arc<ConnectionControl>, body: impl FnOnce() -> T) -> T {

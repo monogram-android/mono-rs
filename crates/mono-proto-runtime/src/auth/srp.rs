@@ -136,6 +136,24 @@ pub fn input_check_password(
     ))
 }
 
+/// Compute `new_password_hash = pow(g, PH2(password, new_salt1, new_salt2)) mod p`
+/// padded to 256 bytes for `account.updatePasswordSettings`.
+pub fn new_password_hash(
+    password: &str,
+    algo: &PasswordKdfAlgoSha256sha256pbkdf2hmacsha512iter100000Sha256ModPowConstructor,
+) -> Result<Vec<u8>, String> {
+    if algo.p.len() != 256 {
+        return Err(format!("unexpected SRP p length {}", algo.p.len()));
+    }
+    let big_p = BigUint::from_bytes_be(&algo.p);
+    if big_p.is_zero() || algo.g <= 0 {
+        return Err("invalid SRP modulus".into());
+    }
+    let x = BigUint::from_bytes_be(&ph2(password.as_bytes(), &algo.salt1, &algo.salt2));
+    let big_g = BigUint::from(algo.g as u32);
+    Ok(pad_to_256(&big_g.modpow(&x, &big_p).to_bytes_be()).to_vec())
+}
+
 #[cfg(test)]
 #[path = "../../tests/unit/auth_srp_tests.rs"]
 mod tests;

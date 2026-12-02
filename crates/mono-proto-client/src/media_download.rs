@@ -562,15 +562,19 @@ pub fn download_document_checked(
                 std::sync::Arc::new(move |_, downloaded, _| progress(downloaded)),
             )
             .ok_or(std::io::ErrorKind::AlreadyExists)?;
-        download_message_media_range_checked(
-            handle,
-            chat_id,
-            message_id,
-            staging_path,
-            media::MediaDownloadKind::Full,
-            None,
-            Some(expected_cache_key),
-        )
+        use mono_proto_runtime::scheduler::{RequestClass, with_class};
+        // Save As also runs on a dedicated thread that has no dispatch class.
+        with_class(RequestClass::InteractiveMedia, || {
+            download_message_media_range_checked(
+                handle,
+                chat_id,
+                message_id,
+                staging_path,
+                media::MediaDownloadKind::Full,
+                None,
+                Some(expected_cache_key),
+            )
+        })
         .map_err(std::io::Error::other)?;
         Ok(())
     })

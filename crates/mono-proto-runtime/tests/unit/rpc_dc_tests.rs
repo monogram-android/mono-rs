@@ -43,3 +43,30 @@ fn extras_stay_on_pinned_dc2_host() {
     assert!(!extra_reconnect_same_host(&pinned, "149.154.167.51:443"));
     assert!(!extra_reconnect_same_host(&pinned, "149.154.167.51:5222"));
 }
+
+#[test]
+fn ipv6_policy_controls_resolved_endpoints() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            crate::tcp::set_ipv6_policy(false, false);
+        }
+    }
+    let _reset = Reset;
+
+    crate::tcp::set_ipv6_policy(false, false);
+    assert!(
+        crate::dc::resolved_endpoints(2)
+            .iter()
+            .all(|addr| !addr.starts_with('['))
+    );
+
+    crate::tcp::set_ipv6_policy(true, false);
+    let fallback = crate::dc::resolved_endpoints(2);
+    assert!(fallback[0].starts_with("149.154.167."));
+    assert!(fallback.last().unwrap().starts_with("[2001:"));
+
+    crate::tcp::set_ipv6_policy(true, true);
+    let preferred = crate::dc::resolved_endpoints(2);
+    assert!(preferred[0].starts_with("[2001:"));
+}

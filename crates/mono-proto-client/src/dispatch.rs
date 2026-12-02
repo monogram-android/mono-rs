@@ -1,6 +1,6 @@
 use crate::{
     ChatDto, DialogsPageDto, FolderDto, ForumTopicsPageDto, JoinChatDto, MessageDto, MtprotoError,
-    NotifyExceptionDto, NotifySettingsDto, ProfileDto,
+    NotifyExceptionDto, NotifySettingsDto, PinnedDialogsDto, ProfileDto,
 };
 use mono_proto_messages::dialogs::{self, PinnedDialogs};
 use mono_proto_messages::upload_rpc::UploadStaging;
@@ -32,10 +32,17 @@ pub fn get_unpinned_dialog_head(
 }
 
 pub fn get_pinned_chats(handle: u64, archived: bool) -> Result<Vec<ChatDto>, MtprotoError> {
+    get_pinned_chats_with_summary(handle, archived).map(|pinned| pinned.chats)
+}
+
+pub fn get_pinned_chats_with_summary(
+    handle: u64,
+    archived: bool,
+) -> Result<PinnedDialogsDto, MtprotoError> {
     with_read_lane(handle, |state| {
         mono_proto_runtime::rpc::with_rpc_timeout_secs(8, || {
             call_with_migrate(state, |state| {
-                dialogs::fetch_pinned_dialogs(
+                dialogs::fetch_pinned_dialogs_with_summary(
                     &mut state.snapshot,
                     state.api_id,
                     &mut state.peers,
@@ -130,6 +137,16 @@ pub fn get_folder_dialogs(handle: u64, ids: &[i64]) -> Result<Vec<ChatDto>, Mtpr
                     &mut state.channel_pts,
                     ids,
                 )
+            })
+        })
+    })
+}
+
+pub fn get_archive_unread_chats(handle: u64) -> Result<Option<i32>, MtprotoError> {
+    with_read_lane(handle, |state| {
+        mono_proto_runtime::rpc::with_rpc_timeout_secs(8, || {
+            call_with_migrate(state, |state| {
+                dialogs::fetch_archive_unread_chats(&mut state.snapshot, state.api_id)
             })
         })
     })
@@ -2256,9 +2273,32 @@ pub fn get_notify_settings(
 
 /// Fetch a class default for the catalog on a bounded read lane.
 pub fn get_dialog_mute_default(handle: u64, peer_kind: &str) -> Result<i32, MtprotoError> {
+    get_notification_class_settings(handle, peer_kind).map(|settings| settings.mute_until)
+}
+
+pub fn get_notification_class_settings(
+    handle: u64,
+    peer_kind: &str,
+) -> Result<NotifySettingsDto, MtprotoError> {
     if !matches!(peer_kind, "users" | "chats" | "broadcasts") {
         return Err(MtprotoError::Message("Invalid notification class".into()));
     }
+    get_notification_settings_on_read_lane(handle, peer_kind, 0)
+}
+
+pub fn get_dialog_notification_previews(
+    handle: u64,
+    chat_id: i64,
+) -> Result<Option<bool>, MtprotoError> {
+    get_notification_settings_on_read_lane(handle, "peer", chat_id)
+        .map(|settings| settings.show_previews)
+}
+
+fn get_notification_settings_on_read_lane(
+    handle: u64,
+    peer_kind: &str,
+    chat_id: i64,
+) -> Result<NotifySettingsDto, MtprotoError> {
     with_read_lane(handle, |state| {
         mono_proto_runtime::rpc::with_rpc_timeout_secs(4, || {
             call_with_migrate(state, |state| {
@@ -2267,9 +2307,30 @@ pub fn get_dialog_mute_default(handle: u64, peer_kind: &str) -> Result<i32, Mtpr
                     state.api_id,
                     &state.peers,
                     peer_kind.to_owned(),
-                    0,
+                    chat_id,
                 )
-                .map(|settings| settings.mute_until)
+            })
+        })
+    })
+}
+
+pub fn set_dialog_notification_previews(
+    handle: u64,
+    chat_id: i64,
+    show_previews: Option<bool>,
+    is_current: impl Fn() -> bool,
+) -> Result<(), MtprotoError> {
+    mono_proto_runtime::rpc::with_rpc_timeout_secs(4, || {
+        with_client_mut(handle, |state| {
+            call_with_migrate(state, |state| {
+                mono_proto_messages::notifications::set_dialog_notification_previews(
+                    &mut state.snapshot,
+                    state.api_id,
+                    &state.peers,
+                    chat_id,
+                    show_previews,
+                    &is_current,
+                )
             })
         })
     })
@@ -2306,10 +2367,10 @@ pub fn update_notify_settings(
 pub fn set_dialog_mute(
     handle: u64,
     chat_id: i64,
-    mute_until: i32,
+    mute_until: impl Into<Option<i32>>,
     is_current: impl Fn() -> bool,
 ) -> Result<(), MtprotoError> {
-    set_notify_mute(handle, "peer", chat_id, mute_until, is_current)
+    set_notify_mute(handle, "peer", chat_id, mute_until.into(), is_current)
 }
 
 pub fn set_dialog_mute_default(
@@ -2322,7 +2383,7 @@ pub fn set_dialog_mute_default(
         return Err(MtprotoError::Message("Invalid notification class".into()));
     }
     mono_proto_runtime::rpc::with_rpc_timeout_secs(4, || {
-        set_notify_mute(handle, peer_kind, 0, mute_until, is_current)
+        set_notify_mute(handle, peer_kind, 0, Some(mute_until), is_current)
     })
 }
 
@@ -2330,7 +2391,7 @@ fn set_notify_mute(
     handle: u64,
     peer_kind: &str,
     chat_id: i64,
-    mute_until: i32,
+    mute_until: Option<i32>,
     is_current: impl Fn() -> bool,
 ) -> Result<(), MtprotoError> {
     with_client_mut(handle, |state| {

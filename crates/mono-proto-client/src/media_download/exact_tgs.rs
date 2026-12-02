@@ -79,18 +79,61 @@ fn receive(
         }
     };
     check()?;
-    let location = lookup()?.ok_or(io::ErrorKind::PermissionDenied)?;
+    let location = lookup()?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "sticker unavailable before transfer",
+        )
+    })?;
     check()?;
     let bytes = read(&location)?;
     check()?;
     if bytes.len() != size || !bytes.starts_with(&[0x1f, 0x8b, 8]) {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    if lookup()?.as_ref() != Some(&location) {
-        return Err(io::ErrorKind::PermissionDenied.into());
+    if !lookup()?
+        .as_ref()
+        .is_some_and(|fresh| same_document(fresh, &location))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "sticker unavailable or changed after transfer",
+        ));
     }
     check()?;
     Ok(bytes)
+}
+
+fn same_document(fresh: &MediaLocation, original: &MediaLocation) -> bool {
+    match (fresh, original) {
+        (
+            MediaLocation::Document {
+                id,
+                access_hash,
+                dc_id,
+                mime_type,
+                thumb_size,
+                ..
+            },
+            MediaLocation::Document {
+                id: original_id,
+                access_hash: original_access_hash,
+                dc_id: original_dc_id,
+                mime_type: original_mime_type,
+                thumb_size: original_thumb_size,
+                ..
+            },
+        ) => {
+            // A fresh message lookup can renew the file reference for the
+            // same immutable document. Each lookup checks policy and revision.
+            id == original_id
+                && access_hash == original_access_hash
+                && dc_id == original_dc_id
+                && mime_type == original_mime_type
+                && thumb_size == original_thumb_size
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -185,5 +228,34 @@ mod tests {
                 None => assert_eq!(result.unwrap(), valid),
             }
         }
+    }
+
+    #[test]
+    fn exact_tgs_accepts_renewed_reference_for_same_authorized_document() {
+        let original = document();
+        let mut renewed = original.clone();
+        let MediaLocation::Document { file_reference, .. } = &mut renewed else {
+            unreachable!();
+        };
+        *file_reference = vec![77];
+        let looked_up = Cell::new(false);
+        let bytes = vec![0x1f, 0x8b, 8, 0];
+        assert_eq!(
+            receive(
+                bytes.len(),
+                || Ok(Some(if looked_up.replace(true) {
+                    renewed.clone()
+                } else {
+                    original.clone()
+                })),
+                || false,
+                |location| {
+                    assert_eq!(location, &original);
+                    Ok(bytes.clone())
+                },
+            )
+            .unwrap(),
+            bytes,
+        );
     }
 }

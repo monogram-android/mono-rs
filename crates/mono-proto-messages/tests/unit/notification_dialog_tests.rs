@@ -106,9 +106,14 @@ fn chat_dialog(id: i64, mute: Option<i32>) -> Dialog {
 }
 
 #[test]
-fn notification_dialog_adapter_requests_one_exact_peer_and_preserves_mute_presence() {
+fn notification_dialog_adapter_requests_one_exact_peer_and_preserves_settings_presence() {
     let peers = [(-42, cached(PeerKind::Chat))].into_iter().collect();
-    for mute in [None, Some(0), Some(123), Some(i32::MAX)] {
+    for (mute, previews) in [
+        (None, None),
+        (Some(0), Some(false)),
+        (Some(123), Some(true)),
+        (Some(i32::MAX), None),
+    ] {
         let value = lookup(&peers, -42, |request| {
             let [input] = crate::peers::vector_items(&request.peers) else {
                 panic!("expected exactly one input dialog peer");
@@ -121,8 +126,20 @@ fn notification_dialog_adapter_requests_one_exact_peer_and_preserves_mute_presen
                     })),
                 })
             );
+            let mut exact = chat_dialog(42, mute);
+            let Dialog::Dialog(dialog) = &mut exact else {
+                unreachable!();
+            };
+            let PeerNotifySettings::PeerNotifySettings(settings) = dialog.notify_settings.as_mut();
+            settings.show_previews = previews.map(|enabled| {
+                Box::new(if enabled {
+                    Bool::BoolTrue(BoolTrueConstructor {})
+                } else {
+                    Bool::BoolFalse(BoolFalseConstructor {})
+                })
+            });
             Ok(MessagesPeerDialogs::MessagesPeerDialogs(reply(
-                vec![chat_dialog(12, Some(55)), chat_dialog(42, mute)],
+                vec![chat_dialog(12, Some(55)), exact],
                 vec![group(12, false), group(42, false)],
                 vec![],
             )))
@@ -137,6 +154,7 @@ fn notification_dialog_adapter_requests_one_exact_peer_and_preserves_mute_presen
                 class: NotificationPeerClass::Chats,
                 is_forum: false,
                 mute_until: mute,
+                show_previews: previews,
             })
         );
     }

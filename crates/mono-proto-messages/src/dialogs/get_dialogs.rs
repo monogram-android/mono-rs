@@ -4,10 +4,11 @@
 use crate::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use mono_proto::latest::api::{
-    Chat as TlChat, ChatPhoto, Dialog, DraftMessage, InputPeer, InputPeerEmptyConstructor, Message,
-    MessageEntity, MessageMedia, MessagesDialogs, MessagesGetDialogsRequest,
-    MessagesGetPinnedDialogsRequest, MessagesPeerDialogs, Peer, PeerNotifySettings, True,
-    TrueConstructor, User, Vector,
+    Chat as TlChat, ChatPhoto, Dialog, DraftMessage, Folder, InputDialogPeer,
+    InputDialogPeerFolderConstructor, InputPeer, InputPeerEmptyConstructor,
+    Message, MessageEntity, MessageMedia, MessagesDialogs, MessagesGetDialogsRequest,
+    MessagesGetPeerDialogsRequest, MessagesGetPinnedDialogsRequest, MessagesPeerDialogs, Peer,
+    PeerNotifySettings, True, TrueConstructor, User, Vector, VectorConstructor,
 };
 use mono_proto_session::Snapshot;
 
@@ -21,7 +22,9 @@ use crate::peers::{
     input_peer_from_cached, peer_chat_id, vector_boxed_items, vector_items,
 };
 use crate::presence::user_status_parts;
-use crate::{ChatDto, DialogPreviewCache, DialogsCursorDto, DialogsPageDto, MtprotoError};
+use crate::{
+    ChatDto, DialogPreviewCache, DialogsCursorDto, DialogsPageDto, MtprotoError, PinnedDialogsDto,
+};
 
 fn mute_deadline(settings: &PeerNotifySettings) -> Option<i32> {
     let PeerNotifySettings::PeerNotifySettings(s) = settings else {
@@ -178,7 +181,7 @@ pub fn get_dialogs_page_with_pins(
         api_invoke::invoke_api(snapshot, api_id, request)?
     };
     if matches!(response, MessagesDialogs::MessagesDialogsNotModified(_)) {
-        return Ok(DialogsPageDto::default());
+        return Err(MtprotoError::Message("Unexpected unchanged dialog page".into()));
     }
     let page = map_dialogs_page(response, peers, media_index, channel_pts)?;
     finish_dialogs_page(
@@ -191,7 +194,7 @@ pub fn get_dialogs_page_with_pins(
         pins,
         || {
             trace_dialog_head_rpc("pinned", folder_id, || {
-                fetch_pinned_dialogs(
+                fetch_pinned_dialogs_with_summary(
                     snapshot,
                     api_id,
                     peers,
@@ -227,7 +230,7 @@ pub(super) fn finish_dialogs_page(
     mut page: DialogsPageDto,
     offset: DialogsCursorDto,
     pins: PinnedDialogs,
-    fetch_pinned: impl FnOnce() -> Result<Vec<ChatDto>, MtprotoError>,
+    fetch_pinned: impl FnOnce() -> Result<PinnedDialogsDto, MtprotoError>,
 ) -> Result<DialogsPageDto, MtprotoError> {
     if page.next_cursor == Some(offset) {
         page.next_cursor = None;
@@ -238,7 +241,10 @@ pub(super) fn finish_dialogs_page(
         && offset.offset_peer_id == 0
     {
         match fetch_pinned() {
-            Ok(pinned) => page.chats = merge_pinned_prefix(pinned, page.chats),
+            Ok(pinned) => {
+                page.archive_unread_chats = pinned.archive_unread_chats.or(page.archive_unread_chats);
+                page.chats = merge_pinned_prefix(pinned.chats, page.chats);
+            }
             Err(error) if matches!(pins, PinnedDialogs::Required) => return Err(error),
             Err(_) => {}
         }
@@ -259,6 +265,7 @@ pub(super) fn map_dialogs_page(
         _ => return Err(MtprotoError::Message("unexpected messages.dialogs".into())),
     };
     let raw_count = vector_items(&dialogs).len() as i32;
+    let archive_unread_chats = archive_unread_chats(&dialogs);
     let next_cursor = if is_slice {
         raw_dialogs_cursor(&dialogs, &messages)
     } else {
@@ -278,6 +285,7 @@ pub(super) fn map_dialogs_page(
         raw_count,
         next_cursor,
         is_slice,
+        archive_unread_chats,
     })
 }
 
@@ -316,6 +324,38 @@ fn raw_dialogs_cursor(
     })
 }
 
+fn archive_unread_chats(dialogs: &Vector<Box<Dialog>>) -> Option<i32> {
+    vector_boxed_items(dialogs).find_map(|dialog| {
+        let Dialog::DialogFolder(dialog) = dialog else {
+            return None;
+        };
+        let Folder::Folder(folder) = dialog.folder.as_ref();
+        (folder.id == 1).then(|| {
+            dialog
+                .unread_muted_peers_count
+                .max(0)
+                .saturating_add(dialog.unread_unmuted_peers_count.max(0))
+        })
+    })
+}
+
+pub fn fetch_archive_unread_chats(
+    snapshot: &mut Snapshot,
+    api_id: i32,
+) -> Result<Option<i32>, MtprotoError> {
+    let request = MessagesGetPeerDialogsRequest {
+        peers: Box::new(Vector::Vector(VectorConstructor {
+            field_0: 1,
+            field_1: vec![Box::new(InputDialogPeer::InputDialogPeerFolder(
+                InputDialogPeerFolderConstructor { folder_id: 1 },
+            ))],
+        })),
+    };
+    let MessagesPeerDialogs::MessagesPeerDialogs(response) =
+        api_invoke::invoke_api(snapshot, api_id, request)?;
+    Ok(archive_unread_chats(&response.dialogs))
+}
+
 pub fn fetch_pinned_dialogs(
     snapshot: &mut Snapshot,
     api_id: i32,
@@ -324,13 +364,26 @@ pub fn fetch_pinned_dialogs(
     channel_pts: &mut HashMap<i64, i32>,
     folder_id: i32,
 ) -> Result<Vec<ChatDto>, MtprotoError> {
+    fetch_pinned_dialogs_with_summary(snapshot, api_id, peers, media_index, channel_pts, folder_id)
+        .map(|pinned| pinned.chats)
+}
+
+pub fn fetch_pinned_dialogs_with_summary(
+    snapshot: &mut Snapshot,
+    api_id: i32,
+    peers: &mut HashMap<i64, CachedPeer>,
+    media_index: &mut MediaIndex,
+    channel_pts: &mut HashMap<i64, i32>,
+    folder_id: i32,
+) -> Result<PinnedDialogsDto, MtprotoError> {
     let response: MessagesPeerDialogs = api_invoke::invoke_api(
         snapshot,
         api_id,
         MessagesGetPinnedDialogsRequest { folder_id },
     )?;
     let MessagesPeerDialogs::MessagesPeerDialogs(d) = response;
-    Ok(map_peer_dialogs(
+    let archive_unread_chats = archive_unread_chats(&d.dialogs);
+    let chats = map_peer_dialogs(
         peers,
         media_index,
         channel_pts,
@@ -338,7 +391,11 @@ pub fn fetch_pinned_dialogs(
         d.messages,
         d.chats,
         d.users,
-    ))
+    );
+    Ok(PinnedDialogsDto {
+        chats,
+        archive_unread_chats,
+    })
 }
 
 pub fn map_peer_dialogs(

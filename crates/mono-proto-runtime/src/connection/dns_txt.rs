@@ -275,12 +275,14 @@ fn config_home_options(home_dc: i32, cfg: Config) -> Result<(Vec<TxtEndpoint>, i
         let DcOption::DcOption(o) = opt else {
             continue;
         };
-        if o.ipv6.is_some() {
-            continue;
-        }
+        let addr = if o.ipv6.is_some() && !o.ip_address.starts_with('[') {
+            format!("[{}]:{}", o.ip_address, o.port)
+        } else {
+            format!("{}:{}", o.ip_address, o.port)
+        };
         let endpoint = TxtEndpoint {
             dc_id: o.id,
-            addr: format!("{}:{}", o.ip_address, o.port),
+            addr,
             secret: o.secret.as_deref().and_then(normalize_secret),
         };
         if o.cdn.is_some() {

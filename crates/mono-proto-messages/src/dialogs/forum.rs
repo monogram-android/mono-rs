@@ -131,6 +131,7 @@ pub fn map_forum_topic(topic: &ForumTopic, preview: Option<String>) -> ForumTopi
             short: false,
             deleted: true,
             mute_until: None,
+            show_notification_previews: None,
             last_message_preview: None,
         },
         ForumTopic::ForumTopic(topic) => {
@@ -153,6 +154,11 @@ pub fn map_forum_topic(topic: &ForumTopic, preview: Option<String>) -> ForumTopi
                 short: topic.short.is_some(),
                 deleted: false,
                 mute_until: topic.short.is_none().then_some(notify.mute_until),
+                show_notification_previews: notify
+                    .show_previews
+                    .as_deref()
+                    .filter(|_| topic.short.is_none())
+                    .map(|flag| matches!(flag, Bool::BoolTrue(_))),
                 last_message_preview: preview,
             }
         }
@@ -173,6 +179,7 @@ pub fn map_forum_topic(topic: &ForumTopic, preview: Option<String>) -> ForumTopi
             short: false,
             deleted: true,
             mute_until: None,
+            show_notification_previews: None,
             last_message_preview: None,
         },
     }

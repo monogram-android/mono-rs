@@ -24,8 +24,8 @@ pub mod adapter {
     }
     pub mod runtime {
         pub use mono_proto_runtime::{
-            api_invoke, connection, request_control, scheduler, send_options, transfer_policy,
-            transfer_window,
+            api_invoke, auth_rpc, connection, request_control, scheduler, send_options, srp,
+            transfer_policy, transfer_window,
         };
     }
     pub mod observability {

@@ -95,9 +95,54 @@ pub fn edit_live_location(
     heading: Option<i32>,
     stopped: bool,
 ) -> Result<(), MtprotoError> {
+    edit_live_location_guarded(
+        handle,
+        chat_id,
+        message_id,
+        latitude,
+        longitude,
+        heading,
+        stopped,
+        || true,
+    )
+}
+
+pub fn stop_live_location(
+    handle: u64,
+    chat_id: i64,
+    message_id: i32,
+    current: impl Fn() -> bool,
+) -> Result<(), MtprotoError> {
+    mono_proto_runtime::rpc::with_rpc_timeout_secs(4, || {
+        edit_live_location_guarded(handle, chat_id, message_id, None, None, None, true, current)
+    })
+}
+
+pub fn read_live_location_message(
+    handle: u64,
+    chat_id: i64,
+    message_id: i32,
+) -> Result<Option<crate::MessageDto>, MtprotoError> {
+    mono_proto_runtime::rpc::with_rpc_timeout_secs(4, || get_message(handle, chat_id, message_id))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn edit_live_location_guarded(
+    handle: u64,
+    chat_id: i64,
+    message_id: i32,
+    latitude: Option<f64>,
+    longitude: Option<f64>,
+    heading: Option<i32>,
+    stopped: bool,
+    current: impl Fn() -> bool,
+) -> Result<(), MtprotoError> {
     with_client_mut(handle, |state| {
         call_with_migrate(state, |state| {
             with_peer_refresh(state, chat_id, |state| {
+                if !current() {
+                    return Err(MtprotoError::Message("live location view changed".into()));
+                }
                 let request = mono_proto_messages::extras_rpc::live_location_edit_request(
                     &state.peers,
                     chat_id,
@@ -139,6 +184,9 @@ pub fn edit_live_location(
                             && i64::from(message.date) + i64::from(media.period) <= now))
                 {
                     return Err(MtprotoError::Message("live location expired".into()));
+                }
+                if !current() {
+                    return Err(MtprotoError::Message("live location view changed".into()));
                 }
                 let response: Updates = mono_proto_runtime::api_invoke::invoke_api(
                     &mut state.snapshot,

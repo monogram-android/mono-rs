@@ -261,7 +261,7 @@ pub fn set_notify_mute(
     peers: &HashMap<i64, CachedPeer>,
     peer_kind: &str,
     chat_id: i64,
-    mute_until: i32,
+    mute_until: Option<i32>,
     is_current: impl Fn() -> bool,
 ) -> Result<(), MtprotoError> {
     let peer = input_notify(peer_kind, chat_id, peers)?;
@@ -273,10 +273,44 @@ pub fn set_input_notify_mute(
     snapshot: &mut Snapshot,
     api_id: i32,
     peer: Box<InputNotifyPeer>,
-    mute_until: i32,
+    mute_until: impl Into<Option<i32>>,
     is_current: impl Fn() -> bool,
 ) -> Result<(), MtprotoError> {
-    let obsolete = || MtprotoError::Message("dialog mute view is no longer current".into());
+    change_input_notify_settings(
+        snapshot,
+        api_id,
+        peer,
+        NotifySettingsChange::Mute(mute_until.into()),
+        is_current,
+    )
+}
+
+/// Set or clear the peer's preview override, carrying forward the other settings.
+pub fn set_dialog_notification_previews(
+    snapshot: &mut Snapshot,
+    api_id: i32,
+    peers: &HashMap<i64, CachedPeer>,
+    chat_id: i64,
+    show_previews: Option<bool>,
+    is_current: impl Fn() -> bool,
+) -> Result<(), MtprotoError> {
+    change_input_notify_settings(
+        snapshot,
+        api_id,
+        input_notify("peer", chat_id, peers)?,
+        NotifySettingsChange::Previews(show_previews),
+        is_current,
+    )
+}
+
+fn change_input_notify_settings(
+    snapshot: &mut Snapshot,
+    api_id: i32,
+    peer: Box<InputNotifyPeer>,
+    change: NotifySettingsChange,
+    is_current: impl Fn() -> bool,
+) -> Result<(), MtprotoError> {
+    let obsolete = || MtprotoError::Message("notification view is no longer current".into());
     if !is_current() {
         return Err(obsolete());
     }
@@ -293,19 +327,28 @@ pub fn set_input_notify_mute(
         api_id,
         AccountUpdateNotifySettingsRequest {
             peer,
-            settings: dialog_mute_settings(current, mute_until),
+            settings: input_notify_settings(current, change),
         },
     )?;
-    confirm_dialog_mute(response)
+    confirm_notify_change(response)
 }
 
-fn dialog_mute_settings(
+enum NotifySettingsChange {
+    Mute(Option<i32>),
+    Previews(Option<bool>),
+}
+
+fn input_notify_settings(
     current: PeerNotifySettings,
-    mute_until: i32,
+    change: NotifySettingsChange,
 ) -> Box<InputPeerNotifySettings> {
-    let PeerNotifySettings::PeerNotifySettings(current) = current;
+    let PeerNotifySettings::PeerNotifySettings(mut current) = current;
+    match change {
+        NotifySettingsChange::Mute(until) => current.mute_until = until,
+        NotifySettingsChange::Previews(previews) => current.show_previews = previews.map(tl_bool),
+    }
     type Input = InputPeerNotifySettingsConstructor;
-    let flags = Input::MUTE_UNTIL_FLAG
+    let flags = current.mute_until.map_or(0, |_| Input::MUTE_UNTIL_FLAG)
         | current
             .show_previews
             .as_ref()
@@ -331,7 +374,7 @@ fn dialog_mute_settings(
         flags,
         show_previews: current.show_previews,
         silent: current.silent,
-        mute_until: Some(mute_until),
+        mute_until: current.mute_until,
         sound: current.other_sound,
         stories_muted: current.stories_muted,
         stories_hide_sender: current.stories_hide_sender,
@@ -339,11 +382,11 @@ fn dialog_mute_settings(
     }))
 }
 
-fn confirm_dialog_mute(response: Bool) -> Result<(), MtprotoError> {
+fn confirm_notify_change(response: Bool) -> Result<(), MtprotoError> {
     match response {
         Bool::BoolTrue(_) => Ok(()),
         Bool::BoolFalse(_) => Err(MtprotoError::Message(
-            "dialog mute change was not applied".into(),
+            "notification change was not applied".into(),
         )),
     }
 }

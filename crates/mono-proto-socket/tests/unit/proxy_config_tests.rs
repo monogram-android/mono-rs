@@ -391,3 +391,33 @@ fn rejects_partial_credentials() {
     };
     assert!(config.validate().is_err());
 }
+
+#[test]
+fn sort_connect_addrs_filters_and_orders_by_ipv6_policy() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 1080);
+    let v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 1080);
+    let mixed = vec![v6, v4];
+
+    assert_eq!(
+        sort_connect_addrs(mixed.clone(), false, false).unwrap(),
+        vec![v4]
+    );
+    assert_eq!(
+        sort_connect_addrs(mixed.clone(), true, false).unwrap(),
+        vec![v4, v6]
+    );
+    assert_eq!(sort_connect_addrs(mixed, true, true).unwrap(), vec![v6, v4]);
+    assert!(sort_connect_addrs(vec![v6], false, false).is_err());
+    assert_eq!(sort_connect_addrs(vec![v6], true, false).unwrap(), vec![v6]);
+}
+
+#[test]
+fn format_host_port_brackets_ipv6_literals() {
+    assert_eq!(format_host_port("2001:db8::1", 443), "[2001:db8::1]:443");
+    assert_eq!(format_host_port("[2001:db8::1]", 443), "[2001:db8::1]:443");
+    assert_eq!(
+        format_host_port("proxy.example", 1080),
+        "proxy.example:1080"
+    );
+}

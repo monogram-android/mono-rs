@@ -47,7 +47,17 @@ pub fn with_client_transport<T>(
     body: impl FnOnce() -> T,
 ) -> T {
     tcp::with_connection_control(&client.connections, || {
-        mono_proto_runtime::rpc::with_live_transport(slot, body)
+        let result = mono_proto_runtime::rpc::with_live_transport(slot, body);
+        // Cancellation and socket detachment share the same lock. If cancellation
+        // already shut the socket down, keep the operation outcome and retire the
+        // transport before another request can try to use it.
+        if slot
+            .as_ref()
+            .is_some_and(|transport| transport.conn.detach_request().is_err())
+        {
+            *slot = None;
+        }
+        result
     })
 }
 

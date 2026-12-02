@@ -54,6 +54,7 @@ fn cancel_closes_only_registered_socket_and_rejects_reuse() {
     register(&socket).unwrap();
     cancel(id);
     assert_eq!(server.read(&mut [0; 1]).unwrap(), 0);
+    assert!(detach_socket(&socket).is_err());
     assert!(register(&socket).is_err());
     bind(previous);
     release(id);
@@ -72,7 +73,7 @@ fn finished_request_cannot_close_socket_reused_by_next_request() {
     let second = create();
     let previous = bind(first);
     register(&socket).unwrap();
-    detach_sockets();
+    with_shared_binding(first, || detach_socket(&socket)).unwrap();
     bind(second);
     register(&socket).unwrap();
     cancel(first);

@@ -15,6 +15,14 @@ pub struct DialogsPageDto {
     pub raw_count: i32,
     pub next_cursor: Option<DialogsCursorDto>,
     pub is_slice: bool,
+    /// Server count of Archive peers with unread messages, when returned.
+    pub archive_unread_chats: Option<i32>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PinnedDialogsDto {
+    pub chats: Vec<ChatDto>,
+    pub archive_unread_chats: Option<i32>,
 }
 
 #[derive(Debug, Clone)]
@@ -87,6 +95,8 @@ pub struct ForumTopicDto {
     /// Present only when the response includes authoritative notification settings.
     /// An omitted deadline within those settings inherits the parent chat's mute.
     pub mute_until: Option<Option<i32>>,
+    /// Explicit notification preview preference on a full topic. Omission inherits the chat.
+    pub show_notification_previews: Option<bool>,
     pub last_message_preview: Option<String>,
 }
 

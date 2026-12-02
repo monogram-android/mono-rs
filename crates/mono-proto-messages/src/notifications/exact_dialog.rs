@@ -1,5 +1,5 @@
 use mono_proto::latest::api::{
-    ChannelConstructor, Chat, Dialog, InputDialogPeer, InputDialogPeerConstructor,
+    Bool, ChannelConstructor, Chat, Dialog, InputDialogPeer, InputDialogPeerConstructor,
     MessagesGetPeerDialogsRequest, MessagesPeerDialogs, MessagesPeerDialogsConstructor, Peer,
     PeerNotifySettings, User, Vector, VectorConstructor,
 };
@@ -30,6 +30,7 @@ pub struct NotificationDialog {
     pub is_forum: bool,
     /// `None` inherits the class default; `Some(0)` is an explicit override.
     pub mute_until: Option<i32>,
+    pub show_previews: Option<bool>,
 }
 
 /// Fetch a single dialog. `Ok(None)` means there is no positive eligibility
@@ -103,6 +104,10 @@ fn reduce(
         class,
         is_forum,
         mute_until: settings.mute_until,
+        show_previews: settings
+            .show_previews
+            .as_deref()
+            .map(|flag| matches!(flag, Bool::BoolTrue(_))),
     })
 }
 

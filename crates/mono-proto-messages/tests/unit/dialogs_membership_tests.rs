@@ -406,9 +406,9 @@ fn dialogs_page_continues_from_raw_slice_but_not_full_response() {
         })),
         peer: Box::new(Peer::PeerChat(PeerChatConstructor { chat_id: 90 })),
         top_message: 1,
-        unread_muted_peers_count: 0,
-        unread_unmuted_peers_count: 0,
-        unread_muted_messages_count: 0,
+        unread_muted_peers_count: 11,
+        unread_unmuted_peers_count: 3,
+        unread_muted_messages_count: 194,
         unread_unmuted_messages_count: 0,
     }));
     let mut peers = HashMap::new();
@@ -434,6 +434,7 @@ fn dialogs_page_continues_from_raw_slice_but_not_full_response() {
     assert!(first.is_slice);
     assert_eq!(first.raw_count, 40);
     assert_eq!(first.chats.len(), 39);
+    assert_eq!(first.archive_unread_chats, Some(14));
     assert_eq!(
         first.next_cursor,
         Some(crate::DialogsCursorDto {
@@ -515,11 +516,16 @@ fn first_dialogs_page_requires_pinned_dialogs_after_get_dialogs_succeeds() {
         boxed_vec(vec![group(12, false, false)]),
         boxed_vec(vec![]),
     );
-    let complete =
-        get_dialogs::finish_dialogs_page(page, first, PinnedDialogs::Required, || Ok(pinned))
-            .expect("both RPCs succeeded");
+    let complete = get_dialogs::finish_dialogs_page(page, first, PinnedDialogs::Required, || {
+        Ok(crate::PinnedDialogsDto {
+            chats: pinned,
+            archive_unread_chats: Some(0),
+        })
+    })
+    .expect("both RPCs succeeded");
     assert_eq!(complete.raw_count, 1);
     assert_eq!(complete.next_cursor, None);
+    assert_eq!(complete.archive_unread_chats, Some(0));
     let rows: Vec<_> = complete
         .chats
         .iter()

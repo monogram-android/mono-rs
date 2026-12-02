@@ -61,6 +61,26 @@ pub fn test_dc_endpoints(dc_id: i32) -> &'static [&'static str] {
     }
 }
 
+/// Built-in Telegram IPv6 datacenter addresses (matching tdesktop `kBuiltInDcsIPv6`).
+pub fn dc_ipv6_endpoints(dc_id: i32) -> &'static [&'static str] {
+    if use_test_dc() {
+        return match dc_id {
+            1 => &["[2001:0b28:f23d:f001:0000:0000:0000:000e]:443"],
+            2 => &["[2001:067c:04e8:f002:0000:0000:0000:000e]:443"],
+            3 => &["[2001:0b28:f23d:f003:0000:0000:0000:000e]:443"],
+            _ => &["[2001:067c:04e8:f002:0000:0000:0000:000e]:443"],
+        };
+    }
+    match dc_id {
+        1 => &["[2001:0b28:f23d:f001:0000:0000:0000:000a]:443"],
+        2 => &["[2001:067c:04e8:f002:0000:0000:0000:000a]:443"],
+        3 => &["[2001:0b28:f23d:f003:0000:0000:0000:000a]:443"],
+        4 => &["[2001:067c:04e8:f004:0000:0000:0000:000a]:443"],
+        5 => &["[2001:0b28:f23f:f005:0000:0000:0000:000a]:443"],
+        _ => dc_ipv6_endpoints(2),
+    }
+}
+
 pub fn endpoint_host(addr: &str) -> &str {
     addr.rsplit_once(':').map(|(host, _)| host).unwrap_or(addr)
 }
@@ -163,10 +183,21 @@ pub(crate) fn resolved_same_ip_endpoints(dc_id: i32) -> Vec<std::borrow::Cow<'st
     }) {
         return override_addrs;
     }
-    same_ip_endpoints(dc_id)
+    let v4 = same_ip_endpoints(dc_id)
         .into_iter()
-        .map(std::borrow::Cow::Borrowed)
-        .collect()
+        .map(std::borrow::Cow::Borrowed);
+    if !crate::tcp::try_ipv6() {
+        return v4.collect();
+    }
+    let v6 = dc_ipv6_endpoints(dc_id)
+        .iter()
+        .copied()
+        .map(std::borrow::Cow::Borrowed);
+    if crate::tcp::prefer_ipv6() {
+        v6.chain(v4).collect()
+    } else {
+        v4.chain(v6).collect()
+    }
 }
 
 pub(crate) fn resolved_endpoints(dc_id: i32) -> Vec<std::borrow::Cow<'static, str>> {
@@ -185,11 +216,22 @@ pub(crate) fn resolved_endpoints(dc_id: i32) -> Vec<std::borrow::Cow<'static, st
     }) {
         return override_addrs;
     }
-    dc_endpoints(dc_id)
+    let v4 = dc_endpoints(dc_id)
         .iter()
         .copied()
-        .map(std::borrow::Cow::Borrowed)
-        .collect()
+        .map(std::borrow::Cow::Borrowed);
+    if !crate::tcp::try_ipv6() {
+        return v4.collect();
+    }
+    let v6 = dc_ipv6_endpoints(dc_id)
+        .iter()
+        .copied()
+        .map(std::borrow::Cow::Borrowed);
+    if crate::tcp::prefer_ipv6() {
+        v6.chain(v4).collect()
+    } else {
+        v4.chain(v6).collect()
+    }
 }
 
 pub(crate) fn rotated_resolved_endpoints(

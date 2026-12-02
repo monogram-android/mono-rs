@@ -12,24 +12,40 @@ pub static TXT_ENDPOINTS: LazyLock<Mutex<Vec<TxtEndpoint>>> =
 pub static CDN_ENDPOINTS: LazyLock<Mutex<Vec<TxtEndpoint>>> =
     LazyLock::new(|| Mutex::new(Vec::new()));
 
+fn filter_and_order(mut list: Vec<TxtEndpoint>) -> Vec<TxtEndpoint> {
+    if !crate::tcp::try_ipv6() {
+        list.retain(|e| !e.addr.starts_with('['));
+        return list;
+    }
+    if crate::tcp::prefer_ipv6() {
+        let (v6, v4): (Vec<_>, Vec<_>) = list.into_iter().partition(|e| e.addr.starts_with('['));
+        [v6, v4].concat()
+    } else {
+        let (v4, v6): (Vec<_>, Vec<_>) = list.into_iter().partition(|e| !e.addr.starts_with('['));
+        [v4, v6].concat()
+    }
+}
+
 pub fn endpoints_for(dc_id: i32) -> Vec<TxtEndpoint> {
-    TXT_ENDPOINTS
+    let list = TXT_ENDPOINTS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .filter(|e| e.dc_id == dc_id)
         .cloned()
-        .collect()
+        .collect();
+    filter_and_order(list)
 }
 
 pub fn cdn_endpoints_for(dc_id: i32) -> Vec<TxtEndpoint> {
-    CDN_ENDPOINTS
+    let list = CDN_ENDPOINTS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .filter(|e| e.dc_id == dc_id)
         .cloned()
-        .collect()
+        .collect();
+    filter_and_order(list)
 }
 
 /// Obfuscation secret from sidecar / `help.getConfig` for this exact DC address.

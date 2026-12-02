@@ -30,6 +30,8 @@ pub enum TransportMode {
 pub struct TransportConfig {
     pub proxy: Option<ProxyConfig>,
     pub mode: TransportMode,
+    pub try_ipv6: bool,
+    pub prefer_ipv6: bool,
 }
 
 impl Default for TransportConfig {
@@ -37,6 +39,8 @@ impl Default for TransportConfig {
         Self {
             proxy: None,
             mode: TransportMode::PaddedIntermediate,
+            try_ipv6: false,
+            prefer_ipv6: false,
         }
     }
 }
@@ -381,14 +385,20 @@ impl TcpConnection {
             proxy.validate()?;
         }
         let address = proxy
-            .map(|proxy| format!("{}:{}", proxy.host, proxy.port))
+            .map(|proxy| format_host_port(&proxy.host, proxy.port))
             .unwrap_or_else(|| target.to_owned());
-        let socket = address
-            .to_socket_addrs()?
-            .next()
-            .ok_or_else(|| ProxyError::Handshake("proxy address did not resolve".into()))?;
+        let cfg = tcp::config();
+        let allow_ipv6 = cfg.try_ipv6
+            || proxy.is_some_and(|p| {
+                p.host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::Ipv6Addr>()
+                    .is_ok()
+            })
+            || target_is_ipv6_literal(target);
+        let candidates = resolve_connect_addrs(&address, allow_ipv6, cfg.prefer_ipv6)?;
         check()?;
-        let stream = TcpStream::connect_timeout(&socket, timeout)?;
+        let stream = connect_candidates(&candidates, timeout, check)?;
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
         stream.set_nodelay(true)?;
@@ -476,6 +486,99 @@ impl TcpConnection {
         let header = *result.obf.header();
         result.inner.stream.write_all(&header)?;
         Ok(result)
+    }
+}
+
+fn format_host_port(host: &str, port: u16) -> String {
+    let bare = host.trim_matches(['[', ']']);
+    if bare.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{bare}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+fn target_is_ipv6_literal(target: &str) -> bool {
+    target.starts_with('[') && target.parse::<std::net::SocketAddrV6>().is_ok()
+}
+
+pub(crate) fn sort_connect_addrs(
+    addrs: Vec<std::net::SocketAddr>,
+    allow_ipv6: bool,
+    prefer_ipv6: bool,
+) -> Result<Vec<std::net::SocketAddr>, ProxyError> {
+    if addrs.is_empty() {
+        return Err(ProxyError::Handshake(
+            "proxy address did not resolve".into(),
+        ));
+    }
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for addr in addrs {
+        if addr.is_ipv6() {
+            v6.push(addr);
+        } else {
+            v4.push(addr);
+        }
+    }
+    let mut out = Vec::new();
+    if allow_ipv6 {
+        if prefer_ipv6 {
+            out.extend(v6);
+            out.extend(v4);
+        } else {
+            out.extend(v4);
+            out.extend(v6);
+        }
+    } else {
+        out.extend(v4);
+    }
+    if out.is_empty() {
+        return Err(ProxyError::Handshake(
+            "no IPv4 address resolved (enable Try IPv6)".into(),
+        ));
+    }
+    Ok(out)
+}
+
+fn resolve_connect_addrs(
+    address: &str,
+    allow_ipv6: bool,
+    prefer_ipv6: bool,
+) -> Result<Vec<std::net::SocketAddr>, ProxyError> {
+    let resolved: Vec<std::net::SocketAddr> = address.to_socket_addrs()?.collect();
+    sort_connect_addrs(resolved, allow_ipv6, prefer_ipv6)
+}
+
+fn connect_candidates(
+    candidates: &[std::net::SocketAddr],
+    timeout: Duration,
+    check: &mut impl FnMut() -> Result<(), ProxyError>,
+) -> Result<TcpStream, ProxyError> {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut last_err = None;
+    for (idx, addr) in candidates.iter().enumerate() {
+        check()?;
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let left = (candidates.len() - idx) as u32;
+        let per_attempt = if left > 1 {
+            (remaining / left)
+                .max(Duration::from_secs(2))
+                .min(remaining)
+        } else {
+            remaining
+        };
+        match TcpStream::connect_timeout(addr, per_attempt) {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    match last_err {
+        Some(err) => Err(ProxyError::Io(err)),
+        None => Err(ProxyError::Handshake("proxy connect timed out".into())),
     }
 }
 

@@ -17,6 +17,15 @@ fn proxy() -> Option<mono_proto_socket::ProxyConfig> {
 pub fn set_transport_mode(mode: mono_proto_socket::TransportMode) {
     transport_tcp::set_transport_mode(mode);
 }
+pub fn set_ipv6_policy(try_ipv6: bool, prefer_ipv6: bool) {
+    transport_tcp::set_ipv6_policy(try_ipv6, prefer_ipv6);
+}
+pub fn try_ipv6() -> bool {
+    transport_tcp::config().try_ipv6
+}
+pub fn prefer_ipv6() -> bool {
+    transport_tcp::config().prefer_ipv6
+}
 fn transport_mode() -> mono_proto_socket::TransportMode {
     transport_tcp::config().mode
 }
@@ -185,6 +194,11 @@ pub struct ObfuscatedTcp {
 }
 
 impl ObfuscatedTcp {
+    /// Release this socket from a finished request before returning it to its lane.
+    pub fn detach_request(&self) -> Result<(), TransportError> {
+        crate::request_control::detach_socket(&self.stream)
+    }
+
     /// Shares the parked streaming socket for readiness observation only.
     pub fn update_readiness_socket(&self) -> Option<Arc<TcpStream>> {
         matches!(self.inner, NativeTransportConnection::Obfuscated(_)).then(|| self.stream.clone())

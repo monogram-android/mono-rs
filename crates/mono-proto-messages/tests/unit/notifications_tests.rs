@@ -84,7 +84,7 @@ fn decrypt_rejects_wrong_secret() {
 }
 
 #[test]
-fn dialog_mute_preserves_explicit_settings_and_inheritance() {
+fn dialog_notification_changes_preserve_explicit_settings_and_inheritance() {
     use mono_proto::latest::api::PeerNotifySettingsConstructor;
 
     let current = PeerNotifySettings::PeerNotifySettings(PeerNotifySettingsConstructor {
@@ -104,7 +104,7 @@ fn dialog_mute_preserves_explicit_settings_and_inheritance() {
         stories_other_sound: None,
     });
     let InputPeerNotifySettings::InputPeerNotifySettings(output) =
-        *dialog_mute_settings(current, 0);
+        *input_notify_settings(current.clone(), NotifySettingsChange::Mute(Some(0)));
     type Input = InputPeerNotifySettingsConstructor;
     assert_eq!(
         output.flags,
@@ -124,10 +124,45 @@ fn dialog_mute_preserves_explicit_settings_and_inheritance() {
     assert_eq!(sound_name(output.sound.as_deref()), "none");
     assert!(output.stories_hide_sender.is_none());
     assert!(output.stories_sound.is_none());
+    let InputPeerNotifySettings::InputPeerNotifySettings(inherited) =
+        *input_notify_settings(current.clone(), NotifySettingsChange::Mute(None));
+    assert_eq!(inherited.flags, output.flags & !Input::MUTE_UNTIL_FLAG);
+    assert_eq!(inherited.mute_until, None);
+    assert!(matches!(
+        inherited.show_previews.as_deref(),
+        Some(Bool::BoolFalse(_))
+    ));
+    assert!(as_bool(&inherited.silent));
+    assert!(as_bool(&inherited.stories_muted));
+    assert_eq!(sound_name(inherited.sound.as_deref()), "none");
+
+    let PeerNotifySettings::PeerNotifySettings(mut muted) = current;
+    muted.mute_until = Some(123);
+    for previews in [None, Some(true), Some(false)] {
+        let InputPeerNotifySettings::InputPeerNotifySettings(updated) = *input_notify_settings(
+            PeerNotifySettings::PeerNotifySettings(muted.clone()),
+            NotifySettingsChange::Previews(previews),
+        );
+        assert_eq!(
+            updated.flags & Input::SHOW_PREVIEWS_FLAG != 0,
+            previews.is_some()
+        );
+        assert_eq!(
+            updated
+                .show_previews
+                .as_deref()
+                .map(|flag| matches!(flag, Bool::BoolTrue(_))),
+            previews
+        );
+        assert_eq!(updated.mute_until, Some(123));
+        assert!(as_bool(&updated.silent));
+        assert!(as_bool(&updated.stories_muted));
+        assert_eq!(sound_name(updated.sound.as_deref()), "none");
+    }
 }
 
 #[test]
-fn dialog_mute_requires_server_confirmation() {
-    assert!(confirm_dialog_mute(*tl_bool(true)).is_ok());
-    assert!(confirm_dialog_mute(*tl_bool(false)).is_err());
+fn dialog_notification_change_requires_server_confirmation() {
+    assert!(confirm_notify_change(*tl_bool(true)).is_ok());
+    assert!(confirm_notify_change(*tl_bool(false)).is_err());
 }

@@ -1,4 +1,33 @@
-use crate::profile::{custom_or_role, profile_extra_json};
+use crate::profile::{channel_participant_rank, custom_or_role, profile_extra_json};
+use mono_proto::latest::api::{
+    ChannelParticipant, ChannelParticipantConstructor, ChannelParticipantSelfConstructor,
+};
+
+#[test]
+fn rank_is_read_for_member_and_self_participant() {
+    let member = ChannelParticipant::ChannelParticipant(ChannelParticipantConstructor {
+        flags: 0,
+        user_id: 1,
+        date: 0,
+        subscription_until_date: None,
+        rank: Some("Studio".into()),
+    });
+    let self_member =
+        ChannelParticipant::ChannelParticipantSelf(ChannelParticipantSelfConstructor {
+            flags: 0,
+            via_request: None,
+            user_id: 2,
+            inviter_id: 1,
+            date: 0,
+            subscription_until_date: None,
+            rank: Some("Maintainer".into()),
+        });
+    assert_eq!(channel_participant_rank(&member).as_deref(), Some("Studio"));
+    assert_eq!(
+        channel_participant_rank(&self_member).as_deref(),
+        Some("Maintainer")
+    );
+}
 
 #[test]
 fn admin_tags_default_to_role_and_preserve_custom_rank() {

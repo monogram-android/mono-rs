@@ -109,6 +109,8 @@ pub(crate) fn channel_participant_role(participant: &ChannelParticipant) -> &'st
 
 pub(crate) fn channel_participant_rank(participant: &ChannelParticipant) -> Option<String> {
     match participant {
+        ChannelParticipant::ChannelParticipant(value) => value.rank.clone(),
+        ChannelParticipant::ChannelParticipantSelf(value) => value.rank.clone(),
         ChannelParticipant::ChannelParticipantCreator(value) => value.rank.clone(),
         ChannelParticipant::ChannelParticipantAdmin(value) => value.rank.clone(),
         _ => None,
@@ -251,7 +253,9 @@ pub fn get_participants(
                     ChatParticipant::ChatParticipantAdmin(value) => {
                         (value.user_id, "admin", value.rank.clone())
                     }
-                    ChatParticipant::ChatParticipant(value) => (value.user_id, "member", None),
+                    ChatParticipant::ChatParticipant(value) => {
+                        (value.user_id, "member", value.rank.clone())
+                    }
                     _ => continue,
                 };
                 if let Some(entry) = member_json(media_index, &users, user_id, role, rank) {

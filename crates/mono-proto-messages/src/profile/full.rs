@@ -5,11 +5,12 @@
 use crate::HashMap;
 
 use mono_proto::latest::api::{
-    ChannelsGetFullChannelRequest, Chat as TlChat, ChatFull, ChatPhoto, InputChannel,
+    ChannelsGetFullChannelRequest, Chat as TlChat, ChatFull, ChatPhoto, ChatReactions, InputChannel,
     InputChannelConstructor, InputUser, InputUserConstructor, InputUserSelfConstructor,
     MessagesChatFull, MessagesGetFullChatRequest, Photo, User, UserFull, UserProfilePhoto,
-    Username, UsersGetFullUserRequest, UsersUserFull, Vector,
+    Reaction, Username, UsersGetFullUserRequest, UsersUserFull, Vector,
 };
+use mono_proto_types::dto_types::{PeerReactionPolicy, ReactionChoiceDto};
 use mono_proto_session::Snapshot;
 use serde_json::json;
 
@@ -24,6 +25,35 @@ use crate::presence::user_status_parts;
 use crate::{MtprotoError, ProfileDto};
 
 pub(crate) const CHANNEL_OFFSET: i64 = 1_000_000_000_000;
+
+fn reaction_policy(full: &ChatFull) -> Option<PeerReactionPolicy> {
+    let available = match full {
+        ChatFull::ChatFull(chat) => chat.available_reactions.as_deref(),
+        ChatFull::ChannelFull(chat) => chat.available_reactions.as_deref(),
+        _ => return None,
+    };
+    Some(match available {
+        Some(ChatReactions::ChatReactionsAll(all)) => PeerReactionPolicy::All {
+            allow_custom: all.allow_custom.is_some(),
+        },
+        Some(ChatReactions::ChatReactionsSome(some)) => PeerReactionPolicy::Only(
+            vector_boxed_items(&some.reactions)
+                .filter_map(|reaction| match reaction {
+                    Reaction::ReactionEmoji(emoji) => Some(ReactionChoiceDto {
+                        emoticon: emoji.emoticon.clone(),
+                        document_id: 0,
+                    }),
+                    Reaction::ReactionCustomEmoji(emoji) => Some(ReactionChoiceDto {
+                        emoticon: String::new(),
+                        document_id: emoji.document_id,
+                    }),
+                    _ => None,
+                })
+                .collect(),
+        ),
+        _ => PeerReactionPolicy::Only(Vec::new()),
+    })
+}
 
 #[cfg(test)]
 #[path = "../../tests/unit/full_chat_photo_tests.rs"]
@@ -295,6 +325,7 @@ pub(crate) fn fetch_user_full(
         is_self,
         status,
         status_at,
+        reaction_policy: None,
         extra_json: profile_extra_json(
             None,
             None,
@@ -387,6 +418,7 @@ pub(crate) fn fetch_basic_chat(
         is_self: false,
         status: None,
         status_at: None,
+        reaction_policy: reaction_policy(&full.full_chat),
         extra_json: profile_extra_json(
             members_count,
             None,
@@ -509,6 +541,7 @@ pub(crate) fn fetch_channel(
         is_self: false,
         status: None,
         status_at: None,
+        reaction_policy: reaction_policy(&full.full_chat),
         extra_json: profile_extra_json(
             members_count,
             online_count,

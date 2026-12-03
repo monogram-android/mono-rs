@@ -56,6 +56,7 @@ pub struct ProfileDto {
     pub is_self: bool,
     pub status: Option<String>,
     pub status_at: Option<i64>,
+    pub reaction_policy: Option<PeerReactionPolicy>,
     /// Compact JSON of extra profile facts (members, phone, badges). Never log.
     pub extra_json: Option<String>,
 }
@@ -117,6 +118,12 @@ pub struct DiscussionDto {
 pub struct ReactionChoiceDto {
     pub emoticon: String,
     pub document_id: i64,
+}
+
+#[derive(Debug, Clone)]
+pub enum PeerReactionPolicy {
+    All { allow_custom: bool },
+    Only(Vec<ReactionChoiceDto>),
 }
 
 #[derive(Debug, Clone)]

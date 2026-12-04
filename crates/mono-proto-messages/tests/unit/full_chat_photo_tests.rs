@@ -1,4 +1,4 @@
-use super::index_full_chat_photo;
+use super::{index_full_chat_photo, index_user_avatar};
 use crate::media::{self, MediaIndex, MediaLocation};
 use mono_proto::codec::{Encoder, Limits, TlEncode, from_bytes};
 use mono_proto::latest::api::*;
@@ -84,6 +84,27 @@ fn photo(video: bool) -> Photo {
         }),
         dc_id: 2,
     })
+}
+
+#[test]
+fn full_user_avatar_indexes_still_rendition_alongside_video() {
+    let mut index = MediaIndex::default();
+    let user = User::UserEmpty(UserEmptyConstructor { id: 7 });
+    let mut avatar = photo(true);
+    let Photo::Photo(full) = &mut avatar else { unreachable!() };
+    let Vector::Vector(sizes) = full.sizes.as_mut();
+    sizes.field_1.push(Box::new(PhotoSize::PhotoSize(PhotoSizeConstructor {
+        type_: "b".into(),
+        w: 320,
+        h: 320,
+        size: 123,
+    })));
+    sizes.field_0 += 1;
+    let key = index_user_avatar(&mut index, 7, &user, Some(&avatar), None).unwrap();
+    assert_eq!(key, "avatar:7:9:video");
+    let entry = index.get(&(7, 0)).unwrap();
+    assert!(matches!(&entry.location, MediaLocation::Photo { thumb_size, .. } if thumb_size == "v"));
+    assert!(matches!(&entry.display_location, Some(MediaLocation::Photo { thumb_size, .. }) if thumb_size == "b"));
 }
 
 #[test]

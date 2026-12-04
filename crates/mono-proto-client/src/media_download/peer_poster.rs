@@ -17,7 +17,7 @@ pub fn peer_poster_is_current(handle: u64, peer: i64, photo: i64) -> bool {
         .is_some_and(|home| current_origin(&data, home.session_id, peer, photo).is_some())
 }
 
-/// Fetch the indexed small Display peer photo directly from its authorized origin.
+/// Fetch the indexed Display avatar directly from its authorized still-image origin.
 /// `publish` runs only for a complete bounded transfer, with the current session
 /// and poster identity held stable. It must not re-enter the client.
 pub fn download_peer_poster<T>(
@@ -128,7 +128,7 @@ fn current_origin(data: &ClientData, lease: i64, peer: i64, photo: i64) -> Optio
     if peer == 0 || photo == 0 || !session_lease_valid(data, lease) || data.user_id.is_none() {
         return None;
     }
-    let authorized = peers::usable_cached_peer(&data.peers, peer)?;
+    let authorized = peers::usable_cached_peer(&data.peers, peer);
     let indexed = data.media.get(&(peer, 0))?;
     if indexed.cache_key != mono_proto_media::index::avatar_cache_key(peer, photo, false)
         && indexed.cache_key != mono_proto_media::index::avatar_cache_key(peer, photo, true)
@@ -137,6 +137,13 @@ fn current_origin(data: &ClientData, lease: i64, peer: i64, photo: i64) -> Optio
     }
     let display = media::media_for_download(indexed, media::MediaDownloadKind::Display).ok()?;
     match display.location {
+        ref location @ MediaLocation::Photo { id, dc_id, ref thumb_size, .. }
+            if id == photo && dc_id > 0
+                && (data.user_id == Some(peer) || authorized.is_some())
+                && mono_proto_media::media_thumbs::is_getfile_thumb_size(thumb_size) =>
+        {
+            Some(location.clone())
+        }
         MediaLocation::PeerPhoto {
             peer_kind,
             peer_id,
@@ -144,11 +151,11 @@ fn current_origin(data: &ClientData, lease: i64, peer: i64, photo: i64) -> Optio
             big: false,
             dc_id,
             ..
-        } if peer_kind == authorized.kind
-            && peer_id == authorized.id
-            && photo_id == photo
-            && dc_id > 0 =>
-        {
+        } => {
+            let authorized = authorized?;
+            if peer_kind != authorized.kind || peer_id != authorized.id || photo_id != photo || dc_id <= 0 {
+                return None;
+            }
             // Use the current full access hash, never a min or stale hash from the index.
             Some(MediaLocation::PeerPhoto {
                 peer_kind,

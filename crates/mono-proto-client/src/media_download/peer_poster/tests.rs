@@ -107,6 +107,32 @@ fn fixture_avatar(data: &mut ClientData, photo: i64, video: bool) {
 }
 
 #[test]
+fn self_full_photo_poster_does_not_require_a_dialog_peer() {
+    let handle = crate::construct::create_client(1, "test".into(), String::new());
+    let client = get_client(handle).unwrap();
+    let mut data = client.data.lock();
+    data.user_id = Some(7);
+    let lease = data.home_session_id;
+    fixture_avatar(&mut data, 23, true);
+    let mut media = data.media.get(&(7, 0)).unwrap().clone();
+    let still = MediaLocation::Photo {
+        id: 23,
+        access_hash: 11,
+        file_reference: vec![1],
+        thumb_size: "m".into(),
+        dc_id: 4,
+    };
+    media.display_location = Some(still.clone());
+    data.media.insert((7, 0), media);
+    assert_eq!(current_origin(&data, lease, 7, 23), Some(still));
+    assert!(current_origin(&data, lease, 7, 24).is_none());
+    data.user_id = Some(8);
+    assert!(current_origin(&data, lease, 7, 23).is_none());
+    drop(data);
+    crate::registry::destroy_client(handle);
+}
+
+#[test]
 fn oversize_reply_and_cancel_after_fetch_never_write() {
     let mut output = Vec::new();
     assert!(transfer(&mut output, |_, _| Ok(vec![0; PART + 1])).is_err());

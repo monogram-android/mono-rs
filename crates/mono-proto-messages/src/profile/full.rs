@@ -17,6 +17,7 @@ use serde_json::json;
 use crate::api_invoke;
 use crate::emoji_status::emoji_status_parts;
 use crate::media::{self, MediaIndex};
+use crate::media_thumbs::{photo_size_type, pick_getfile_preview};
 use crate::peers::{
     self, CachedPeer, PeerKind, chat_id_for_channel, chat_id_for_chat, chat_id_for_user,
     vector_boxed_items,
@@ -145,12 +146,27 @@ pub(crate) fn index_user_avatar(
 ) -> Option<String> {
     if let Some(photo) = profile_photo.or(personal_photo)
         && let Photo::Photo(full_photo) = photo
-        && let Some(media) = media::media_ref_from_photo(
+        && let Some(mut entry) = media::media_ref_from_photo(
             photo,
             media::avatar_cache_key(peer_chat_id, full_photo.id, false),
         )
     {
-        return Some(media::index_avatar(media_index, peer_chat_id, media));
+        let still_key = media::avatar_cache_key(peer_chat_id, full_photo.id, false);
+        if let Some(still) = media::media_ref_from_photo_with_thumbs(photo, still_key.clone()) {
+            entry.thumb_cache_key = still.thumb_cache_key.or_else(|| Some(still.cache_key));
+            entry.thumb_location = still.thumb_location.or(Some(still.location));
+        }
+        let still_sizes: Vec<_> = vector_boxed_items(&full_photo.sizes)
+            .filter_map(photo_size_type)
+            // Skip tiny thumbnails and sizes the bounded peer-poster cache rejects.
+            .filter(|(_, _, _, width, height)| width.min(height) >= &96 && width.max(height) <= &512)
+            .map(|(kind, area, bytes, _, _)| (kind, area, bytes))
+            .collect();
+        if let Some((kind, bytes)) = pick_getfile_preview(&still_sizes) {
+            entry.display_cache_key = Some(format!("{still_key}:display"));
+            entry.display_location = Some(media::photo_file_location(full_photo, kind, bytes));
+        }
+        return Some(media::index_avatar(media_index, peer_chat_id, entry));
     }
     if let User::User(u) = user
         && let Some(photo) = u.photo.as_ref()

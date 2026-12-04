@@ -44,7 +44,7 @@ mod web_thumbnail;
 pub use exact_photo::ExactPhotoCancellation as ExactTgsCancellation;
 pub use exact_photo::{
     EXACT_PHOTO_VIEWER_CAP, ExactPhotoCancellation, download_exact_photo,
-    download_exact_photo_for_viewer,
+    download_exact_photo_for_viewer, download_inline_photo,
 };
 pub use exact_tgs::download_exact_tgs;
 pub use mono_proto_media::exact_transfer::{sha256_bytes, sha256_file, sha256_file_hex};

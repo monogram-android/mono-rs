@@ -713,12 +713,20 @@ fn history_photo_save_requires_ordinary_photo_and_known_unrestricted_channel() {
                             access_hash: 34,
                             file_reference: vec![1],
                             date: 1,
-                            sizes: boxed_vec(vec![PhotoSize::PhotoSize(PhotoSizeConstructor {
-                                type_: "x".into(),
-                                w: 32,
-                                h: 32,
-                                size: 123,
-                            })]),
+                            sizes: boxed_vec(vec![
+                                PhotoSize::PhotoSize(PhotoSizeConstructor {
+                                    type_: "m".into(),
+                                    w: 16,
+                                    h: 16,
+                                    size: 80,
+                                }),
+                                PhotoSize::PhotoSize(PhotoSizeConstructor {
+                                    type_: "x".into(),
+                                    w: 32,
+                                    h: 32,
+                                    size: 123,
+                                }),
+                            ]),
                             video_sizes: None,
                             dc_id: 2,
                         }))
@@ -765,6 +773,15 @@ fn history_photo_save_requires_ordinary_photo_and_known_unrestricted_channel() {
         );
         assert!(lookup(crate::peers::chat_id_for_channel(4), "x").is_none());
         assert!(lookup(chat_id, "m").is_none());
+        let inline = super::history::inline_photo_from_response(
+            response.clone(), chat_id, 1, 12, "x", 100,
+        )
+        .unwrap();
+        assert_eq!(
+            inline.as_ref().map(|photo| (photo.thumb_size.as_str(), photo.file_size)),
+            (case == "ordinary").then_some(("m", 80)),
+            "{case}"
+        );
         let page = super::history::history_page_from_response(
             response,
             &mut HashMap::new(),

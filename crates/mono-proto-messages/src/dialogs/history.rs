@@ -467,6 +467,95 @@ pub fn fetch_exact_photo_eligibility(
     exact_photo_from_response(response, chat_id, message_id, photo_id, thumb_size)
 }
 
+pub fn fetch_inline_photo_eligibility(
+    snapshot: &mut Snapshot,
+    api_id: i32,
+    peers: &HashMap<i64, CachedPeer>,
+    chat_id: i64,
+    message_id: i32,
+    photo_id: i64,
+    thumb_size: &str,
+    cap: u64,
+) -> Result<Option<EligiblePhoto>, MtprotoError> {
+    let response = fetch_message_raw(snapshot, api_id, peers, chat_id, message_id)?;
+    inline_photo_from_response(response, chat_id, message_id, photo_id, thumb_size, cap)
+}
+
+pub(super) fn inline_photo_from_response(
+    response: MessagesMessages,
+    chat_id: i64,
+    message_id: i32,
+    photo_id: i64,
+    thumb_size: &str,
+    cap: u64,
+) -> Result<Option<EligiblePhoto>, MtprotoError> {
+    use mono_proto::latest::api::{MessageMedia, Photo, PhotoSize};
+
+    let candidate = (|| {
+        let messages = match &response {
+            MessagesMessages::MessagesMessages(m) => &m.messages,
+            MessagesMessages::MessagesMessagesSlice(m) => &m.messages,
+            MessagesMessages::MessagesChannelMessages(m) => &m.messages,
+            _ => return None,
+        };
+        let Some(Message::Message(message)) = vector_boxed_items(messages).next() else {
+            return None;
+        };
+        let MessageMedia::MessageMediaPhoto(media) = message.media.as_deref()? else {
+            return None;
+        };
+        let Photo::Photo(photo) = media.photo.as_deref()? else {
+            return None;
+        };
+        if photo.id != photo_id {
+            return None;
+        }
+        vector_boxed_items(&photo.sizes)
+            .filter_map(|size| {
+                let (ty, w, h, bytes) = match size {
+                    PhotoSize::PhotoSize(s) => (&s.type_, s.w, s.h, s.size),
+                    PhotoSize::PhotoSizeProgressive(s) => {
+                        let stages = peers::vector_items(&s.sizes);
+                        let bytes = *stages.last()?;
+                        if stages[0] <= 0 || !stages.windows(2).all(|pair| pair[0] < pair[1]) {
+                            return None;
+                        }
+                        (&s.type_, s.w, s.h, bytes)
+                    }
+                    _ => return None,
+                };
+                let area = w.saturating_mul(h);
+                ((1..=cap).contains(&u64::try_from(bytes).ok()?)
+                    && (1..=4096).contains(&w)
+                    && (1..=4096).contains(&h)
+                    && area <= 4_000_000
+                    && crate::media_thumbs::is_getfile_thumb_size(ty))
+                .then_some((w.max(h).min(768), area, bytes, ty))
+            })
+            .max_by_key(|(edge, area, bytes, _)| (*edge, std::cmp::Reverse(*bytes), *area))
+            .map(|(_, _, bytes, ty)| {
+                (
+                    crate::media::photo_file_location(photo, ty.clone(), None),
+                    i64::from(bytes),
+                    ty.clone(),
+                )
+            })
+    })();
+    // Authorize against the same response and viewer identity before using a new rendition.
+    let Some(mut eligible) =
+        exact_photo_from_response(response, chat_id, message_id, photo_id, thumb_size)?
+    else {
+        return Ok(None);
+    };
+    let Some((location, bytes, ty)) = candidate else {
+        return Ok(None);
+    };
+    eligible.location = location;
+    eligible.file_size = bytes;
+    eligible.thumb_size = ty;
+    Ok(Some(eligible))
+}
+
 pub(super) fn exact_photo_from_response(
     response: MessagesMessages,
     chat_id: i64,

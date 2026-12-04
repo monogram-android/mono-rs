@@ -51,6 +51,13 @@ pub const EXACT_PHOTO_VIEWER_CAP: u64 = 8 * 1024 * 1024;
 
 pub(super) type ViewerHome = (i64, Snapshot);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PhotoTransfer {
+    Bound,
+    Viewer,
+    Inline,
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -76,7 +83,7 @@ pub fn download_exact_photo(
             rendition,
             destination,
             cap,
-            false,
+            PhotoTransfer::Bound,
         )
     })
 }
@@ -102,7 +109,34 @@ pub fn download_exact_photo_for_viewer(
             rendition,
             destination,
             EXACT_PHOTO_VIEWER_CAP,
-            true,
+            PhotoTransfer::Viewer,
+        )
+    })
+}
+
+/// Download a bounded chat rendition of a photo authorized by a fresh message read.
+pub fn download_inline_photo(
+    handle: u64,
+    session_id: i64,
+    chat_id: i64,
+    message_id: i32,
+    photo_id: i64,
+    rendition: &str,
+    destination: &Path,
+    cap: u64,
+    cancellation: &ExactPhotoCancellation,
+) -> io::Result<()> {
+    cancellation.run(|| {
+        download_bound(
+            handle,
+            session_id,
+            chat_id,
+            message_id,
+            photo_id,
+            rendition,
+            destination,
+            cap,
+            PhotoTransfer::Inline,
         )
     })
 }
@@ -116,12 +150,12 @@ fn download_bound(
     rendition: &str,
     destination: &Path,
     cap: u64,
-    viewer: bool,
+    transfer: PhotoTransfer,
 ) -> io::Result<()> {
     request_control::check().map_err(io::Error::other)?;
     let client = get_client(handle).map_err(io::Error::other)?;
     let _policy = mono_proto_runtime::transfer_policy::bind(std::sync::Arc::clone(&client.policy));
-    let viewer_home = if viewer {
+    let viewer_home = if transfer != PhotoTransfer::Bound {
         let data = client.data.lock();
         Some(
             data.user_id
@@ -138,6 +172,18 @@ fn download_bound(
             with_client_mut(handle, |state| {
                 if !home_lease_ok(state, session_id) || !current() {
                     return Err(expired_session_lease());
+                }
+                if transfer == PhotoTransfer::Inline {
+                    return dialogs::fetch_inline_photo_eligibility(
+                        &mut state.snapshot,
+                        state.api_id,
+                        &state.peers,
+                        chat_id,
+                        message_id,
+                        photo_id,
+                        rendition,
+                        cap,
+                    );
                 }
                 dialogs::fetch_exact_photo_eligibility(
                     &mut state.snapshot,

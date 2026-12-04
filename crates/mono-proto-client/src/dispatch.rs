@@ -1656,9 +1656,27 @@ pub fn send_recorded_voice(
     top_msg_id: i32,
     waveform: &[u8],
 ) -> Result<MessageDto, MtprotoError> {
+    send_recorded_voice_with_activity(
+        handle, chat_id, item, reply_to_msg_id, top_msg_id, waveform, false,
+    )
+}
+
+pub fn send_recorded_voice_with_activity(
+    handle: u64,
+    chat_id: i64,
+    item: crate::UploadItemDto,
+    reply_to_msg_id: i32,
+    top_msg_id: i32,
+    waveform: &[u8],
+    announce: bool,
+) -> Result<MessageDto, MtprotoError> {
     let client = get_client(handle)?;
     let api_id = client.data.lock().api_id;
-    let staging = save_items(&client, api_id, std::slice::from_ref(&item))?;
+    let mut activity = UploadActivity::new(&client, chat_id, top_msg_id, &item.kind, announce);
+    let staging = save_items_with(&client, api_id, std::slice::from_ref(&item), |snapshot, batch| {
+        activity.report(snapshot, api_id, batch);
+        mono_proto_messages::upload_rpc::save_batch(snapshot, api_id, batch)
+    })?;
     send_uploaded_metadata(handle, chat_id, &staging, |state, staging| {
         match mono_proto_messages::upload_rpc::send_uploaded_with_waveform(
             &mut state.snapshot,
@@ -1715,11 +1733,33 @@ pub fn send_uploaded_album(
 pub fn send_uploaded_media_with_options(
     handle: u64,
     chat_id: i64,
+    item: crate::UploadItemDto,
+    reply_to_msg_id: i32,
+    top_msg_id: i32,
+    entities_json: Option<String>,
+    options: crate::SendOptions,
+) -> Result<crate::OutgoingMessageResult, MtprotoError> {
+    send_uploaded_media_with_activity(
+        handle,
+        chat_id,
+        item,
+        reply_to_msg_id,
+        top_msg_id,
+        entities_json,
+        options,
+        false,
+    )
+}
+
+pub fn send_uploaded_media_with_activity(
+    handle: u64,
+    chat_id: i64,
     mut item: crate::UploadItemDto,
     reply_to_msg_id: i32,
     top_msg_id: i32,
     entities_json: Option<String>,
     options: crate::SendOptions,
+    announce: bool,
 ) -> Result<crate::OutgoingMessageResult, MtprotoError> {
     if entities_json.is_some() {
         item.entities_json = entities_json;
@@ -1732,6 +1772,7 @@ pub fn send_uploaded_media_with_options(
         top_msg_id,
         options,
         false,
+        announce,
     )?
     .pop()
     .ok_or_else(|| MtprotoError::Message("upload result missing".into()))
@@ -1753,6 +1794,7 @@ pub fn send_uploaded_album_with_options(
         top_msg_id,
         options,
         true,
+        false,
     )
 }
 
@@ -1764,6 +1806,7 @@ fn send_uploads_with_options(
     top_msg_id: i32,
     options: crate::SendOptions,
     album: bool,
+    announce: bool,
 ) -> Result<Vec<crate::OutgoingMessageResult>, MtprotoError> {
     let ids = items
         .iter()
@@ -1818,8 +1861,10 @@ fn send_uploads_with_options(
             data.api_id,
         )
     };
+    let mut activity = UploadActivity::new(&client, chat_id, top_msg_id, &items[0].kind, announce);
     let staging =
         save_items_with_owner(&client, api_id, &items, Some(owner), |snapshot, batch| {
+            activity.report(snapshot, api_id, batch);
             mono_proto_messages::upload_rpc::save_batch(snapshot, api_id, batch)
         })?;
     let (results, session_id) = with_interactive_client_mut(handle, |state| {
@@ -2480,6 +2525,84 @@ pub fn set_typing(handle: u64, chat_id: i64, typing: bool) -> Result<(), Mtproto
                 &state.peers,
                 chat_id,
                 typing,
+            )
+        })
+    })
+}
+
+pub use mono_proto_messages::messages::read::ChatActivity;
+
+struct UploadActivity {
+    peer: i64,
+    topic: i32,
+    peers: mono_proto_types::collections::HashMap<i64, mono_proto_types::peers::CachedPeer>,
+    action: Option<fn(i32) -> ChatActivity>,
+    last_sent: Option<std::time::Instant>,
+}
+
+impl UploadActivity {
+    fn new(client: &Client, peer: i64, topic: i32, kind: &str, announce: bool) -> Self {
+        let action: Option<fn(i32) -> ChatActivity> = if announce {
+            match kind {
+                "photo" => Some(ChatActivity::UploadPhoto),
+                "video" => Some(ChatActivity::UploadVideo),
+                "voice" => Some(ChatActivity::UploadVoice),
+                "document" => Some(ChatActivity::UploadFile),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let mut peers = mono_proto_types::collections::HashMap::default();
+        if action.is_some() && let Some(cached) = client.data.lock().peers.get(&peer) {
+            peers.insert(peer, cached.clone());
+        }
+        Self {
+            peer,
+            topic,
+            peers,
+            action,
+            last_sent: None,
+        }
+    }
+
+    fn report(
+        &mut self,
+        snapshot: &mut mono_proto_session::Snapshot,
+        api_id: i32,
+        batch: &mono_proto_messages::upload_rpc::UploadBatch,
+    ) {
+        let Some(action) = self.action else {
+            return;
+        };
+        if self.last_sent.is_some_and(|sent| sent.elapsed().as_secs() < 4) {
+            return;
+        }
+        self.last_sent = Some(std::time::Instant::now());
+        let progress = (i64::from(batch.offset) * 100 / i64::from(batch.parts_total.max(1))) as i32;
+        let result = mono_proto_runtime::rpc::with_rpc_timeout_secs(1, || {
+            mono_proto_runtime::api_invoke::with_invoke_without_updates(|| {
+                crate::message_ops::set_chat_activity(
+                    snapshot, api_id, &self.peers, self.peer, self.topic, action(progress),
+                )
+            })
+        });
+        if result.is_err() {
+            self.action = None;
+        }
+    }
+}
+
+pub fn set_chat_activity(
+    handle: u64,
+    peer: i64,
+    topic: i32,
+    action: ChatActivity,
+) -> Result<(), MtprotoError> {
+    with_client_mut(handle, |state| {
+        mono_proto_runtime::rpc::with_rpc_timeout_secs(1, || {
+            crate::message_ops::set_chat_activity(
+                &mut state.snapshot, state.api_id, &state.peers, peer, topic, action,
             )
         })
     })

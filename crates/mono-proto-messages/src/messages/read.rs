@@ -162,24 +162,69 @@ pub fn set_typing(
     chat_id: i64,
     typing: bool,
 ) -> Result<(), MtprotoError> {
-    let cached = peers::require_usable_peer(peers, chat_id)?;
-    let action = if typing {
-        SendMessageAction::SendMessageTypingAction(SendMessageTypingActionConstructor {})
+    set_chat_activity(snapshot, api_id, peers, chat_id, 0, if typing {
+        ChatActivity::Typing
     } else {
-        SendMessageAction::SendMessageCancelAction(SendMessageCancelActionConstructor {})
-    };
-    let _: Bool = api_invoke::invoke_api(
-        snapshot,
-        api_id,
-        MessagesSetTypingRequest {
-            flags: 0,
-            peer: Box::new(input_peer_from_cached(cached)),
-            top_msg_id: None,
-            action: Box::new(action),
-        },
-    )?;
+        ChatActivity::Cancel
+    })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ChatActivity {
+    Typing,
+    RecordVoice,
+    UploadVoice(i32),
+    UploadPhoto(i32),
+    UploadVideo(i32),
+    UploadFile(i32),
+    Cancel,
+}
+
+pub fn set_chat_activity(
+    snapshot: &mut Snapshot,
+    api_id: i32,
+    peers: &HashMap<i64, CachedPeer>,
+    chat_id: i64,
+    topic: i32,
+    activity: ChatActivity,
+) -> Result<(), MtprotoError> {
+    let cached = peers::require_usable_peer(peers, chat_id)?;
+    let request = chat_activity_request(input_peer_from_cached(cached), topic, activity);
+    let _: Bool = api_invoke::invoke_api(snapshot, api_id, request)?;
     Ok(())
 }
+
+fn chat_activity_request(
+    peer: mono_proto::latest::api::InputPeer,
+    topic: i32,
+    activity: ChatActivity,
+) -> MessagesSetTypingRequest {
+    use mono_proto::latest::api::{
+        SendMessageRecordAudioActionConstructor, SendMessageUploadAudioActionConstructor,
+        SendMessageUploadDocumentActionConstructor, SendMessageUploadPhotoActionConstructor,
+        SendMessageUploadVideoActionConstructor,
+    };
+    let action = match activity {
+        ChatActivity::Typing => SendMessageAction::SendMessageTypingAction(SendMessageTypingActionConstructor {}),
+        ChatActivity::Cancel => SendMessageAction::SendMessageCancelAction(SendMessageCancelActionConstructor {}),
+        ChatActivity::RecordVoice => SendMessageAction::SendMessageRecordAudioAction(SendMessageRecordAudioActionConstructor {}),
+        ChatActivity::UploadVoice(progress) => SendMessageAction::SendMessageUploadAudioAction(SendMessageUploadAudioActionConstructor { progress }),
+        ChatActivity::UploadPhoto(progress) => SendMessageAction::SendMessageUploadPhotoAction(SendMessageUploadPhotoActionConstructor { progress }),
+        ChatActivity::UploadVideo(progress) => SendMessageAction::SendMessageUploadVideoAction(SendMessageUploadVideoActionConstructor { progress }),
+        ChatActivity::UploadFile(progress) => SendMessageAction::SendMessageUploadDocumentAction(SendMessageUploadDocumentActionConstructor { progress }),
+    };
+    let (flags, top_msg_id) = top_msg_flag(topic);
+    MessagesSetTypingRequest {
+        flags,
+        peer: Box::new(peer),
+        top_msg_id,
+        action: Box::new(action),
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/chat_activity_tests.rs"]
+mod chat_activity_tests;
 
 fn top_msg_flag(value: i32) -> (u32, Option<i32>) {
     if value > 0 {

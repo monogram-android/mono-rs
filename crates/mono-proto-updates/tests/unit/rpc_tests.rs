@@ -143,6 +143,31 @@ fn typing_keeps_channel_and_bot_forum_thread_ids() {
 }
 
 #[test]
+fn only_explicit_cancel_clears_chat_activity() {
+    use mono_proto::latest::api::{
+        SendMessageAction, SendMessageCancelActionConstructor,
+        SendMessageHistoryImportActionConstructor, SendMessageUploadPhotoActionConstructor,
+        UpdateUserTypingConstructor,
+    };
+    let from = |action| Update::UpdateUserTyping(UpdateUserTypingConstructor {
+        flags: 0, user_id: 8, top_msg_id: None, action: Box::new(action),
+    });
+    let upload = from(SendMessageAction::SendMessageUploadPhotoAction(
+        SendMessageUploadPhotoActionConstructor { progress: 30 },
+    ));
+    let unsupported = from(SendMessageAction::SendMessageHistoryImportAction(
+        SendMessageHistoryImportActionConstructor { progress: 80 },
+    ));
+    let cancel = from(SendMessageAction::SendMessageCancelAction(SendMessageCancelActionConstructor {}));
+    let mut events = Vec::new();
+    collect_other_updates([&upload, &unsupported, &cancel].into_iter(), &mut MediaIndex::default(), &mut Vec::new(), &mut events);
+    assert!(matches!(events.as_slice(), [
+        UpdateEventDto::PeerTyping { typing: true, action, .. },
+        UpdateEventDto::PeerTyping { typing: false, .. },
+    ] if action == "upload_photo"));
+}
+
+#[test]
 fn difference_too_long_advances_authoritative_pts_and_emits_cache_invalidation() {
     let mut state = cursor();
     state.pts = 10;

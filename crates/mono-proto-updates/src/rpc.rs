@@ -359,11 +359,16 @@ fn push_peer_typing(
     action: &mono_proto::latest::api::SendMessageAction,
 ) {
     let kind = action_kind(action);
+    if kind.is_none()
+        && !matches!(action, mono_proto::latest::api::SendMessageAction::SendMessageCancelAction(_))
+    {
+        return;
+    }
     events.push(UpdateEventDto::PeerTyping {
         chat_id,
         user_id,
         thread_id,
-        typing: crate::presence::action_is_active(action),
+        typing: kind.is_some(),
         action: kind.unwrap_or("").to_string(),
     });
 }

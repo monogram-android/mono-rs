@@ -105,6 +105,9 @@ fn maps_all_documented_block_kinds_without_drop() {
 
 #[test]
 fn maps_remaining_official_page_blocks() {
+    use mono_proto::latest::api::{PageTableCell, PageTableCellConstructor, PageTableRowConstructor};
+    use mono_proto::latest::api::{True, TrueConstructor};
+
     let caption = empty_caption();
     let blocks = vec![
         PageBlock::PageBlockList(mono_proto::latest::api::PageBlockListConstructor {
@@ -184,9 +187,21 @@ fn maps_remaining_official_page_blocks() {
             flags: 0,
             bordered: None,
             striped: None,
-            compact: None,
+            compact: Some(Box::new(True::True(TrueConstructor {}))),
             title: Box::new(RichText::TextEmpty(TextEmptyConstructor {})),
-            rows: Box::new(boxed_vector(Vec::<PageTableRow>::new())),
+            rows: Box::new(boxed_vector(vec![PageTableRow::PageTableRow(PageTableRowConstructor {
+                cells: Box::new(boxed_vector(vec![PageTableCell::PageTableCell(PageTableCellConstructor {
+                    flags: 0,
+                    header: Some(Box::new(True::True(TrueConstructor {}))),
+                    align_center: None,
+                    align_right: Some(Box::new(True::True(TrueConstructor {}))),
+                    valign_middle: None,
+                    valign_bottom: None,
+                    text: Some(plain("😀 Status")),
+                    colspan: Some(2),
+                    rowspan: None,
+                })])),
+            })])),
         }),
         PageBlock::PageBlockDetails(mono_proto::latest::api::PageBlockDetailsConstructor {
             flags: 0,
@@ -240,6 +255,18 @@ fn maps_remaining_official_page_blocks() {
         ]
     );
     assert_eq!(map_block(&blocks[4], &ctx)["url"], "https://example.com");
+
+    let formatted = crate::media::page_blocks_formatted(std::iter::once(&blocks[12]));
+    assert_eq!(formatted.text, "| 😀 Status |");
+    let layout = formatted.entities.iter().find(|entity| entity.kind == "table_layout").unwrap();
+    let layout: Value = serde_json::from_str(layout.url.as_deref().unwrap()).unwrap();
+    assert_eq!(layout["compact"], true);
+    let cell = &layout["rows"][0][0];
+    assert_eq!(cell["offset"], 2);
+    assert_eq!(cell["length"], 9);
+    assert_eq!(cell["colspan"], 2);
+    assert_eq!(cell["horizontal"], "right");
+    assert_eq!(cell["header"], true);
 }
 
 #[test]

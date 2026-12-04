@@ -505,15 +505,12 @@ fn push_table(table: &mono_proto::latest::api::PageBlockTableConstructor, out: &
     }
     let mut grid = Vec::new();
     for row in vector_boxed_items(&table.rows) {
-        let mono_proto::latest::api::PageTableRow::PageTableRow(row) = row else {
-            continue;
-        };
+        let mono_proto::latest::api::PageTableRow::PageTableRow(row) = row;
         let mut cells = Vec::new();
         for cell in vector_boxed_items(&row.cells) {
-            let mono_proto::latest::api::PageTableCell::PageTableCell(cell) = cell else {
-                continue;
-            };
-            cells.push(cell.text.as_deref().map(rich_formatted).unwrap_or_default());
+            let mono_proto::latest::api::PageTableCell::PageTableCell(cell) = cell;
+            let formatted = cell.text.as_deref().map(rich_formatted).unwrap_or_default();
+            cells.push((cell, formatted));
         }
         if !cells.is_empty() {
             grid.push(cells);
@@ -523,32 +520,60 @@ fn push_table(table: &mono_proto::latest::api::PageBlockTableConstructor, out: &
         return;
     }
     let start = utf16_len(&out.text);
+    let mut layout = Vec::with_capacity(grid.len());
+    let mut offset = start;
     for (index, row) in grid.iter().enumerate() {
         if index > 0 {
             out.text.push('\n');
+            offset += 1;
         }
         out.text.push('|');
-        for cell in row {
+        offset += 1;
+        let mut row_layout = Vec::with_capacity(row.len());
+        for (cell, formatted) in row {
             out.text.push(' ');
-            let offset = utf16_len(&out.text);
-            out.text.push_str(&cell.text.replace(['\n', '\r'], " "));
-            out.entities.extend(cell.entities.iter().cloned().map(|mut entity| {
+            offset += 1;
+            out.text.push_str(&formatted.text.replace(['\n', '\r'], " "));
+            let length = utf16_len(&formatted.text);
+            out.entities.extend(formatted.entities.iter().cloned().map(|mut entity| {
                 entity.offset += offset;
                 entity
             }));
+            row_layout.push(serde_json::json!({
+                "offset": offset - start,
+                "length": length,
+                "header": cell.header.is_some(),
+                "horizontal": if cell.align_right.is_some() { "right" }
+                              else if cell.align_center.is_some() { "center" } else { "left" },
+                "vertical": if cell.valign_bottom.is_some() { "bottom" }
+                            else if cell.valign_middle.is_some() { "center" } else { "top" },
+                "colspan": cell.colspan.unwrap_or(1).max(1),
+                "rowspan": cell.rowspan.unwrap_or(1).max(1),
+            }));
             out.text.push_str(" |");
+            offset += length + 2;
         }
+        layout.push(row_layout);
     }
-    mark(out, start, "table", Some(encode_table_payload(&grid)));
-}
-
-/// Server cells travel in `url`. `\u{1e}` separates rows and `\u{1f}` separates cells.
-fn encode_table_payload(rows: &[Vec<FormattedText>]) -> String {
-    rows.iter().map(|row| row.iter()
-        .map(|cell| escape_table_cell(&cell.text))
+    // Keep the payload understood by older and Android clients alongside the cell layout.
+    let legacy = grid
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|(_, cell)| escape_table_cell(&cell.text))
+                .collect::<Vec<_>>()
+                .join("\u{1f}")
+        })
         .collect::<Vec<_>>()
-        .join("\u{1f}")
-    ).collect::<Vec<_>>().join("\u{1e}")
+        .join("\u{1e}");
+    mark(out, start, "table", Some(legacy));
+    let layout = serde_json::json!({
+        "bordered": table.bordered.is_some(),
+        "striped": table.striped.is_some(),
+        "compact": table.compact.is_some(),
+        "rows": layout,
+    });
+    mark(out, start, "table_layout", Some(layout.to_string()));
 }
 
 fn escape_table_cell(text: &str) -> String {

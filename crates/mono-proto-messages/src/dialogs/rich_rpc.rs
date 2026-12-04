@@ -50,23 +50,26 @@ pub fn fill_unsupported_rich_text(
             continue;
         }
         remaining -= 1;
-        if let Ok(Some(text)) =
-            fetch_rich_plain(snapshot, api_id, peers, user_id, dto.chat_id, dto.id)
+        if let Ok(Some(formatted)) =
+            fetch_rich_text(snapshot, api_id, peers, user_id, dto.chat_id, dto.id)
         {
-            dto.text = Some(text);
+            dto.text = Some(formatted.text);
+            dto.entities_json = (!formatted.entities.is_empty())
+                .then(|| serde_json::to_string(formatted.entities.as_slice()).ok())
+                .flatten();
             dto.media_kind = None;
         }
     }
 }
 
-fn fetch_rich_plain(
+fn fetch_rich_text(
     snapshot: &mut Snapshot,
     api_id: i32,
     peers: &crate::HashMap<i64, CachedPeer>,
     user_id: Option<i64>,
     chat_id: i64,
     message_id: i32,
-) -> Result<Option<String>, MtprotoError> {
+) -> Result<Option<media::FormattedText>, MtprotoError> {
     let cached = peers::require_usable_peer(peers, chat_id)?;
     let peer = if user_id == Some(chat_id) {
         InputPeer::InputPeerSelf(InputPeerSelfConstructor {})
@@ -86,16 +89,16 @@ fn fetch_rich_plain(
             return Err(err);
         }
     };
-    let plain = extract_rich_plain(&raw);
+    let formatted = extract_rich_text(&raw);
     eprintln!(
         "getRichMessage id={message_id} bytes={} rich={}",
         raw.len(),
-        plain.as_ref().map(|t| t.len()).unwrap_or(0),
+        formatted.as_ref().map_or(0, |t| t.text.len()),
     );
-    Ok(plain)
+    Ok(formatted)
 }
 
-fn extract_rich_plain(bytes: &[u8]) -> Option<String> {
+fn extract_rich_text(bytes: &[u8]) -> Option<media::FormattedText> {
     let unpacked = rpc::ungzip_if_needed(bytes).ok()?;
     let marker = RICH_MESSAGE_ID.to_le_bytes();
     let pos = unpacked.windows(4).position(|w| w == marker)?;
@@ -103,6 +106,6 @@ fn extract_rich_plain(bytes: &[u8]) -> Option<String> {
     let _ctor = decoder.read_u32().ok()?;
     let _flags: u32 = TlDecode::decode(&mut decoder).ok()?;
     let blocks: Vector<Box<PageBlock>> = TlDecode::decode(&mut decoder).ok()?;
-    let text = media::page_blocks_plain(vector_boxed_items(&blocks));
-    if text.is_empty() { None } else { Some(text) }
+    let formatted = media::page_blocks_formatted(vector_boxed_items(&blocks));
+    (!formatted.text.is_empty()).then_some(formatted)
 }

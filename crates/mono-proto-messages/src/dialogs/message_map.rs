@@ -45,7 +45,6 @@ pub fn message_to_dto_named(
             let rich = m
                 .rich_message
                 .as_ref()
-                .filter(|_| m.message.is_empty())
                 .and_then(|rich| match rich.as_ref() {
                     RichMessage::RichMessage(body) => {
                         let photos: Vec<_> = vector_boxed_items(&body.photos).cloned().collect();
@@ -56,10 +55,10 @@ pub fn message_to_dto_named(
                         (!formatted.text.is_empty()).then_some(formatted)
                     }
                 });
-            let text = if !m.message.is_empty() {
-                Some(m.message.clone())
-            } else if let Some(rich) = rich.as_ref() {
+            let text = if let Some(rich) = rich.as_ref() {
                 Some(rich.text.clone())
+            } else if !m.message.is_empty() {
+                Some(m.message.clone())
             } else {
                 match indexed.kind.as_deref() {
                     Some(

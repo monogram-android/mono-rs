@@ -557,9 +557,9 @@ fn mixed_representation_message() -> mono_proto::latest::api::Message {
 fn message_entities_follow_the_selected_text_representation() {
     use mono_proto::latest::api::Message;
     let mut message = mixed_representation_message();
-    let plain = message_to_dto(&message, &mut Default::default()).unwrap();
-    assert_eq!(plain.text.as_deref(), Some("hi"));
-    assert!(plain.entities_json.is_none());
+    let mixed = message_to_dto(&message, &mut Default::default()).unwrap();
+    assert_eq!(mixed.text.as_deref(), Some("long emoji \u{1f600}"));
+    assert!(mixed.entities_json.unwrap().contains("\"length\":13"));
     let Message::Message(ref mut body) = message else {
         unreachable!()
     };
@@ -567,6 +567,25 @@ fn message_entities_follow_the_selected_text_representation() {
     let rich = message_to_dto(&message, &mut Default::default()).unwrap();
     assert_eq!(rich.text.as_deref(), Some("long emoji \u{1f600}"));
     assert!(rich.entities_json.unwrap().contains("\"length\":13"));
+}
+
+#[test]
+fn dialog_preview_conceals_rich_spoilers_even_with_legacy_text() {
+    use mono_proto::latest::api::{Message, PageBlock, RichMessage, TextSpoilerConstructor};
+    let Message::Message(mut message) = mixed_representation_message() else {
+        unreachable!()
+    };
+    message.message = "secret".into();
+    let RichMessage::RichMessage(rich) = message.rich_message.as_deref_mut().unwrap();
+    let Vector::Vector(blocks) = rich.blocks.as_mut();
+    let PageBlock::PageBlockParagraph(block) = blocks.field_1[0].as_mut() else {
+        unreachable!()
+    };
+    block.text = Box::new(RichText::TextSpoiler(TextSpoilerConstructor {
+        text: Box::new(RichText::TextPlain(TextPlainConstructor { text: "secret".into() })),
+    }));
+    let caption = super::preview::dialog_list_caption(&message, &Default::default());
+    assert_eq!(caption, "[Spoiler]");
 }
 
 #[test]

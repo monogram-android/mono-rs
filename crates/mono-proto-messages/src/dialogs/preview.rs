@@ -103,18 +103,27 @@ pub fn dialog_list_caption(
     m: &mono_proto::latest::api::MessageConstructor,
     indexed: &media::IndexedMessageMedia,
 ) -> String {
-    let plain = m.message.trim();
-    if !plain.is_empty() {
-        return m.message.clone();
-    }
     if let Some(RichMessage::RichMessage(body)) = m.rich_message.as_ref().map(|rich| rich.as_ref())
     {
         let photos: Vec<_> = vector_boxed_items(&body.photos).cloned().collect();
         let formatted =
             media::page_blocks_formatted_media(vector_boxed_items(&body.blocks), &photos);
         if !formatted.text.is_empty() {
+            if formatted.entities.iter().any(|entity| entity.kind == "spoiler") {
+                return "[Spoiler]".into();
+            }
             return formatted.text;
         }
+    }
+    if !m.message.trim().is_empty() {
+        if m.entities.as_deref().is_some_and(|entities| {
+            vector_boxed_items(entities).any(|entity| matches!(
+                entity, mono_proto::latest::api::MessageEntity::MessageEntitySpoiler(_)
+            ))
+        }) {
+            return "[Spoiler]".into();
+        }
+        return m.message.clone();
     }
     indexed
         .file_name

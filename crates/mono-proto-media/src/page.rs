@@ -79,8 +79,13 @@ pub fn page_blocks_formatted_media<'a>(
             out.text.push('\n');
         }
     }
-    while out.text.ends_with('\n') {
-        out.text.pop();
+    if out.text.ends_with('\n') {
+        out.text.truncate(out.text.trim_end_matches('\n').len());
+        let end = utf16_len(&out.text);
+        out.entities.retain_mut(|entity| {
+            entity.length = entity.length.min(end - entity.offset);
+            entity.length > 0
+        });
     }
     out
 }
@@ -508,7 +513,7 @@ fn push_table(table: &mono_proto::latest::api::PageBlockTableConstructor, out: &
             let mono_proto::latest::api::PageTableCell::PageTableCell(cell) = cell else {
                 continue;
             };
-            cells.push(cell.text.as_deref().map(rich_plain).unwrap_or_default());
+            cells.push(cell.text.as_deref().map(rich_formatted).unwrap_or_default());
         }
         if !cells.is_empty() {
             grid.push(cells);
@@ -517,8 +522,6 @@ fn push_table(table: &mono_proto::latest::api::PageBlockTableConstructor, out: &
     if grid.is_empty() {
         return;
     }
-    let headers = grid[0].clone();
-    let body = grid[1..].to_vec();
     let start = utf16_len(&out.text);
     for (index, row) in grid.iter().enumerate() {
         if index > 0 {
@@ -527,40 +530,25 @@ fn push_table(table: &mono_proto::latest::api::PageBlockTableConstructor, out: &
         out.text.push('|');
         for cell in row {
             out.text.push(' ');
-            out.text.push_str(&cell.replace(['\n', '\r'], " "));
+            let offset = utf16_len(&out.text);
+            out.text.push_str(&cell.text.replace(['\n', '\r'], " "));
+            out.entities.extend(cell.entities.iter().cloned().map(|mut entity| {
+                entity.offset += offset;
+                entity
+            }));
             out.text.push_str(" |");
         }
     }
-    mark(
-        out,
-        start,
-        "table",
-        Some(encode_table_payload(&headers, &body)),
-    );
-}
-
-fn rich_plain(text: &RichText) -> String {
-    let mut plain = FormattedText::default();
-    push_rich(text, &mut plain);
-    plain.text
+    mark(out, start, "table", Some(encode_table_payload(&grid)));
 }
 
 /// Server cells travel in `url`. `\u{1e}` separates rows and `\u{1f}` separates cells.
-fn encode_table_payload(headers: &[String], rows: &[Vec<String>]) -> String {
-    let mut records = Vec::with_capacity(1 + rows.len());
-    records.push(join_cells(headers));
-    for row in rows {
-        records.push(join_cells(row));
-    }
-    records.join("\u{1e}")
-}
-
-fn join_cells(cells: &[String]) -> String {
-    cells
-        .iter()
-        .map(|cell| escape_table_cell(cell))
+fn encode_table_payload(rows: &[Vec<FormattedText>]) -> String {
+    rows.iter().map(|row| row.iter()
+        .map(|cell| escape_table_cell(&cell.text))
         .collect::<Vec<_>>()
         .join("\u{1f}")
+    ).collect::<Vec<_>>().join("\u{1e}")
 }
 
 fn escape_table_cell(text: &str) -> String {

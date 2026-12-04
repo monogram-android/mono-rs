@@ -570,6 +570,76 @@ fn message_entities_follow_the_selected_text_representation() {
 }
 
 #[test]
+fn rich_message_completion_checks_identity_and_preserves_math_entities() {
+    use mono_proto::codec::{Limits, from_bytes, to_bytes};
+    use mono_proto::latest::api::{
+        Message, MessageConstructor, MessagesMessages, MessagesMessagesConstructor, PageBlock,
+        PageBlockMathConstructor, PageBlockParagraphConstructor, RichMessage, RichMessageConstructor,
+        TextMathConstructor,
+    };
+    use super::rich_rpc::{complete_rich_text, partial_messages};
+
+    let mut preview = mixed_representation_message();
+    let Message::Message(body) = &mut preview else {
+        unreachable!()
+    };
+    body.flags = MessageConstructor::FROM_ID_FLAG;
+    body.flags2 = MessageConstructor::RICH_MESSAGE_FLAG;
+    let RichMessage::RichMessage(rich) = body.rich_message.as_deref_mut().unwrap();
+    rich.flags = RichMessageConstructor::PART_FLAG;
+    rich.part = Some(Box::new(True::True(TrueConstructor {})));
+
+    let response = |rows| {
+        let response = MessagesMessages::MessagesMessages(MessagesMessagesConstructor {
+            messages: tl_vector(rows),
+            topics: tl_vector(vec![]),
+            chats: tl_vector(vec![]),
+            users: tl_vector(vec![]),
+        });
+        from_bytes(&to_bytes(&response).unwrap(), Limits::default()).unwrap()
+    };
+    let dto = message_to_dto(&preview, &mut Default::default()).unwrap();
+    let partial = response(vec![preview.clone()]);
+    assert!(partial_messages(&partial).contains(&(dto.chat_id, dto.id)));
+    assert!(complete_rich_text(&partial, &dto).is_none());
+
+    let mut full = preview;
+    let Message::Message(body) = &mut full else {
+        unreachable!()
+    };
+    let RichMessage::RichMessage(rich) = body.rich_message.as_deref_mut().unwrap();
+    rich.flags = 0;
+    rich.part = None;
+    let inline = r"$\sqrt{x}$";
+    let display = r"\frac{1}{2}";
+    rich.blocks = tl_vector(vec![
+        PageBlock::PageBlockParagraph(PageBlockParagraphConstructor {
+            text: Box::new(RichText::TextMath(TextMathConstructor {
+                source: inline.into(),
+            })),
+        }),
+        PageBlock::PageBlockMath(PageBlockMathConstructor {
+            source: display.into(),
+        }),
+    ]);
+
+    let mut other_peer = full.clone();
+    let Message::Message(body) = &mut other_peer else {
+        unreachable!()
+    };
+    body.peer_id = Box::new(channel(99));
+    assert!(complete_rich_text(&response(vec![other_peer.clone()]), &dto).is_none());
+    let formatted = complete_rich_text(&response(vec![other_peer, full]), &dto).unwrap();
+    assert_eq!(
+        formatted.text.lines().filter(|line| !line.is_empty()).collect::<Vec<_>>(),
+        [inline, display],
+    );
+    assert_eq!(formatted.entities.len(), 2);
+    assert_eq!(formatted.entities[0].url.as_deref(), Some("inline"));
+    assert_eq!(formatted.entities[1].url.as_deref(), Some("block"));
+}
+
+#[test]
 fn dialog_preview_conceals_rich_spoilers_even_with_legacy_text() {
     use mono_proto::latest::api::{Message, PageBlock, RichMessage, TextSpoilerConstructor};
     let Message::Message(mut message) = mixed_representation_message() else {

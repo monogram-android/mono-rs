@@ -27,6 +27,13 @@ pub fn message_to_dto(msg: &Message, media_index: &mut MediaIndex) -> Option<Mes
     )
 }
 
+pub(super) fn format_rich_message(rich: &RichMessage) -> Option<media::FormattedText> {
+    let RichMessage::RichMessage(body) = rich;
+    let photos: Vec<_> = vector_boxed_items(&body.photos).cloned().collect();
+    let formatted = media::page_blocks_formatted_media(vector_boxed_items(&body.blocks), &photos);
+    (!formatted.text.is_empty()).then_some(formatted)
+}
+
 pub fn message_to_dto_named(
     msg: &Message,
     media_index: &mut MediaIndex,
@@ -42,19 +49,7 @@ pub fn message_to_dto_named(
                 .media
                 .as_ref()
                 .and_then(|media| media::media_fallback_text(media));
-            let rich = m
-                .rich_message
-                .as_ref()
-                .and_then(|rich| match rich.as_ref() {
-                    RichMessage::RichMessage(body) => {
-                        let photos: Vec<_> = vector_boxed_items(&body.photos).cloned().collect();
-                        let formatted = media::page_blocks_formatted_media(
-                            vector_boxed_items(&body.blocks),
-                            &photos,
-                        );
-                        (!formatted.text.is_empty()).then_some(formatted)
-                    }
-                });
+            let rich = m.rich_message.as_deref().and_then(format_rich_message);
             let text = if let Some(rich) = rich.as_ref() {
                 Some(rich.text.clone())
             } else if !m.message.is_empty() {

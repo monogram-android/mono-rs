@@ -1,63 +1,61 @@
-use mono_proto::codec::{Boxed, Decoder, Encoder, Limits, TlDecode, TlEncode};
-use mono_proto::latest::api::{InputPeer, InputPeerSelfConstructor, PageBlock, Vector};
+use mono_proto::latest::api::{
+    InputPeer, InputPeerSelfConstructor, Message, MessagesGetRichMessageRequest, MessagesMessages,
+    RichMessage,
+};
 use mono_proto_session::Snapshot;
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
 
-use crate::MtprotoError;
-use crate::api_invoke;
-use crate::media;
-use crate::peers::{self, CachedPeer, vector_boxed_items};
-use crate::rpc;
+use super::{history::message_rows, message_map::format_rich_message};
+use crate::peers::{self, CachedPeer, peer_chat_id};
+use crate::{MessageDto, MtprotoError, api_invoke, media, rpc};
 
-/// `messages.getRichMessage#501569cf peer:InputPeer id:int = messages.Messages`
-const GET_RICH_MESSAGE_ID: u32 = 0x5015_69cf;
-/// `richMessage#baf39d8b`
-const RICH_MESSAGE_ID: u32 = 0xbaf3_9d8b;
-const RICH_LAYER: i32 = 229;
-
-struct MessagesGetRichMessageRequest {
-    peer: Box<InputPeer>,
-    id: i32,
+pub(crate) fn partial_messages(response: &MessagesMessages) -> HashSet<(i64, i32)> {
+    message_rows(response)
+        .filter_map(|row| {
+            let Message::Message(message) = row else {
+                return None;
+            };
+            let RichMessage::RichMessage(rich) = message.rich_message.as_deref()?;
+            rich.part
+                .is_some()
+                .then(|| (peer_chat_id(&message.peer_id), message.id))
+        })
+        .collect()
 }
 
-impl TlEncode for MessagesGetRichMessageRequest {
-    fn encode(&self, encoder: &mut Encoder) -> Result<(), mono_proto::codec::Error> {
-        TlEncode::encode(&self.peer, encoder)?;
-        TlEncode::encode(&self.id, encoder)?;
-        Ok(())
-    }
-}
-
-impl Boxed for MessagesGetRichMessageRequest {
-    const CONSTRUCTOR_ID: u32 = GET_RICH_MESSAGE_ID;
-}
-
-pub fn fill_unsupported_rich_text(
+pub(crate) fn fill_rich_text(
     snapshot: &mut Snapshot,
     api_id: i32,
     peers: &crate::HashMap<i64, CachedPeer>,
     user_id: Option<i64>,
-    dtos: &mut [crate::MessageDto],
+    partial: &HashSet<(i64, i32)>,
+    dtos: &mut [MessageDto],
 ) {
-    let mut remaining = 3_u8;
-    for dto in dtos.iter_mut() {
-        if remaining == 0 {
+    let candidates = dtos.iter_mut().filter(|dto| {
+        partial.contains(&(dto.chat_id, dto.id))
+            || (dto.media_kind.as_deref() == Some("unsupported")
+                && dto.text.as_ref().is_none_or(|text| text.is_empty()))
+    });
+    let started = Instant::now();
+    for dto in candidates.take(3) {
+        // Budget one second for each request and stop starting new work after the first second.
+        if started.elapsed() >= Duration::from_secs(1) {
             break;
         }
-        if dto.media_kind.as_deref() != Some("unsupported") {
-            continue;
-        }
-        if dto.text.as_ref().is_some_and(|t| !t.is_empty()) {
-            continue;
-        }
-        remaining -= 1;
-        if let Ok(Some(formatted)) =
-            fetch_rich_text(snapshot, api_id, peers, user_id, dto.chat_id, dto.id)
-        {
+        let fetched = rpc::with_rpc_timeout_secs(1, || {
+            fetch_rich_text(snapshot, api_id, peers, user_id, dto)
+        });
+        if let Ok(Some(formatted)) = fetched {
             dto.text = Some(formatted.text);
             dto.entities_json = (!formatted.entities.is_empty())
                 .then(|| serde_json::to_string(formatted.entities.as_slice()).ok())
                 .flatten();
-            dto.media_kind = None;
+            if dto.media_kind.as_deref() == Some("unsupported") {
+                dto.media_kind = None;
+            }
         }
     }
 }
@@ -67,45 +65,45 @@ fn fetch_rich_text(
     api_id: i32,
     peers: &crate::HashMap<i64, CachedPeer>,
     user_id: Option<i64>,
-    chat_id: i64,
-    message_id: i32,
+    dto: &MessageDto,
 ) -> Result<Option<media::FormattedText>, MtprotoError> {
-    let cached = peers::require_usable_peer(peers, chat_id)?;
-    let peer = if user_id == Some(chat_id) {
+    let peer = if user_id == Some(dto.chat_id) {
         InputPeer::InputPeerSelf(InputPeerSelfConstructor {})
     } else {
-        peers::input_peer_from_cached(cached)
+        peers::input_peer_from_cached(peers::require_usable_peer(peers, dto.chat_id)?)
     };
-    let request = MessagesGetRichMessageRequest {
-        peer: Box::new(peer),
-        id: message_id,
-    };
-    let wrapped = api_invoke::wrap_init_connection_at_layer(api_id, RICH_LAYER, request);
-    let body = rpc::encode_boxed_bytes(&wrapped)?;
-    let raw = match rpc::invoke_raw(snapshot, body) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            eprintln!("getRichMessage id={message_id} err={err}");
-            return Err(err);
-        }
-    };
-    let formatted = extract_rich_text(&raw);
-    eprintln!(
-        "getRichMessage id={message_id} bytes={} rich={}",
-        raw.len(),
-        formatted.as_ref().map_or(0, |t| t.text.len()),
-    );
-    Ok(formatted)
+    let response: MessagesMessages = api_invoke::invoke_api(
+        snapshot,
+        api_id,
+        MessagesGetRichMessageRequest {
+            peer: Box::new(peer),
+            id: dto.id,
+        },
+    )?;
+    Ok(complete_rich_text(&response, dto))
 }
 
-fn extract_rich_text(bytes: &[u8]) -> Option<media::FormattedText> {
-    let unpacked = rpc::ungzip_if_needed(bytes).ok()?;
-    let marker = RICH_MESSAGE_ID.to_le_bytes();
-    let pos = unpacked.windows(4).position(|w| w == marker)?;
-    let mut decoder = Decoder::new(&unpacked[pos..], Limits::default()).ok()?;
-    let _ctor = decoder.read_u32().ok()?;
-    let _flags: u32 = TlDecode::decode(&mut decoder).ok()?;
-    let blocks: Vector<Box<PageBlock>> = TlDecode::decode(&mut decoder).ok()?;
-    let formatted = media::page_blocks_formatted(vector_boxed_items(&blocks));
-    (!formatted.text.is_empty()).then_some(formatted)
+pub(super) fn complete_rich_text(
+    response: &MessagesMessages,
+    dto: &MessageDto,
+) -> Option<media::FormattedText> {
+    message_rows(response).find_map(|row| {
+        let Message::Message(message) = row else {
+            return None;
+        };
+        if message.id != dto.id
+            || peer_chat_id(&message.peer_id) != dto.chat_id
+            || message.edit_date.map(i64::from) != dto.edit_revision()
+            || message.noforwards.is_some() != dto.noforwards
+            || message.ttl_period.is_some()
+        {
+            return None;
+        }
+        let rich = message.rich_message.as_deref()?;
+        let RichMessage::RichMessage(body) = rich;
+        if body.part.is_some() {
+            return None;
+        }
+        format_rich_message(rich)
+    })
 }

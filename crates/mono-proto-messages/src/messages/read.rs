@@ -264,8 +264,9 @@ pub fn get_unread_mentions(
             min_id: 0,
         },
     )?;
+    let partial = rich_rpc::partial_messages(&response);
     let mut dtos = dtos_from_messages(response, peers, media_index)?;
-    rich_rpc::fill_unsupported_rich_text(snapshot, api_id, peers, user_id, &mut dtos);
+    rich_rpc::fill_rich_text(snapshot, api_id, peers, user_id, &partial, &mut dtos);
     Ok(dtos)
 }
 
@@ -332,8 +333,9 @@ pub fn get_unread_reactions(
             min_id: 0,
         },
     )?;
+    let partial = rich_rpc::partial_messages(&response);
     let mut dtos = dtos_from_messages(response, peers, media_index)?;
-    rich_rpc::fill_unsupported_rich_text(snapshot, api_id, peers, user_id, &mut dtos);
+    rich_rpc::fill_rich_text(snapshot, api_id, peers, user_id, &partial, &mut dtos);
     Ok(dtos)
 }
 

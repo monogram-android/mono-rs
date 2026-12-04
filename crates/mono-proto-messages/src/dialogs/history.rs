@@ -73,12 +73,14 @@ pub fn get_history_page(
         hash: 0,
     };
     let response: MessagesMessages = api_invoke::invoke_api(snapshot, api_id, request)?;
+    let partial = super::rich_rpc::partial_messages(&response);
     let mut page = history_page_from_response(response, peers, media_index)?;
-    crate::dialogs::rich_rpc::fill_unsupported_rich_text(
+    super::rich_rpc::fill_rich_text(
         snapshot,
         api_id,
         peers,
         user_id,
+        &partial,
         &mut page.messages,
     );
     Ok(page)
@@ -89,15 +91,9 @@ pub(super) fn history_page_from_response(
     peers: &mut HashMap<i64, CachedPeer>,
     media_index: &mut MediaIndex,
 ) -> Result<HistoryPageDto, MtprotoError> {
-    let rows = match &response {
-        MessagesMessages::MessagesMessages(m) => Some(&m.messages),
-        MessagesMessages::MessagesMessagesSlice(m) => Some(&m.messages),
-        MessagesMessages::MessagesChannelMessages(m) => Some(&m.messages),
-        _ => None,
-    };
     let mut raw_count = 0;
     let mut next_offset_id: Option<i32> = None;
-    for row in rows.into_iter().flat_map(|rows| vector_boxed_items(rows)) {
+    for row in message_rows(&response) {
         raw_count += 1;
         let id = match row {
             Message::Message(m) => m.id,
@@ -111,6 +107,16 @@ pub(super) fn history_page_from_response(
         raw_count,
         next_offset_id,
     })
+}
+
+pub(super) fn message_rows(response: &MessagesMessages) -> impl Iterator<Item = &Message> {
+    let rows = match response {
+        MessagesMessages::MessagesMessages(m) => Some(&m.messages),
+        MessagesMessages::MessagesMessagesSlice(m) => Some(&m.messages),
+        MessagesMessages::MessagesChannelMessages(m) => Some(&m.messages),
+        MessagesMessages::MessagesMessagesNotModified(_) => None,
+    };
+    rows.into_iter().flat_map(|rows| vector_boxed_items(rows))
 }
 
 /// https://core.telegram.org/method/messages.getReplies
@@ -140,9 +146,10 @@ pub fn get_replies(
         hash: 0,
     };
     let response: MessagesMessages = api_invoke::invoke_api(snapshot, api_id, request)?;
+    let partial = super::rich_rpc::partial_messages(&response);
     let mut dtos = dtos_from_messages(response, peers, media_index)?;
-    crate::dialogs::rich_rpc::fill_unsupported_rich_text(
-        snapshot, api_id, peers, user_id, &mut dtos,
+    super::rich_rpc::fill_rich_text(
+        snapshot, api_id, peers, user_id, &partial, &mut dtos,
     );
     Ok(dtos)
 }

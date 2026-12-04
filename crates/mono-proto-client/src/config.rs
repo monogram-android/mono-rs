@@ -1,7 +1,11 @@
 use crate::MtprotoError;
 use crate::access::{with_client_mut, with_read_lane};
 use crate::registry::get_client;
-use mono_proto::latest::api::{Config, HelpGetConfigRequest};
+use mono_proto::latest::api::{
+    AvailableReaction, Bool, Config, HelpGetConfigRequest, MessagesAvailableReactions,
+    MessagesGetAvailableReactionsRequest, MessagesSetDefaultReactionRequest, Reaction,
+    ReactionEmojiConstructor, Vector,
+};
 use mono_proto_runtime::api_invoke::invoke_api;
 use mono_proto_runtime::rpc::with_rpc_timeout_secs;
 use mono_proto_runtime::scheduler;
@@ -11,6 +15,75 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 const SERVER_TIME_RPC_SECONDS: u64 = 2;
+
+/// Read the account preference, preserving custom emoji identity when present.
+pub fn get_default_reaction(handle: u64) -> Result<Option<crate::ReactionChoiceDto>, MtprotoError> {
+    with_read_lane(handle, |state| {
+        if state.user_id.is_none() || state.session_dead {
+            return Err(MtprotoError::Message("account unavailable".into()));
+        }
+        let Config::Config(config) = with_rpc_timeout_secs(5, || {
+            invoke_api(&mut state.snapshot, state.api_id, HelpGetConfigRequest {})
+        })?;
+        Ok(match config.reactions_default.as_deref() {
+            Some(Reaction::ReactionEmoji(value)) => Some(crate::ReactionChoiceDto {
+                emoticon: value.emoticon.clone(),
+                document_id: 0,
+            }),
+            Some(Reaction::ReactionCustomEmoji(value)) => Some(crate::ReactionChoiceDto {
+                emoticon: String::new(),
+                document_id: value.document_id,
+            }),
+            _ => None,
+        })
+    })
+}
+
+/// Standard reactions available to every account.
+pub fn get_standard_reactions(handle: u64) -> Result<Vec<String>, MtprotoError> {
+    with_read_lane(handle, |state| {
+        let response: MessagesAvailableReactions = with_rpc_timeout_secs(5, || {
+            invoke_api(
+                &mut state.snapshot,
+                state.api_id,
+                MessagesGetAvailableReactionsRequest { hash: 0 },
+            )
+        })?;
+        let MessagesAvailableReactions::MessagesAvailableReactions(catalog) = response else {
+            return Err(MtprotoError::Message("reaction catalog unavailable".into()));
+        };
+        let Vector::Vector(reactions) = *catalog.reactions;
+        Ok(reactions
+            .field_1
+            .into_iter()
+            .filter_map(|entry| {
+                let AvailableReaction::AvailableReaction(entry) = *entry;
+                (entry.inactive.is_none() && entry.premium.is_none() && !entry.reaction.is_empty())
+                    .then_some(entry.reaction)
+            })
+            .collect())
+    })
+}
+
+pub fn set_default_emoji_reaction(handle: u64, emoticon: &str) -> Result<bool, MtprotoError> {
+    with_client_mut(handle, |state| {
+        if state.user_id.is_none() || state.session_dead || emoticon.is_empty() {
+            return Err(MtprotoError::Message("default reaction unavailable".into()));
+        }
+        let result: Bool = with_rpc_timeout_secs(5, || {
+            invoke_api(
+                &mut state.snapshot,
+                state.api_id,
+                MessagesSetDefaultReactionRequest {
+                    reaction: Box::new(Reaction::ReactionEmoji(ReactionEmojiConstructor {
+                        emoticon: emoticon.to_owned(),
+                    })),
+                },
+            )
+        })?;
+        Ok(matches!(result, Bool::BoolTrue(_)))
+    })
+}
 
 /// The authenticated server second sampled during a monotonic request interval.
 /// A caller must still bind the sample to its current account ownership.

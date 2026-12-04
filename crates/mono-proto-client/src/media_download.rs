@@ -419,10 +419,30 @@ pub fn download_catalog_thumb(
     catalog: ThumbnailCatalog,
     cancel: &ExactPhotoCancellation,
 ) -> std::io::Result<Vec<u8>> {
+    download_catalog_media(handle, document, catalog, false, cancel)
+}
+
+pub fn download_catalog_gif(
+    handle: u64,
+    document: i64,
+    catalog: ThumbnailCatalog,
+    cancel: &ExactPhotoCancellation,
+) -> std::io::Result<Vec<u8>> {
+    download_catalog_media(handle, document, catalog, true, cancel)
+}
+
+fn download_catalog_media(
+    handle: u64,
+    document: i64,
+    catalog: ThumbnailCatalog,
+    animated: bool,
+    cancel: &ExactPhotoCancellation,
+) -> std::io::Result<Vec<u8>> {
     use mono_proto_media::location::MediaLocation;
     use std::io;
 
     const MAX_STATIC_STICKER: i64 = 128 * 1024;
+    const MAX_GIF: i64 = 4 * 1024 * 1024;
     cancel.run(|| {
         let client = get_client(handle).map_err(io::Error::other)?;
         let _policy = mono_proto_runtime::transfer_policy::bind(client.policy.clone());
@@ -439,19 +459,30 @@ pub fn download_catalog_thumb(
                     }
                     ThumbnailCatalog::GifSearch => media.kind == "gif",
                 })?;
+            if animated {
+                let allowed = match catalog {
+                    ThumbnailCatalog::SavedGifs => true,
+                    ThumbnailCatalog::GifSearch => matches!(media.refresh_source,
+                        Some(media::MediaRefreshSource::InlineBot { .. })),
+                    ThumbnailCatalog::StickerSet(_) => false,
+                };
+                let size = media.file_size.filter(|size| (1..=MAX_GIF).contains(size))?;
+                return (allowed && media.kind == "gif")
+                    .then(|| (media.location.clone(), Some(size as usize)));
+            }
             if let Some(thumb) =
                 media::media_for_download(media, media::MediaDownloadKind::Thumb).ok()
             {
-                return Some(thumb.location);
+                return Some((thumb.location, None));
             }
             (matches!(catalog, ThumbnailCatalog::StickerSet(_))
                 && media.kind == "sticker"
                 && media
                     .file_size
                     .is_some_and(|size| (1..=MAX_STATIC_STICKER).contains(&size)))
-            .then(|| media.location.clone())
+            .then(|| (media.location.clone(), None))
         };
-        let (owner, home, origin) = {
+        let (owner, home, (origin, size)) = {
             let data = client.data.lock();
             data.user_id
                 .zip(home_fork_source(&data))
@@ -464,14 +495,14 @@ pub fn download_catalog_thumb(
         let current = || {
             let data = client.data.lock();
             exact_photo::photo_home_current(&data, session_id, home.as_ref())
-                && locate(&data).as_ref() == Some(&origin)
+                && locate(&data).is_some_and(|(location, length)| location == origin && length == size)
         };
         let bytes = match &origin {
-            MediaLocation::Inline { bytes, .. } if bytes.len() <= MAX_STATIC_STICKER as usize => {
+            MediaLocation::Inline { bytes, .. } if !animated && bytes.len() <= MAX_STATIC_STICKER as usize => {
                 bytes.clone()
             }
             MediaLocation::Document { id, .. } if *id == document => {
-                peer_poster::receive(|offset, limit| {
+                let fetch = |offset, limit| {
                     if !current() {
                         return Err(io::ErrorKind::Interrupted.into());
                     }
@@ -485,7 +516,21 @@ pub fn download_catalog_thumb(
                         offset,
                         limit,
                     )
-                })?
+                };
+                if let Some(size) = size {
+                    const CHUNK: usize = 128 * 1024;
+                    let mut bytes = Vec::with_capacity(size);
+                    while bytes.len() < size {
+                        let chunk = fetch(bytes.len() as u64, CHUNK)?;
+                        if chunk.len() != CHUNK.min(size - bytes.len()) {
+                            return Err(io::ErrorKind::InvalidData.into());
+                        }
+                        bytes.extend(chunk);
+                    }
+                    bytes
+                } else {
+                    peer_poster::receive(fetch)?
+                }
             }
             _ => return Err(io::ErrorKind::NotFound.into()),
         };

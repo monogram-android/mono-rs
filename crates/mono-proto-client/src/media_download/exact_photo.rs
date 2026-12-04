@@ -28,7 +28,8 @@ impl ExactPhotoCancellation {
         self.run(|| request_control::while_active(work).map_err(|_| io::ErrorKind::Interrupted)?)
     }
 
-    pub(super) fn run<T>(&self, work: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    /// Bind cancellation for a transfer without holding the local commit lock.
+    pub fn run<T>(&self, work: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
         request_control::with_shared_binding(self.0, || {
             let result = work();
             if result.is_err() && request_control::check().is_err() {

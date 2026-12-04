@@ -440,6 +440,63 @@ fn playable_message_from_response(
     .then(|| message.clone()))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DocumentPosterRevision {
+    pub document_id: i64,
+    pub message_revision: i64,
+}
+
+pub fn fetch_document_poster(
+    snapshot: &mut Snapshot,
+    api_id: i32,
+    peers: &HashMap<i64, CachedPeer>,
+    chat_id: i64,
+    message_id: i32,
+    expected: DocumentPosterRevision,
+) -> Result<Option<crate::media_location::MediaLocation>, MtprotoError> {
+    let response = fetch_message_raw(snapshot, api_id, peers, chat_id, message_id)?;
+    document_poster_from_response(response, chat_id, message_id, expected)
+}
+
+fn document_poster_from_response(
+    response: MessagesMessages,
+    chat_id: i64,
+    message_id: i32,
+    expected: DocumentPosterRevision,
+) -> Result<Option<crate::media_location::MediaLocation>, MtprotoError> {
+    use crate::media::{MediaDownloadKind, MediaLocation, media_for_download};
+
+    let mut media = MediaIndex::default();
+    let page = history_page_from_response(response, &mut HashMap::default(), &mut media)?;
+    let [message] = page.messages.as_slice() else {
+        return Ok(None);
+    };
+    if page.raw_count != 1
+        || message.id != message_id
+        || message.chat_id != chat_id
+        || message.edit_revision().unwrap_or(message.date) != expected.message_revision
+        || !matches!(message.media_kind.as_deref(), Some("video" | "gif" | "video_note"))
+        || message.noforwards
+        || message.safe_to_retain != Some(true)
+        || message.media_preview_restricted != Some(false)
+    {
+        return Ok(None);
+    }
+    let Some(item) = media.get(&(chat_id, message_id)).filter(|item| {
+        matches!(&item.location, MediaLocation::Document { id, .. } if *id == expected.document_id)
+    }) else {
+        return Ok(None);
+    };
+    // When a stripped preview was embedded, the separately indexed display
+    // rendition can provide real pixels. Never fall back to the full document.
+    Ok([MediaDownloadKind::Display, MediaDownloadKind::Thumb]
+        .into_iter()
+        .filter_map(|kind| media_for_download(item, kind).ok())
+        .map(|candidate| candidate.location)
+        .find(|location| matches!(location, MediaLocation::Document { id, thumb_size, .. }
+            if *id == expected.document_id && crate::media_thumbs::is_getfile_thumb_size(thumb_size))))
+}
+
 // The transport location contains an access hash and file reference; do not derive Debug.
 #[derive(PartialEq)]
 pub struct EligiblePhoto {

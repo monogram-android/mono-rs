@@ -183,4 +183,30 @@ fn exact_note_receipts_require_unread_incoming_playable_media() {
     ] {
         assert!(rejected.unwrap().is_none());
     }
+
+    let mut video = note(false, false, false, false);
+    let Message::Message(message) = &mut video else { unreachable!() };
+    let Some(MessageMedia::MessageMediaDocument(media)) = message.media.as_deref_mut() else {
+        unreachable!()
+    };
+    let Some(Document::Document(document)) = media.document.as_deref_mut() else { unreachable!() };
+    document.mime_type = "video/mp4".into();
+    document.attributes = vector(vec![]);
+    document.thumbs = Some(vector(vec![Box::new(PhotoSize::PhotoSize(PhotoSizeConstructor {
+        type_: "m".into(),
+        w: 320,
+        h: 180,
+        size: 8192,
+    }))]));
+    let expected = DocumentPosterRevision { document_id: 777, message_revision: 100 };
+    let lookup = |message, expected| document_poster_from_response(page(vec![message]), 7, 37, expected).unwrap();
+    assert!(matches!(
+        lookup(video.clone(), expected),
+        Some(crate::media_location::MediaLocation::Document { id: 777, thumb_size, .. })
+            if thumb_size == "m"
+    ));
+    assert!(lookup(video.clone(), DocumentPosterRevision { message_revision: 99, ..expected }).is_none());
+    let Message::Message(message) = &mut video else { unreachable!() };
+    message.noforwards = Some(Box::new(True::True(TrueConstructor {})));
+    assert!(lookup(video, expected).is_none());
 }

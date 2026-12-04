@@ -36,6 +36,7 @@ mod cdn_transfer_tests;
 
 include!("media_lane.rs");
 
+mod document_poster;
 mod exact_photo;
 mod exact_tgs;
 mod peer_poster;
@@ -47,6 +48,8 @@ pub use exact_photo::{
     download_exact_photo_for_viewer, download_inline_photo,
 };
 pub use exact_tgs::download_exact_tgs;
+pub use document_poster::download_document_poster;
+pub use mono_proto_messages::dialogs::DocumentPosterRevision;
 pub use mono_proto_media::exact_transfer::{sha256_bytes, sha256_file, sha256_file_hex};
 pub use mono_proto_messages::dialogs::{MAX_TGS_BYTES, TgsRevision};
 pub use peer_poster::{download_peer_poster, peer_poster_is_current};

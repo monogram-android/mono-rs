@@ -512,18 +512,21 @@ fn push_table(table: &mono_proto::latest::api::PageBlockTableConstructor, out: &
             let formatted = cell.text.as_deref().map(rich_formatted).unwrap_or_default();
             cells.push((cell, formatted));
         }
-        if !cells.is_empty() {
-            grid.push(cells);
-        }
+        grid.push(cells);
     }
-    if grid.is_empty() {
+    if grid.iter().all(Vec::is_empty) {
         return;
     }
     let start = utf16_len(&out.text);
     let mut layout = Vec::with_capacity(grid.len());
     let mut offset = start;
-    for (index, row) in grid.iter().enumerate() {
-        if index > 0 {
+    for row in &grid {
+        // A row without its own cells may still be covered by a rowspan above.
+        if row.is_empty() {
+            layout.push(Vec::new());
+            continue;
+        }
+        if offset > start {
             out.text.push('\n');
             offset += 1;
         }
@@ -558,6 +561,7 @@ fn push_table(table: &mono_proto::latest::api::PageBlockTableConstructor, out: &
     // Keep the payload understood by older and Android clients alongside the cell layout.
     let legacy = grid
         .iter()
+        .filter(|row| !row.is_empty())
         .map(|row| {
             row.iter()
                 .map(|(_, cell)| escape_table_cell(&cell.text))

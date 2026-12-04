@@ -199,8 +199,10 @@ fn maps_remaining_official_page_blocks() {
                     valign_bottom: None,
                     text: Some(plain("😀 Status")),
                     colspan: Some(2),
-                    rowspan: None,
+                    rowspan: Some(2),
                 })])),
+            }), PageTableRow::PageTableRow(PageTableRowConstructor {
+                cells: Box::new(boxed_vector(Vec::<PageTableCell>::new())),
             })])),
         }),
         PageBlock::PageBlockDetails(mono_proto::latest::api::PageBlockDetailsConstructor {
@@ -265,6 +267,8 @@ fn maps_remaining_official_page_blocks() {
     assert_eq!(cell["offset"], 2);
     assert_eq!(cell["length"], 9);
     assert_eq!(cell["colspan"], 2);
+    assert_eq!(cell["rowspan"], 2);
+    assert!(layout["rows"][1].as_array().unwrap().is_empty());
     assert_eq!(cell["horizontal"], "right");
     assert_eq!(cell["header"], true);
 }

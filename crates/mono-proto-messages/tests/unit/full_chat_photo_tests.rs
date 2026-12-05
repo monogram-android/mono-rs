@@ -73,12 +73,12 @@ fn photo(video: bool) -> Photo {
             Box::new(Vector::Vector(VectorConstructor {
                 field_0: 1,
                 field_1: vec![Box::new(VideoSize::VideoSize(VideoSizeConstructor {
-                    flags: 0,
+                    flags: VideoSizeConstructor::VIDEO_START_TS_FLAG,
                     type_: "v".into(),
                     w: 640,
                     h: 640,
                     size: 456,
-                    video_start_ts: None,
+                    video_start_ts: Some(0.625),
                 }))],
             }))
         }),
@@ -103,6 +103,7 @@ fn full_user_avatar_indexes_still_rendition_alongside_video() {
     let key = index_user_avatar(&mut index, 7, &user, Some(&avatar), None).unwrap();
     assert_eq!(key, "avatar:7:9:video");
     let entry = index.get(&(7, 0)).unwrap();
+    assert_eq!(entry.video_start_ms, Some(625));
     assert!(matches!(&entry.location, MediaLocation::Photo { thumb_size, .. } if thumb_size == "v"));
     assert!(matches!(&entry.display_location, Some(MediaLocation::Photo { thumb_size, .. }) if thumb_size == "b"));
 }
@@ -129,6 +130,7 @@ fn full_channel_and_basic_chat_photos_replace_lightweight_and_keep_video_display
                     .unwrap();
             let indexed = &index[&(id, 0)];
             assert_eq!(key, indexed.cache_key);
+            assert_eq!(indexed.video_start_ms, video.then_some(625));
             assert!(matches!(
                 indexed.location,
                 MediaLocation::Photo {

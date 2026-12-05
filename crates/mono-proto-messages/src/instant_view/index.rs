@@ -197,6 +197,7 @@ pub fn index_one_map(
             sticker_set_access_hash: None,
             refresh_source: None,
             webpage_id: None,
+            video_start_ms: None,
             source_url: if page_url.is_empty() {
                 None
             } else {

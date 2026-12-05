@@ -68,4 +68,6 @@ pub struct MediaRef {
     pub refresh_source: Option<MediaRefreshSource>,
     #[serde(default)]
     pub webpage_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_start_ms: Option<i32>,
 }

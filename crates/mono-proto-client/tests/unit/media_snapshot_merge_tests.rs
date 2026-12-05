@@ -19,6 +19,7 @@ fn entry(value: u8) -> MediaRef {
         source_url: None,
         refresh_source: None,
         webpage_id: None,
+        video_start_ms: None,
     }
 }
 

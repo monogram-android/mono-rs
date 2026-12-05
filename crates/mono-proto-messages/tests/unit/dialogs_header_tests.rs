@@ -453,6 +453,7 @@ fn photo_slot(cache_key: &str) -> crate::media::MediaRef {
         source_url: None,
         refresh_source: None,
         webpage_id: None,
+        video_start_ms: None,
     }
 }
 

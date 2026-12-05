@@ -19,6 +19,30 @@ pub use crate::transfer_window::*;
 
 pub use crate::download_profile::*;
 
+thread_local! {
+    static BYTE_LIMIT: std::cell::Cell<i64> = const { std::cell::Cell::new(i64::MAX) };
+}
+
+pub const DOWNLOAD_BYTE_LIMIT: &str = "media exceeds download byte limit";
+
+pub fn with_download_byte_limit<T>(limit: i64, work: impl FnOnce() -> T) -> T {
+    struct Restore(i64);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BYTE_LIMIT.set(self.0);
+        }
+    }
+    let _restore = Restore(BYTE_LIMIT.replace(BYTE_LIMIT.get().min(limit)));
+    work()
+}
+
+pub fn check_download_byte_limit(end: i64) -> Result<(), MtprotoError> {
+    if end > BYTE_LIMIT.get() {
+        return Err(MtprotoError::Message(DOWNLOAD_BYTE_LIMIT.into()));
+    }
+    Ok(())
+}
+
 fn cdn_fields_for_seek(seek: i64) -> (u32, Option<Box<mono_proto::latest::api::True>>) {
     if seek == 0 {
         crate::media_cdn::getfile_cdn_fields()
@@ -237,6 +261,7 @@ pub fn download_media_range_with_fetch(
     if download_cancelled(cancellation_path) {
         return Err(MtprotoError::Message("cancelled".into()));
     }
+    check_download_byte_limit(media.file_size.unwrap_or(0))?;
     if let MediaLocation::Inline { bytes, .. } = &media.location {
         if let Some(parent) = dest_path.parent() {
             fs::create_dir_all(parent).map_err(|e| MtprotoError::Message(e.to_string()))?;
@@ -249,6 +274,7 @@ pub fn download_media_range_with_fetch(
         } else {
             bytes.as_slice()
         };
+        check_download_byte_limit(bytes.len() as i64)?;
         fs::write(dest_path, bytes).map_err(|e| MtprotoError::Message(e.to_string()))?;
         return Ok(dest_path.display().to_string());
     }
@@ -267,6 +293,7 @@ pub fn download_media_range_with_fetch(
         let range = offset.is_some();
         let mut offset = offset.unwrap_or(0);
         loop {
+            check_download_byte_limit(offset)?;
             if download_cancelled(cancellation_path) {
                 return Err(MtprotoError::Message("cancelled".into()));
             }
@@ -286,6 +313,7 @@ pub fn download_media_range_with_fetch(
                     if n > chunk as usize {
                         return Err(MtprotoError::Message("oversized media part".into()));
                     }
+                    check_download_byte_limit(offset.saturating_add(n as i64))?;
                     out.write_all(&file.bytes)
                         .map_err(|e| MtprotoError::Message(e.to_string()))?;
                     offset += n as i64;
@@ -1134,6 +1162,8 @@ pub fn download_media_range_batched_streaming_capped(
     if download_cancelled(cancellation_path) {
         return Err(MtprotoError::Message("cancelled".into()));
     }
+    let byte_limit = BYTE_LIMIT.get();
+    check_download_byte_limit(media.file_size.unwrap_or(0))?;
     if let MediaLocation::Inline { .. } = &media.location {
         return download_media_range_with_fetch(
             dc_id,
@@ -1165,6 +1195,7 @@ pub fn download_media_range_batched_streaming_capped(
         let mut file_len = fs::metadata(dest_path)
             .map(|meta| meta.len() as i64)
             .unwrap_or(0);
+        check_download_byte_limit(file_len)?;
         let identity = location_identity(&media.location, media.file_size.unwrap_or(0), dc_id);
         let mut loaded_ranges = if stream { None } else { load_ranges(dest_path) };
         if !stream && let Some(identity) = identity.clone() {
@@ -1309,6 +1340,9 @@ pub fn download_media_range_batched_streaming_capped(
                     }
                 }
                 offsets = dedup_offsets(&offsets, i64::from(chunk.max(1)));
+                // Keep one EOF probe at the limit when the size is unknown.
+                check_download_byte_limit(next)?;
+                offsets.retain(|offset| *offset <= byte_limit);
                 if let Some(identity) = identity.clone() {
                     offsets = claim_offsets(identity.file_id, &offsets);
                 }
@@ -1342,6 +1376,7 @@ pub fn download_media_range_batched_streaming_capped(
                 let mut next_to_request = next + (batch as i64) * i64::from(chunk);
                 let mut refills_used = 0usize;
                 let responses = {
+                    let mut limit_exceeded = false;
                     let mut chunk_cb = |index: usize,
                                         res: Result<UploadFile, MtprotoError>|
                      -> Option<UploadGetFileRequest> {
@@ -1355,6 +1390,11 @@ pub fn download_media_range_batched_streaming_capped(
                         let mut hit_short = false;
                         if let Ok(UploadFile::UploadFile(file)) = &res {
                             let bytes = &file.bytes;
+                            if part_offset.saturating_add(bytes.len() as i64) > byte_limit {
+                                limit_exceeded = true;
+                                stop_refill = true;
+                                return None;
+                            }
                             if !bytes.is_empty() && bytes.len() <= chunk as usize {
                                 use std::io::{Seek, SeekFrom, Write};
                                 if out
@@ -1422,6 +1462,9 @@ pub fn download_media_range_batched_streaming_capped(
                         while counted_offsets.contains(&next_to_request) {
                             next_to_request += i64::from(chunk);
                         }
+                        if next_to_request > byte_limit {
+                            return None;
+                        }
                         refills_used += 1;
                         let off = next_to_request;
                         next_to_request += i64::from(chunk);
@@ -1436,7 +1479,11 @@ pub fn download_media_range_batched_streaming_capped(
                             limit: chunk,
                         })
                     };
-                    match fetch_batch(first_batch, requests, &mut chunk_cb) {
+                    let fetched = fetch_batch(first_batch, requests, &mut chunk_cb);
+                    if limit_exceeded {
+                        return Err(MtprotoError::Message(DOWNLOAD_BYTE_LIMIT.into()));
+                    }
+                    match fetched {
                         Err(err)
                             if !retried_limit
                                 && is_limit_invalid(&err)
@@ -1503,6 +1550,7 @@ pub fn download_media_range_batched_streaming_capped(
                             if bytes.len() > chunk as usize {
                                 return Err(MtprotoError::Message("oversized media part".into()));
                             }
+                            check_download_byte_limit(part_offset.saturating_add(bytes.len() as i64))?;
                             if bytes.is_empty() {
                                 last_part = true;
                                 break;
@@ -1519,6 +1567,10 @@ pub fn download_media_range_batched_streaming_capped(
                             out.write_all(&bytes)
                                 .map_err(|e| MtprotoError::Message(e.to_string()))?;
                             written_end = written_end.max(part_offset + bytes.len() as i64);
+                            if let Some(ranges) = missing.as_mut() {
+                                ranges.cover(part_offset, part_offset + bytes.len() as i64);
+                                store_ranges(dest_path, ranges);
+                            }
                             if counted_offsets.insert(part_offset) {
                                 downloaded_bytes += bytes.len() as i64;
                                 notify_progress(&target_str, downloaded_bytes, 0);

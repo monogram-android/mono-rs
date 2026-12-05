@@ -65,6 +65,23 @@ fn verified_cdn_transfer_stages_then_publishes_through_session_guard() {
     let client = get_client(handle).unwrap();
     let session = client.data.lock().home_session_id;
     let staged = media::StagedDownload::new(&fixture.dest).unwrap();
+    let result = mono_proto_media::download::with_download_byte_limit(1, || {
+        cdn_or_origin(
+            || receive_cdn_parts(
+                &fixture.job,
+                &fixture.dest,
+                &staged,
+                |_| Ok(Ok(fixture.encrypted.clone())),
+                |_| panic!("unexpected reupload"),
+            ),
+            || panic!("byte-limit rejection must not retry against the origin"),
+        )
+    });
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        mono_proto_media::download::DOWNLOAD_BYTE_LIMIT,
+    );
+    assert_eq!(std::fs::metadata(staged.path()).unwrap().len(), 0);
     receive_cdn_parts(
         &fixture.job,
         &fixture.dest,

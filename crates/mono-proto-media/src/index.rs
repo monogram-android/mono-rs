@@ -169,7 +169,7 @@ pub fn media_ref_from_photo(photo: &Photo, cache_key: String) -> Option<MediaRef
                 format!("{cache_key}:video")
             };
             return Some(MediaRef {
-                file_size: None,
+                file_size: Some(i64::from(video.size)).filter(|size| *size > 0),
                 kind: "video_avatar".into(),
                 cache_key,
                 location: MediaLocation::Photo {

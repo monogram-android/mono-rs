@@ -1,6 +1,60 @@
 use super::*;
 
 #[test]
+fn bounded_transfer_accepts_exact_eof_and_rejects_excess_before_writing() {
+    use mono_proto::latest::api::{StorageFileType, StorageFileMp4Constructor, UploadFileConstructor};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cap = i64::from(DEFAULT_CHUNK);
+    let mut media = crate::media_index::media_ref_peer_photo(
+        crate::peers::PeerKind::User,
+        7, 1, 9, 1, "avatar:7:9".into(), true, None,
+    );
+    for (case, declared, actual, callback) in [
+        ("exact", None, cap, true),
+        ("callback", None, cap + 1, true),
+        ("response", None, cap + 1, false),
+        ("metadata", Some(cap + 1), cap + 1, false),
+    ] {
+        media.file_size = declared;
+        let dest = dir.path().join(case);
+        let mut offsets = Vec::new();
+        let result = with_download_byte_limit(cap, || {
+            download_media_range_batched_streaming(
+                1, &media, &dest, &dest, None, 1,
+                |_, requests, on_chunk| {
+                    Ok(requests.into_iter().enumerate().map(|(index, request)| {
+                        assert!(request.offset <= cap);
+                        offsets.push(request.offset);
+                        let len = (actual - request.offset).clamp(0, i64::from(request.limit));
+                        let part = UploadFile::UploadFile(UploadFileConstructor {
+                            type_: Box::new(StorageFileType::StorageFileMp4(StorageFileMp4Constructor {})),
+                            mtime: 0,
+                            bytes: vec![0; len as usize],
+                        });
+                        if callback {
+                            on_chunk(index, Ok(part.clone()));
+                            assert!(fs::metadata(&dest).unwrap().len() <= cap as u64);
+                        }
+                        Ok(part)
+                    }).collect())
+                },
+            )
+        });
+        if actual == cap {
+            assert!(result.is_ok(), "{result:?}");
+            assert_eq!(fs::metadata(&dest).unwrap().len(), cap as u64);
+        } else {
+            assert!(result.unwrap_err().to_string().contains(DOWNLOAD_BYTE_LIMIT));
+            assert!(!dest.exists());
+        }
+        if declared.is_some() {
+            assert!(offsets.is_empty());
+        }
+    }
+}
+
+#[test]
 fn stale_staging_preserves_existing_destination_and_removes_partial_bytes() {
     let dest = std::env::temp_dir().join(format!("mono-proto-staging-{}", std::process::id()));
     fs::write(&dest, b"previous").unwrap();

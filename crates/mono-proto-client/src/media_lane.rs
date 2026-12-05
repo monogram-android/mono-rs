@@ -570,6 +570,12 @@ fn cdn_or_origin<T>(
 ) -> Result<T, MtprotoError> {
     match cdn() {
         Ok(result) => Ok(result),
+        Err(error)
+            if matches!(&error, MtprotoError::Message(text)
+                if text == mono_proto_media::download::DOWNLOAD_BYTE_LIMIT) =>
+        {
+            Err(error)
+        }
         Err(_) => media::with_cdn_supported(false, origin),
     }
 }
@@ -618,6 +624,9 @@ fn receive_cdn_parts(
         {
             return Err(MtprotoError::Message("CDN hash verification failed".into()));
         }
+        mono_proto_media::download::check_download_byte_limit(
+            offset.saturating_add(part.len() as i64),
+        )?;
         out.seek(SeekFrom::Start(offset as u64))
             .map_err(|e| MtprotoError::Message(e.to_string()))?;
         out.write_all(&part)

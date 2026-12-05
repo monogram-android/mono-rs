@@ -67,6 +67,7 @@ pub fn fixture() -> (HashMap<i64, CachedPeer>, Index, usize) {
                 refresh_source: None,
                 webpage_id: None,
                 video_start_ms: None,
+                avatar_video_preview: None,
             },
         );
         if n % 4 == 0 {

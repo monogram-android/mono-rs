@@ -652,7 +652,9 @@ pub fn download_message_media_range_checked(
         {
             media::DownloadProfile::Background
         }
-        media::MediaDownloadKind::Full => media::DownloadProfile::User,
+        media::MediaDownloadKind::Full | media::MediaDownloadKind::AvatarPreview => {
+            media::DownloadProfile::User
+        }
     };
     let _window = media::bind_download_profile(profile);
     let cached = {
@@ -768,7 +770,7 @@ pub fn download_message_media_range_checked(
                 key.strip_prefix("avatar:")
                     .and_then(|_| key.strip_suffix(":small"))
             }),
-            media::MediaDownloadKind::Full => None,
+            media::MediaDownloadKind::Full | media::MediaDownloadKind::AvatarPreview => None,
         };
         base != Some(media.cache_key.as_str())
     }) {

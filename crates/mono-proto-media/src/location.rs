@@ -385,6 +385,7 @@ pub fn remember_thumb_location(media: &mut MediaRef, loc: MediaLocation) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediaDownloadKind {
     Full,
+    AvatarPreview,
     Thumb,
     Display,
 }
@@ -397,6 +398,20 @@ pub fn media_for_download(
 ) -> Result<MediaRef, MtprotoError> {
     match kind {
         MediaDownloadKind::Full => Ok(media.clone()),
+        MediaDownloadKind::AvatarPreview => {
+            if media.kind == "video_avatar"
+                && let Some(preview) = &media.avatar_video_preview
+                && matches!(&media.location, MediaLocation::Photo { .. })
+                && let Some(location) = with_thumb_size(&media.location, "p")
+            {
+                let mut copy = media.clone();
+                copy.location = location;
+                copy.file_size = Some(preview.file_size);
+                copy.video_start_ms = preview.start_ms.or(media.video_start_ms);
+                return Ok(copy);
+            }
+            Err(MtprotoError::Message("no avatar video preview".into()))
+        }
         MediaDownloadKind::Display => {
             if let Some(loc) = &media.display_location
                 && location_is_getfile_thumb(loc)

@@ -43,6 +43,12 @@ pub enum MediaRefreshSource {
     CustomEmoji,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AvatarVideoPreview {
+    pub file_size: i64,
+    pub start_ms: Option<i32>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MediaRef {
     #[serde(default)]
@@ -70,4 +76,6 @@ pub struct MediaRef {
     pub webpage_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_start_ms: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_video_preview: Option<AvatarVideoPreview>,
 }

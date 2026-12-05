@@ -92,6 +92,16 @@ fn full_user_avatar_indexes_still_rendition_alongside_video() {
     let user = User::UserEmpty(UserEmptyConstructor { id: 7 });
     let mut avatar = photo(true);
     let Photo::Photo(full) = &mut avatar else { unreachable!() };
+    let Vector::Vector(videos) = full.video_sizes.as_mut().unwrap().as_mut();
+    videos.field_1.insert(0, Box::new(VideoSize::VideoSize(VideoSizeConstructor {
+        flags: VideoSizeConstructor::VIDEO_START_TS_FLAG,
+        type_: "p".into(),
+        w: 160,
+        h: 160,
+        size: 100,
+        video_start_ts: Some(0.25),
+    })));
+    videos.field_0 += 1;
     let Vector::Vector(sizes) = full.sizes.as_mut();
     sizes.field_1.push(Box::new(PhotoSize::PhotoSize(PhotoSizeConstructor {
         type_: "b".into(),
@@ -106,6 +116,12 @@ fn full_user_avatar_indexes_still_rendition_alongside_video() {
     assert_eq!(entry.video_start_ms, Some(625));
     assert!(matches!(&entry.location, MediaLocation::Photo { thumb_size, .. } if thumb_size == "v"));
     assert!(matches!(&entry.display_location, Some(MediaLocation::Photo { thumb_size, .. }) if thumb_size == "b"));
+    let preview = media::media_for_download(entry, media::MediaDownloadKind::AvatarPreview).unwrap();
+    assert!(matches!(&preview.location, MediaLocation::Photo { thumb_size, .. } if thumb_size == "p"));
+    assert_eq!(preview.cache_key, key);
+    assert_eq!(preview.file_size, Some(100));
+    assert_eq!(preview.video_start_ms, Some(250));
+    assert_eq!(entry.file_size, Some(456));
 }
 
 #[test]

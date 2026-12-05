@@ -196,7 +196,7 @@ pub fn next_getfile_thumb_sizes(current: &str) -> &'static [&'static str] {
     }
 }
 
-/// Profile video sizes. `u` is the main MPEG4 avatar; `v` is the smaller one.
+/// Legacy full-avatar fallbacks. Compact avatar previews use the indexed `p` size.
 pub fn next_video_avatar_sizes(current: &str) -> &'static [&'static str] {
     match current {
         "u" => &["v"],

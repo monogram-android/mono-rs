@@ -94,6 +94,7 @@ pub fn fixture(count: usize) -> ClientSession {
                 refresh_source: None,
                 webpage_id: None,
                 video_start_ms: None,
+                avatar_video_preview: None,
             },
         );
     }

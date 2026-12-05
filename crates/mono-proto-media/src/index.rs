@@ -3,13 +3,14 @@ pub const INSTANT_VIEW_MEDIA_MSG: i32 = -1;
 use mono_proto::latest::api::{
     Document, DocumentAttribute, InputStickerSet, Message, MessageMedia,
     MessagesGetCustomEmojiDocumentsRequest, PageBlock, Photo, PhotoSize, RichMessage, Vector,
-    VectorConstructor, VideoSize, WebPage,
+    VectorConstructor, VideoSize, VideoSizeConstructor, WebPage,
 };
 use mono_proto_session::Snapshot;
 
 use crate::MtprotoError;
 use crate::api_invoke;
 use crate::media_location::{MediaIndex, MediaLocation, MediaRef};
+use crate::media_types::AvatarVideoPreview;
 use crate::media_page::photo_id_of;
 use crate::media_structured::{
     contact_to_json, dice_to_json, game_to_json, geo_live_to_json, geo_to_json,
@@ -158,10 +159,24 @@ pub fn media_ref_from_photo(photo: &Photo, cache_key: String) -> Option<MediaRef
         return None;
     };
     if let Some(videos) = photo.video_sizes.as_ref() {
-        let picked = vector_boxed_items(videos).find_map(|size| match size {
-            VideoSize::VideoSize(v) => Some(v),
-            _ => None,
-        });
+        let renditions = || {
+            vector_boxed_items(videos).filter_map(|size| match size {
+                VideoSize::VideoSize(v) if v.w > 0 && v.h > 0 => Some(v),
+                _ => None,
+            })
+        };
+        let picked = renditions()
+            .filter_map(|video| {
+                let priority = match video.type_.as_str() {
+                    "u" => 2,
+                    "v" => 1,
+                    "p" => 0,
+                    _ => return None,
+                };
+                Some((priority, i64::from(video.w) * i64::from(video.h), video))
+            })
+            .max_by_key(|(priority, area, _)| (*priority, *area))
+            .map(|(_, _, video)| video);
         if let Some(video) = picked {
             let cache_key = if cache_key.ends_with(":video") {
                 cache_key
@@ -188,10 +203,14 @@ pub fn media_ref_from_photo(photo: &Photo, cache_key: String) -> Option<MediaRef
                 source_url: None,
                 refresh_source: None,
                 webpage_id: None,
-                video_start_ms: video
-                    .video_start_ts
-                    .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
-                    .map(|seconds| (seconds * 1000.0).floor() as i32),
+                video_start_ms: video_start_ms(video),
+                avatar_video_preview: renditions()
+                    .filter(|preview| video.type_ != "p" && preview.type_ == "p" && preview.size > 0)
+                    .min_by_key(|preview| preview.size)
+                    .map(|preview| AvatarVideoPreview {
+                        file_size: i64::from(preview.size),
+                        start_ms: video_start_ms(preview),
+                    }),
             });
         }
     }
@@ -226,7 +245,15 @@ pub fn media_ref_from_photo(photo: &Photo, cache_key: String) -> Option<MediaRef
         refresh_source: None,
         webpage_id: None,
         video_start_ms: None,
+        avatar_video_preview: None,
     })
+}
+
+fn video_start_ms(video: &VideoSizeConstructor) -> Option<i32> {
+    video
+        .video_start_ts
+        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+        .map(|seconds| (seconds * 1000.0).floor() as i32)
 }
 
 /// Still-image photo for inline galleries: skip `video_sizes` (those are `u`/`v`
@@ -262,6 +289,7 @@ pub fn media_ref_from_photo_with_thumbs(photo: &Photo, cache_key: String) -> Opt
         refresh_source: None,
         webpage_id: None,
         video_start_ms: None,
+        avatar_video_preview: None,
     })
 }
 
@@ -558,6 +586,7 @@ pub fn media_ref_peer_photo(
         refresh_source: None,
         webpage_id: None,
         video_start_ms: None,
+        avatar_video_preview: None,
         location: MediaLocation::PeerPhoto {
             peer_kind,
             peer_id,
@@ -683,6 +712,7 @@ pub fn webpage_content(webpage: &WebPage) -> Option<(MediaRef, MediaMetrics)> {
             refresh_source: None,
             webpage_id: Some(page.id),
             video_start_ms: None,
+            avatar_video_preview: None,
         },
         metrics,
     ))
@@ -719,6 +749,7 @@ fn webpage_owner(id: i64) -> MediaRef {
         refresh_source: None,
         webpage_id: Some(id),
         video_start_ms: None,
+        avatar_video_preview: None,
     }
 }
 
@@ -804,6 +835,7 @@ pub fn extract_from_media(media: &MessageMedia) -> Option<(MediaRef, MediaMetric
                     refresh_source: None,
                     webpage_id: None,
                     video_start_ms: None,
+                    avatar_video_preview: None,
                 },
                 metrics,
             ))
@@ -883,6 +915,7 @@ pub fn extract_from_media(media: &MessageMedia) -> Option<(MediaRef, MediaMetric
                     refresh_source: None,
                     webpage_id: None,
                     video_start_ms: None,
+                    avatar_video_preview: None,
                 },
                 metrics,
             ))
@@ -1194,6 +1227,7 @@ pub fn media_ref_from_document(doc: &mono_proto::latest::api::DocumentConstructo
         refresh_source: None,
         webpage_id: None,
         video_start_ms: None,
+        avatar_video_preview: None,
     };
     attach_document_thumbs(doc, &mut media);
     media

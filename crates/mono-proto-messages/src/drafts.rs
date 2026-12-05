@@ -1,5 +1,8 @@
 use crate::peers::{peer_chat_id, vector_boxed_items};
-use crate::{MtprotoError, event_types::CloudDraft};
+use crate::{
+    MtprotoError,
+    event_types::{CloudDraft, CloudRichDraft},
+};
 use mono_proto::latest::api::*;
 
 pub fn empty_cloud_draft(chat_id: i64, thread_id: i32) -> CloudDraft {
@@ -12,6 +15,7 @@ pub fn empty_cloud_draft(chat_id: i64, thread_id: i32) -> CloudDraft {
         date: 0,
         no_webpage: false,
         has_unsupported_content: false,
+        rich_message: None,
     }
 }
 
@@ -61,10 +65,22 @@ pub(crate) fn draft_from_wire(
         date: envelope_date,
         no_webpage: false,
         has_unsupported_content: saved_subdialog,
+        rich_message: None,
     };
     match draft {
         DraftMessage::DraftMessageEmpty(draft) => result.date = draft.date.unwrap_or(envelope_date),
         DraftMessage::DraftMessage(draft) => {
+            if let Some(RichMessage::RichMessage(body)) = draft.rich_message.as_deref() {
+                match crate::rpc::encode_boxed_bytes(body) {
+                    Ok(tl) => {
+                        result.rich_message = Some(Box::new(CloudRichDraft {
+                            layer: mono_proto::LATEST_API_LAYER,
+                            tl,
+                        }));
+                    }
+                    Err(err) => eprintln!("mono-proto.drafts could not retain rich draft: {err}"),
+                }
+            }
             result.text = draft.message.clone();
             result.date = draft.date;
             result.no_webpage = draft.no_webpage.is_some();
@@ -119,7 +135,7 @@ pub fn save_request(
     draft: &CloudDraft,
     peers: &crate::HashMap<i64, crate::peers::CachedPeer>,
 ) -> Result<MessagesSaveDraftRequest, MtprotoError> {
-    if draft.has_unsupported_content {
+    if !draft.is_text_composer_compatible() {
         return Err(MtprotoError::Message(
             "this draft contains content that cannot be changed by the text composer".into(),
         ));

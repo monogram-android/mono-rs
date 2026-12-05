@@ -7,7 +7,7 @@ use mono_proto::latest::api::*;
 use mono_proto_types::MtprotoError;
 use mono_proto_types::peers::{input_peer_from_cached, require_usable_peer};
 
-pub use mono_proto_types::event_types::CloudDraft;
+pub use mono_proto_types::event_types::{CloudDraft, CloudRichDraft};
 
 pub fn get_cloud_drafts(handle: u64) -> Result<Vec<CloudDraft>, MtprotoError> {
     with_client_mut(handle, |state| {
@@ -24,7 +24,7 @@ pub fn get_cloud_drafts(handle: u64) -> Result<Vec<CloudDraft>, MtprotoError> {
 }
 
 pub fn save_cloud_draft(handle: u64, draft: CloudDraft) -> Result<(), MtprotoError> {
-    if draft.has_unsupported_content {
+    if !draft.is_text_composer_compatible() {
         return Err(MtprotoError::Message(
             "this draft contains content that cannot be changed by the text composer".into(),
         ));

@@ -180,6 +180,7 @@ fn unsupported_draft_is_rejected_before_client_lookup() {
         date: 0,
         no_webpage: false,
         has_unsupported_content: true,
+        rich_message: None,
     };
     assert!(
         save_cloud_draft(0, draft)
@@ -327,6 +328,7 @@ fn synthetic_transport_fetches_saves_and_clears_root_and_topic_drafts() {
             date: 0,
             no_webpage: false,
             has_unsupported_content: false,
+            rich_message: None,
         },
     )
     .unwrap();
@@ -343,6 +345,7 @@ fn synthetic_transport_fetches_saves_and_clears_root_and_topic_drafts() {
             date: 0,
             no_webpage: false,
             has_unsupported_content: false,
+            rich_message: None,
         },
     )
     .unwrap_err();

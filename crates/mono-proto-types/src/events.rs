@@ -28,6 +28,21 @@ pub struct CloudDraft {
     pub date: i32,
     pub no_webpage: bool,
     pub has_unsupported_content: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rich_message: Option<Box<CloudRichDraft>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CloudRichDraft {
+    /// API layer that encoded this boxed Telegram RichMessage document.
+    pub layer: u32,
+    pub tl: Vec<u8>,
+}
+
+impl CloudDraft {
+    pub fn is_text_composer_compatible(&self) -> bool {
+        !self.has_unsupported_content && self.rich_message.is_none()
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

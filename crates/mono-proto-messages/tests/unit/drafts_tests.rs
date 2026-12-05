@@ -11,6 +11,7 @@ fn local(thread_id: i32) -> CloudDraft {
         date: 10,
         no_webpage: true,
         has_unsupported_content: false,
+        rich_message: None,
     }
 }
 
@@ -148,6 +149,34 @@ fn decoded_formatting_round_trips_and_lossy_entities_are_protected() {
     assert_eq!(result.reply_to_message_id, 42);
     assert_eq!(result.date, 123);
     assert!(!result.has_unsupported_content);
+    let document = RichMessage::RichMessage(RichMessageConstructor {
+        flags: 0,
+        rtl: None,
+        part: None,
+        blocks: Box::new(Vector::Vector(VectorConstructor {
+            field_0: 1,
+            field_1: vec![Box::new(PageBlock::PageBlockParagraph(
+                PageBlockParagraphConstructor {
+                    text: Box::new(RichText::TextPlain(TextPlainConstructor {
+                        text: "Rich draft paragraph".into(),
+                    })),
+                },
+            ))],
+        })),
+        photos: Box::new(Vector::Vector(VectorConstructor { field_0: 0, field_1: vec![] })),
+        documents: Box::new(Vector::Vector(VectorConstructor { field_0: 0, field_1: vec![] })),
+    });
+    let mut rich = remote.clone();
+    rich.flags |= DraftMessageConstructor::RICH_MESSAGE_FLAG;
+    rich.rich_message = Some(Box::new(document.clone()));
+    let draft = draft_from_update(&update(DraftMessage::DraftMessage(rich)), 0);
+    assert!(!draft.is_text_composer_compatible());
+    let payload = draft.rich_message.unwrap();
+    assert_eq!(payload.layer, mono_proto::LATEST_API_LAYER);
+    let mut decoder = Decoder::new(&payload.tl, Limits::default()).unwrap();
+    assert_eq!(RichMessage::decode(&mut decoder).unwrap(), document);
+    decoder.finish().unwrap();
+
     remote.entities = Some(Box::new(Vector::Vector(VectorConstructor {
         field_0: 1,
         field_1: vec![Box::new(MessageEntity::MessageEntityMentionName(

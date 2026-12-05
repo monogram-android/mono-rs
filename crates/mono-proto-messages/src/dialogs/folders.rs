@@ -5,11 +5,11 @@
 use crate::HashMap;
 
 use mono_proto::latest::api::{
-    Bool, DialogFilter, DialogFilterConstructor, InputDialogPeer, InputDialogPeerConstructor,
-    InputPeer, InputPeerSelfConstructor, MessagesDialogFilters, MessagesGetDialogFiltersRequest,
-    MessagesGetPeerDialogsRequest, MessagesPeerDialogs, MessagesUpdateDialogFilterRequest,
-    MessagesUpdateDialogFiltersOrderRequest, TextWithEntities, TextWithEntitiesConstructor, True,
-    TrueConstructor, Vector, VectorConstructor,
+    Bool, DialogFilter, DialogFilterChatlistConstructor, DialogFilterConstructor, InputDialogPeer,
+    InputDialogPeerConstructor, InputPeer, InputPeerSelfConstructor, MessagesDialogFilters,
+    MessagesGetDialogFiltersRequest, MessagesGetPeerDialogsRequest, MessagesPeerDialogs,
+    MessagesUpdateDialogFilterRequest, MessagesUpdateDialogFiltersOrderRequest, TextWithEntities,
+    TextWithEntitiesConstructor, True, TrueConstructor, Vector, VectorConstructor,
 };
 use mono_proto_session::Snapshot;
 
@@ -110,6 +110,7 @@ pub fn get_folders_for_user(
                 let exclude_chat_ids = ids(&f.exclude_peers);
                 out.push(FolderDto {
                     id: f.id,
+                    shared: false,
                     title: folder_title(&f.title),
                     chat_ids: merge_folder_chat_ids(&pinned_chat_ids, &include),
                     exclude_chat_ids,
@@ -128,6 +129,7 @@ pub fn get_folders_for_user(
             DialogFilter::DialogFilterDefault(_) => {
                 out.push(FolderDto {
                     id: 0,
+                    shared: false,
                     title: "All chats".into(),
                     chat_ids: Vec::new(),
                     exclude_chat_ids: Vec::new(),
@@ -148,6 +150,7 @@ pub fn get_folders_for_user(
                 let include = ids(&f.include_peers);
                 out.push(FolderDto {
                     id: f.id,
+                    shared: true,
                     title: folder_title(&f.title),
                     chat_ids: merge_folder_chat_ids(&pinned_chat_ids, &include),
                     exclude_chat_ids: Vec::new(),
@@ -355,19 +358,8 @@ pub fn update_folder(
         .collect();
     let filters = load_filters(snapshot, api_id)?;
     let inputs = filter_inputs(&filters, self_id);
-    let filter = DialogFilter::DialogFilter(DialogFilterConstructor {
-        flags,
-        contacts: folder_flag(folder.include_contacts),
-        non_contacts: folder_flag(folder.include_non_contacts),
-        groups: folder_flag(folder.include_groups),
-        broadcasts: folder_flag(folder.include_channels),
-        bots: folder_flag(folder.include_bots),
-        exclude_muted: folder_flag(folder.exclude_muted),
-        exclude_read: folder_flag(folder.exclude_read),
-        exclude_archived: folder_flag(folder.exclude_archived),
-        title_noanimate: None,
-        id: folder.id,
-        title: Box::new(TextWithEntities::TextWithEntities(
+    let title = || {
+        Box::new(TextWithEntities::TextWithEntities(
             TextWithEntitiesConstructor {
                 text: title.to_string(),
                 entities: Box::new(Vector::Vector(VectorConstructor {
@@ -375,23 +367,71 @@ pub fn update_folder(
                     field_1: Vec::new(),
                 })),
             },
-        )),
-        emoticon: (!emoticon.is_empty()).then(|| emoticon.to_string()),
-        color: None,
-        pinned_peers: Box::new(folder_input_peers(
-            peers,
-            &inputs,
-            self_id,
-            &folder.pinned_chat_ids,
-        )?),
-        include_peers: Box::new(folder_input_peers(peers, &inputs, self_id, &include_ids)?),
-        exclude_peers: Box::new(folder_input_peers(
-            peers,
-            &inputs,
-            self_id,
-            &folder.exclude_chat_ids,
-        )?),
+        ))
+    };
+    let existing = vector_boxed_items(&filters).find_map(|filter| match filter {
+        DialogFilter::DialogFilterChatlist(shared) if shared.id == folder.id => Some(shared),
+        _ => None,
     });
+    let pinned = Box::new(folder_input_peers(
+        peers,
+        &inputs,
+        self_id,
+        &folder.pinned_chat_ids,
+    )?);
+    let included = Box::new(folder_input_peers(peers, &inputs, self_id, &include_ids)?);
+    let emoticon = (!emoticon.is_empty()).then(|| emoticon.to_owned());
+    let filter = if let Some(existing) = existing {
+        if flags & !DialogFilterConstructor::EMOTICON_FLAG != 0
+            || !folder.exclude_chat_ids.is_empty()
+        {
+            return Err(MtprotoError::Message(
+                "shared folders only support specific chats".into(),
+            ));
+        }
+        if folder.chat_ids.is_empty() && folder.pinned_chat_ids.is_empty() {
+            return Err(MtprotoError::Message(
+                "shared folder needs at least one chat".into(),
+            ));
+        }
+        let replacement_title = (folder_title(&existing.title) != folder.title.trim()).then(title);
+        DialogFilter::DialogFilterChatlist(edit_shared_filter(
+            existing.clone(),
+            replacement_title,
+            emoticon,
+            pinned,
+            included,
+        ))
+    } else if folder.shared {
+        return Err(MtprotoError::Message(
+            "shared folder is no longer available".into(),
+        ));
+    } else {
+        DialogFilter::DialogFilter(DialogFilterConstructor {
+            flags,
+            contacts: folder_flag(folder.include_contacts),
+            non_contacts: folder_flag(folder.include_non_contacts),
+            groups: folder_flag(folder.include_groups),
+            broadcasts: folder_flag(folder.include_channels),
+            bots: folder_flag(folder.include_bots),
+            exclude_muted: folder_flag(folder.exclude_muted),
+            exclude_read: folder_flag(folder.exclude_read),
+            exclude_archived: folder_flag(folder.exclude_archived),
+            title_noanimate: None,
+            id: folder.id,
+            title: title(),
+            emoticon,
+            color: None,
+            pinned_peers: pinned,
+            include_peers: included,
+            exclude_peers: Box::new(folder_input_peers(
+                peers,
+                &inputs,
+                self_id,
+                &folder.exclude_chat_ids,
+            )?),
+        })
+    };
     let result: Bool = api_invoke::invoke_api(
         snapshot,
         api_id,
@@ -403,6 +443,33 @@ pub fn update_folder(
     )?;
     require_folder_confirmation(result)
 }
+
+fn edit_shared_filter(
+    mut filter: DialogFilterChatlistConstructor,
+    title: Option<Box<TextWithEntities>>,
+    emoticon: Option<String>,
+    pinned: Box<Vector<Box<InputPeer>>>,
+    included: Box<Vector<Box<InputPeer>>>,
+) -> DialogFilterChatlistConstructor {
+    // The invite flag describes server state. Telegram Desktop omits it on updates.
+    filter.flags &= !(DialogFilterChatlistConstructor::HAS_MY_INVITES_FLAG
+        | DialogFilterChatlistConstructor::EMOTICON_FLAG);
+    filter.has_my_invites = None;
+    if emoticon.is_some() {
+        filter.flags |= DialogFilterChatlistConstructor::EMOTICON_FLAG;
+    }
+    if let Some(title) = title {
+        filter.title = title;
+    }
+    filter.emoticon = emoticon;
+    filter.pinned_peers = pinned;
+    filter.include_peers = included;
+    filter
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/dialogs_folders_tests.rs"]
+mod tests;
 
 pub fn delete_folder(snapshot: &mut Snapshot, api_id: i32, id: i32) -> Result<(), MtprotoError> {
     if id <= 1 {

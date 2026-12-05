@@ -28,6 +28,7 @@ pub struct PinnedDialogsDto {
 #[derive(Debug, Clone)]
 pub struct FolderDto {
     pub id: i32,
+    pub shared: bool,
     pub title: String,
     pub chat_ids: Vec<i64>,
     pub exclude_chat_ids: Vec<i64>,

@@ -316,6 +316,8 @@ fn search_with_scope(
     filter: MessagesFilter,
 ) -> Result<(Vec<MessageDto>, i32), MtprotoError> {
     let cached = peers::require_usable_peer(peers, chat_id)?;
+    let shared_media = topic_id == 0 && query.is_empty()
+        && matches!(filter, MessagesFilter::InputMessagesFilterPhotoVideo(_) | MessagesFilter::InputMessagesFilterGif(_));
     let request = search_request(
         input_peer_from_cached(cached),
         topic_id,
@@ -327,8 +329,11 @@ fn search_with_scope(
     );
     let response: mono_proto::latest::api::MessagesMessages =
         api_invoke::invoke_api(snapshot, api_id, request)?;
-    let (dtos, _, total_count) =
-        crate::dialogs::dtos_from_messages_page(response, peers, media_index)?;
+    let (dtos, _, total_count) = if shared_media {
+        crate::dialogs::map_shared_media_page(response, peers, media_index, chat_id)?
+    } else {
+        crate::dialogs::dtos_from_messages_page(response, peers, media_index)?
+    };
     Ok((dtos, total_count))
 }
 

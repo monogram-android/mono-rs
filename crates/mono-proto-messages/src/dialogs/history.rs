@@ -103,7 +103,9 @@ pub(super) fn history_page_from_response(
         next_offset_id = Some(next_offset_id.map_or(id, |oldest| oldest.min(id)));
     }
     Ok(HistoryPageDto {
-        messages: super::message_map::map_page(response, peers, media_index, true)?.0,
+        messages: super::message_map::map_page(
+            response, peers, media_index, super::PageEvidence::History,
+        )?.0,
         raw_count,
         next_offset_id,
     })

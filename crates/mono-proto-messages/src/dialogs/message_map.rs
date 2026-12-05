@@ -535,14 +535,29 @@ pub fn dtos_from_messages_page(
     peers: &mut HashMap<i64, CachedPeer>,
     media_index: &mut MediaIndex,
 ) -> Result<(Vec<MessageDto>, i32, i32), MtprotoError> {
-    map_page(response, peers, media_index, false)
+    map_page(response, peers, media_index, PageEvidence::Search)
+}
+
+pub(crate) fn map_shared_media_page(
+    response: MessagesMessages,
+    peers: &mut HashMap<i64, CachedPeer>,
+    media_index: &mut MediaIndex,
+    peer: i64,
+) -> Result<(Vec<MessageDto>, i32, i32), MtprotoError> {
+    map_page(response, peers, media_index, PageEvidence::SharedMedia(peer))
+}
+
+pub(crate) enum PageEvidence {
+    History,
+    Search,
+    SharedMedia(i64),
 }
 
 pub(super) fn map_page(
     response: MessagesMessages,
     peers: &mut HashMap<i64, CachedPeer>,
     media_index: &mut MediaIndex,
-    history: bool,
+    evidence: PageEvidence,
 ) -> Result<(Vec<MessageDto>, i32, i32), MtprotoError> {
     let (messages, users, chats, next_rate, total_count) = match response {
         MessagesMessages::MessagesMessages(m) => {
@@ -563,7 +578,7 @@ pub(super) fn map_page(
     let user_list = vector_boxed_items(&users).cloned().collect::<Vec<_>>();
     let chat_list = vector_boxed_items(&chats).cloned().collect::<Vec<_>>();
     let mut protected = HashMap::default();
-    if history {
+    if !matches!(evidence, PageEvidence::Search) {
         for chat in &chat_list {
             match chat {
                 TlChat::Chat(c) => protected.insert(chat_id_for_chat(c.id), c.noforwards.is_some()),
@@ -583,6 +598,7 @@ pub(super) fn map_page(
     let (titles, usernames, emoji_status) =
         collect_peer_labels(user_list.iter().cloned(), chat_list.iter().cloned());
     let mut sender_posters = HashMap::default();
+    let history = matches!(evidence, PageEvidence::History);
     if history {
         for user in &user_list {
             if let User::User(user) = user {
@@ -636,7 +652,9 @@ pub(super) fn map_page(
                     dto.sender_photo_cache_key = None;
                 }
             }
-            if history && let Message::Message(m) = msg {
+            let shared_media = matches!(evidence, PageEvidence::SharedMedia(peer) if peer == dto.chat_id)
+                && matches!(dto.media_kind.as_deref(), Some("photo" | "video" | "gif"));
+            if (history || shared_media) && let Message::Message(m) = msg {
                 let policy = protected.get(&dto.chat_id).copied();
                 if matches!(
                     dto.media_kind.as_deref(),

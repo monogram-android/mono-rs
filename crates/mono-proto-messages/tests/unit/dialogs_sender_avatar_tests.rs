@@ -94,7 +94,7 @@ fn sender_photo_revision_requires_fresh_full_user_in_history_response() {
             chats: vector(vec![]),
             users: vector(vec![Box::new(build(is_min, revision))]),
         });
-        let (rows, _, _) = map_page(response, &mut peers, &mut media, true).unwrap();
+        let (rows, _, _) = map_page(response, &mut peers, &mut media, PageEvidence::History).unwrap();
         assert_eq!(rows[0].sender_photo_cache_key.as_deref(), expected);
     }
 }

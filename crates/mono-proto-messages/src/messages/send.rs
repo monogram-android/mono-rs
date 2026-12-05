@@ -136,21 +136,15 @@ pub fn send_text_with_options(
         options.apply_text(&mut request);
         api_invoke::invoke_api(snapshot, api_id, request)?
     };
-    let mapped = crate::messages_send_result::send_result(
-        updates.clone(),
+    let mut result = map_and_enqueue_send(
+        snapshot.dc_id,
+        updates,
         chat_id,
         text,
         outgoing_id,
         peers,
         media_index,
-    );
-    if let Ok(ref result) = mapped
-        && let Some(ack) = crate::messages_send_result::implicit_ack(&updates, result, outgoing_id)
-    {
-        crate::rpc::enqueue_response(snapshot.dc_id, &ack)?;
-    }
-    crate::rpc::enqueue_response(snapshot.dc_id, &updates)?;
-    let mut result = mapped?;
+    )?;
     let dto = match &mut result {
         crate::OutgoingMessageResult::Sent { message } => message,
         crate::OutgoingMessageResult::Scheduled { message } => &mut message.message,
@@ -162,6 +156,32 @@ pub fn send_text_with_options(
             .map(str::to_string);
     }
     Ok(result)
+}
+
+pub(super) fn map_and_enqueue_send(
+    dc_id: i32,
+    updates: Updates,
+    chat_id: i64,
+    fallback: &str,
+    outgoing_id: i64,
+    peers: &HashMap<i64, CachedPeer>,
+    media_index: &mut MediaIndex,
+) -> Result<crate::OutgoingMessageResult, MtprotoError> {
+    let mapped = crate::messages_send_result::send_result(
+        updates.clone(),
+        chat_id,
+        fallback,
+        outgoing_id,
+        peers,
+        media_index,
+    );
+    if let Ok(ref result) = mapped
+        && let Some(ack) = crate::messages_send_result::implicit_ack(&updates, result, outgoing_id)
+    {
+        crate::rpc::enqueue_response(dc_id, &ack)?;
+    }
+    crate::rpc::enqueue_response(dc_id, &updates)?;
+    mapped
 }
 
 pub const PHOTO_PART: usize = crate::upload_limits::FILE_PART;

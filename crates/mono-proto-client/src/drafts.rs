@@ -32,10 +32,34 @@ pub fn save_cloud_draft(handle: u64, draft: CloudDraft) -> Result<(), MtprotoErr
     if draft.thread_id < 0 || draft.reply_to_message_id < 0 {
         return Err(MtprotoError::Message("invalid draft reply context".into()));
     }
+    save_draft(handle, &draft, None)
+}
+
+pub fn save_rich_cloud_draft(
+    handle: u64,
+    draft: &CloudDraft,
+    document: &InputRichMessage,
+) -> Result<(), MtprotoError> {
+    save_draft(handle, draft, Some(document))
+}
+
+fn save_draft(
+    handle: u64,
+    draft: &CloudDraft,
+    document: Option<&InputRichMessage>,
+) -> Result<(), MtprotoError> {
     with_client_mut(handle, |state| {
         call_with_migrate(state, |state| {
             let peer = input_peer_from_cached(require_usable_peer(&state.peers, draft.chat_id)?);
-            let request = save_request(peer, &draft, &state.peers)?;
+            let request = match document {
+                Some(document) => mono_proto_messages::drafts::save_rich_request(
+                    peer,
+                    draft,
+                    &state.peers,
+                    document,
+                ),
+                None => save_request(peer, draft, &state.peers),
+            }?;
             let response: Bool = mono_proto_runtime::api_invoke::invoke_api(
                 &mut state.snapshot,
                 state.api_id,

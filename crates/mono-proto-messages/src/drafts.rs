@@ -140,6 +140,31 @@ pub fn save_request(
             "this draft contains content that cannot be changed by the text composer".into(),
         ));
     }
+    draft_request(peer, draft, peers, None)
+}
+
+/// Build a draft write from editor-owned metadata and an independently prepared rich document.
+pub fn save_rich_request(
+    peer: InputPeer,
+    draft: &CloudDraft,
+    peers: &crate::HashMap<i64, crate::peers::CachedPeer>,
+    document: &InputRichMessage,
+) -> Result<MessagesSaveDraftRequest, MtprotoError> {
+    if !draft.is_text_composer_compatible() {
+        return Err(MtprotoError::Message(
+            "rich draft requires editor-owned metadata".into(),
+        ));
+    }
+    crate::messages::rich_send::validate_document(document)?;
+    draft_request(peer, draft, peers, Some(Box::new(document.clone())))
+}
+
+fn draft_request(
+    peer: InputPeer,
+    draft: &CloudDraft,
+    peers: &crate::HashMap<i64, crate::peers::CachedPeer>,
+    document: Option<Box<InputRichMessage>>,
+) -> Result<MessagesSaveDraftRequest, MtprotoError> {
     if draft.thread_id < 0 || draft.reply_to_message_id < 0 {
         return Err(MtprotoError::Message("invalid draft reply context".into()));
     }
@@ -150,7 +175,10 @@ pub fn save_request(
     Ok(MessagesSaveDraftRequest {
         flags: (u32::from(draft.no_webpage) << 1)
             | (u32::from(entities.is_some()) << 3)
-            | (u32::from(reply_to.is_some()) << 4),
+            | (u32::from(reply_to.is_some()) << 4)
+            | document
+                .as_ref()
+                .map_or(0, |_| MessagesSaveDraftRequest::RICH_MESSAGE_FLAG),
         no_webpage: draft
             .no_webpage
             .then(|| Box::new(True::True(TrueConstructor {}))),
@@ -162,7 +190,7 @@ pub fn save_request(
         media: None,
         effect: None,
         suggested_post: None,
-        rich_message: None,
+        rich_message: document,
     })
 }
 

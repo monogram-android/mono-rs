@@ -9,6 +9,7 @@ pub mod read;
 pub mod read_receipts_rpc;
 pub mod search;
 pub mod search_rpc;
+pub mod rich_send;
 pub mod send;
 pub mod send_result;
 pub mod sticker_rpc;

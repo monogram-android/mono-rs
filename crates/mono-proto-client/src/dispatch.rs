@@ -1176,6 +1176,29 @@ pub fn send_text_message_with_options(
     client_random_id: i64,
     options: crate::SendOptions,
 ) -> Result<crate::OutgoingMessageResult, MtprotoError> {
+    send_with_persisted_receipt(handle, client_random_id, |state| {
+        crate::message_ops::send_text_with_options(
+            &mut state.snapshot,
+            state.api_id,
+            &state.peers,
+            &mut state.media,
+            chat_id,
+            &text,
+            reply_to_msg_id,
+            entities_json.as_deref(),
+            top_msg_id,
+            webpage_url.as_deref(),
+            client_random_id,
+            &options,
+        )
+    })
+}
+
+pub(crate) fn send_with_persisted_receipt(
+    handle: u64,
+    client_random_id: i64,
+    mut send: impl FnMut(&mut ClientState) -> Result<crate::OutgoingMessageResult, MtprotoError>,
+) -> Result<crate::OutgoingMessageResult, MtprotoError> {
     let client = get_client(handle)?;
     if client_random_id == 0 {
         return Err(MtprotoError::Message(
@@ -1191,20 +1214,7 @@ pub fn send_text_message_with_options(
         }
         let result = mono_proto_runtime::rpc::with_rpc_timeout_secs(15, || {
             call_with_migrate(state, |state| {
-                crate::message_ops::send_text_with_options(
-                    &mut state.snapshot,
-                    state.api_id,
-                    &state.peers,
-                    &mut state.media,
-                    chat_id,
-                    &text,
-                    reply_to_msg_id,
-                    entities_json.as_deref(),
-                    top_msg_id,
-                    webpage_url.as_deref(),
-                    client_random_id,
-                    &options,
-                )
+                send(state)
             })
         })?;
         let session_id = crate::updates::stage_outgoing_result(

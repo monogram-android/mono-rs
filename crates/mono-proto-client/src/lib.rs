@@ -79,6 +79,7 @@ pub mod passkeys;
 pub mod persist;
 pub mod polls;
 pub mod registry;
+pub mod rich_messages;
 pub mod scheduled;
 pub mod session;
 pub mod session_store;

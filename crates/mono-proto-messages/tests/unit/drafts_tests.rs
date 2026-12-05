@@ -163,8 +163,14 @@ fn decoded_formatting_round_trips_and_lossy_entities_are_protected() {
                 },
             ))],
         })),
-        photos: Box::new(Vector::Vector(VectorConstructor { field_0: 0, field_1: vec![] })),
-        documents: Box::new(Vector::Vector(VectorConstructor { field_0: 0, field_1: vec![] })),
+        photos: Box::new(Vector::Vector(VectorConstructor {
+            field_0: 0,
+            field_1: vec![],
+        })),
+        documents: Box::new(Vector::Vector(VectorConstructor {
+            field_0: 0,
+            field_1: vec![],
+        })),
     });
     let mut rich = remote.clone();
     rich.flags |= DraftMessageConstructor::RICH_MESSAGE_FLAG;
@@ -173,9 +179,13 @@ fn decoded_formatting_round_trips_and_lossy_entities_are_protected() {
     assert!(!draft.is_text_composer_compatible());
     let payload = draft.rich_message.unwrap();
     assert_eq!(payload.layer, mono_proto::LATEST_API_LAYER);
-    let mut decoder = Decoder::new(&payload.tl, Limits::default()).unwrap();
-    assert_eq!(RichMessage::decode(&mut decoder).unwrap(), document);
-    decoder.finish().unwrap();
+    assert_eq!(payload.decode().unwrap(), document);
+    let mut invalid = payload;
+    invalid.layer -= 1;
+    assert!(invalid.decode().is_err());
+    invalid.layer = mono_proto::LATEST_API_LAYER;
+    invalid.tl.push(0);
+    assert!(invalid.decode().is_err());
 
     remote.entities = Some(Box::new(Vector::Vector(VectorConstructor {
         field_0: 1,

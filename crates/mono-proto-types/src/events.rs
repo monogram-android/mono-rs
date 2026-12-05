@@ -39,6 +39,26 @@ pub struct CloudRichDraft {
     pub tl: Vec<u8>,
 }
 
+impl CloudRichDraft {
+    pub fn decode(&self) -> Result<mono_proto::latest::api::RichMessage, crate::MtprotoError> {
+        use mono_proto::codec::{Decoder, Limits, TlDecode};
+        use mono_proto::latest::api::RichMessage;
+
+        if self.layer != mono_proto::LATEST_API_LAYER {
+            return Err(crate::MtprotoError::Message(
+                "unsupported rich draft layer".into(),
+            ));
+        }
+        let codec_error = |error: mono_proto::codec::Error| {
+            crate::MtprotoError::Message(format!("invalid rich draft: {error}"))
+        };
+        let mut decoder = Decoder::new(&self.tl, Limits::default()).map_err(codec_error)?;
+        let document = RichMessage::decode(&mut decoder).map_err(codec_error)?;
+        decoder.finish().map_err(codec_error)?;
+        Ok(document)
+    }
+}
+
 impl CloudDraft {
     pub fn is_text_composer_compatible(&self) -> bool {
         !self.has_unsupported_content && self.rich_message.is_none()

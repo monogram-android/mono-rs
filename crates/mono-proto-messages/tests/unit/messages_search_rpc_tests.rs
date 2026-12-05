@@ -105,6 +105,7 @@ fn next_page_uses_last_message_and_rate() {
         media_height: None,
         reply_quote: None,
         reply_quote_entities_json: None,
+        reply_quote_offset: None,
         reply_quote_source: None,
         reply_target: None,
         entities_json: None,

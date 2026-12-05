@@ -316,15 +316,18 @@ fn wire_explicit_quote_without_parent_retains_spoiler_and_provenance() {
     let header = MessageReplyHeaderConstructor {
         flags: MessageReplyHeaderConstructor::QUOTE_FLAG
             | MessageReplyHeaderConstructor::QUOTE_TEXT_FLAG
-            | MessageReplyHeaderConstructor::QUOTE_ENTITIES_FLAG,
+            | MessageReplyHeaderConstructor::QUOTE_ENTITIES_FLAG
+            | MessageReplyHeaderConstructor::QUOTE_OFFSET_FLAG,
         quote: Some(Box::new(True::True(TrueConstructor {}))),
         quote_text: Some("😀secret".into()),
         quote_entities: Some(tl_vector(vec![spoiler()])),
+        quote_offset: Some(12),
         ..reply_header(None)
     };
     let dtos = wire_page(vec![wire_message(1, 10, "reply", Some(header), vec![])]);
     assert_eq!(dtos[0].reply_quote.as_deref(), Some("😀secret"));
     assert_eq!(dtos[0].reply_quote_source, Some(ReplyQuoteSource::Explicit));
+    assert_eq!(dtos[0].reply_quote_offset, Some(12));
     assert!(dtos[0].reply_to_msg_id.is_none());
     assert!(dtos[0].reply_target.unwrap().message_id.is_none());
     assert_spoiler(&dtos[0]);

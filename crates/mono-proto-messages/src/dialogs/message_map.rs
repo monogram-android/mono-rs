@@ -111,6 +111,7 @@ pub fn message_to_dto_named(
                 media_height: indexed.height,
                 reply_quote: reply.quote,
                 reply_quote_entities_json: reply.entities_json,
+                reply_quote_offset: reply.quote_offset,
                 reply_quote_source: reply.quote_source,
                 reply_target: reply.target,
                 entities_json: match rich.as_ref() {
@@ -201,6 +202,7 @@ pub fn message_to_dto_named(
                 media_height: None,
                 reply_quote: reply.quote,
                 reply_quote_entities_json: reply.entities_json,
+                reply_quote_offset: reply.quote_offset,
                 reply_quote_source: reply.quote_source,
                 reply_target: reply.target,
                 entities_json: None,
@@ -292,6 +294,7 @@ pub(crate) struct MappedReplyMeta {
     pub entities_json: Option<String>,
     pub quote_source: Option<ReplyQuoteSource>,
     pub forum_topic: bool,
+    pub quote_offset: Option<i32>,
     pub reply_sender: Option<String>,
     pub reply_media_kind: Option<String>,
 }
@@ -330,6 +333,7 @@ pub(crate) fn mapped_reply_meta(
             message_id,
         }),
         quote_source: quote.as_ref().map(|_| ReplyQuoteSource::Explicit),
+        quote_offset: h.quote_offset.filter(|&offset| offset >= 0 && quote.is_some()),
         quote,
         entities_json,
         forum_topic,

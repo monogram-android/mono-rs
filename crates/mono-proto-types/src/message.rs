@@ -134,6 +134,9 @@ pub struct MessageDto {
     pub reply_quote: Option<String>,
     /// Compact JSON list of `{kind,offset,length,url?}` entities for `reply_quote`.
     pub reply_quote_entities_json: Option<String>,
+    /// UTF-16 position of the explicitly quoted text in its source message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_quote_offset: Option<i32>,
     /// `None` means there is no quote or its provenance is unknown (legacy DTO).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_quote_source: Option<ReplyQuoteSource>,

@@ -401,6 +401,7 @@ pub fn first_new_from_short(updates: Updates, chat_id: i64) -> Option<MessageDto
             media_height: None,
             reply_quote: None,
             reply_quote_entities_json: None,
+            reply_quote_offset: None,
             reply_quote_source: None,
             reply_target: None,
             entities_json: None,

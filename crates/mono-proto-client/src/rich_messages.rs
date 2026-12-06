@@ -6,7 +6,10 @@ use mono_proto_messages::messages::rich_send;
 use mono_proto_runtime::rpc::with_rpc_timeout_secs;
 use mono_proto_types::peers::{input_peer_from_cached, require_usable_peer};
 
+mod policy;
+
 pub use mono_proto::latest::api::InputRichMessage;
+pub use policy::{PostingMode, RichMessagePolicy, get_policy};
 
 pub fn send(
     handle: u64,

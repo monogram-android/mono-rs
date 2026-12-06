@@ -68,35 +68,90 @@ fn fetch_rich_text(
     user_id: Option<i64>,
     dto: &MessageDto,
 ) -> Result<Option<media::FormattedText>, MtprotoError> {
-    let peer = if user_id == Some(dto.chat_id) {
+    let response = fetch_rich_response(snapshot, api_id, peers, user_id, dto.chat_id, dto.id)?;
+    Ok(complete_rich_text(&response, dto))
+}
+
+fn fetch_rich_response(
+    snapshot: &mut Snapshot,
+    api_id: i32,
+    peers: &crate::HashMap<i64, CachedPeer>,
+    user_id: Option<i64>,
+    chat_id: i64,
+    message_id: i32,
+) -> Result<MessagesMessages, MtprotoError> {
+    let peer = if user_id == Some(chat_id) {
         InputPeer::InputPeerSelf(InputPeerSelfConstructor {})
     } else {
-        peers::input_peer_from_cached(peers::require_usable_peer(peers, dto.chat_id)?)
+        peers::input_peer_from_cached(peers::require_usable_peer(peers, chat_id)?)
     };
-    let response: MessagesMessages = api_invoke::invoke_api(
+    api_invoke::invoke_api(
         snapshot,
         api_id,
         MessagesGetRichMessageRequest {
             peer: Box::new(peer),
-            id: dto.id,
+            id: message_id,
         },
-    )?;
-    Ok(complete_rich_text(&response, dto))
+    )
+}
+
+/// Read a complete outgoing rich document for an editor. The returned tree
+/// retains its block hierarchy and the wire photo and document references.
+pub fn fetch_editable_rich_document(
+    snapshot: &mut Snapshot,
+    api_id: i32,
+    peers: &crate::HashMap<i64, CachedPeer>,
+    user_id: Option<i64>,
+    chat_id: i64,
+    message_id: i32,
+    revision: i64,
+) -> Result<Option<RichMessage>, MtprotoError> {
+    if chat_id == 0 || message_id <= 0 || revision <= 0 {
+        return Err(MtprotoError::Message("invalid rich edit source".into()));
+    }
+    let response = fetch_rich_response(snapshot, api_id, peers, user_id, chat_id, message_id)?;
+    Ok(editable_rich_document(&response, chat_id, message_id, revision).cloned())
+}
+
+pub(super) fn editable_rich_document(
+    response: &MessagesMessages,
+    chat_id: i64,
+    message_id: i32,
+    revision: i64,
+) -> Option<&RichMessage> {
+    complete_rich_document(response, chat_id, message_id, |message| {
+        i64::from(message.edit_date.unwrap_or(message.date)) == revision
+            && message.out.is_some()
+            && message.fwd_from.is_none()
+            && message.via_bot_id.is_none()
+    })
 }
 
 pub(super) fn complete_rich_text(
     response: &MessagesMessages,
     dto: &MessageDto,
 ) -> Option<media::FormattedText> {
+    complete_rich_document(response, dto.chat_id, dto.id, |message| {
+        message.edit_date.map(i64::from) == dto.edit_revision()
+            && message.noforwards.is_some() == dto.noforwards
+    })
+    .and_then(format_rich_message)
+}
+
+fn complete_rich_document(
+    response: &MessagesMessages,
+    chat_id: i64,
+    message_id: i32,
+    accepts: impl Fn(&mono_proto::latest::api::MessageConstructor) -> bool,
+) -> Option<&RichMessage> {
     message_rows(response).find_map(|row| {
         let Message::Message(message) = row else {
             return None;
         };
-        if message.id != dto.id
-            || peer_chat_id(&message.peer_id) != dto.chat_id
-            || message.edit_date.map(i64::from) != dto.edit_revision()
-            || message.noforwards.is_some() != dto.noforwards
+        if message.id != message_id
+            || peer_chat_id(&message.peer_id) != chat_id
             || message.ttl_period.is_some()
+            || !accepts(message)
         {
             return None;
         }
@@ -105,6 +160,6 @@ pub(super) fn complete_rich_text(
         if body.part.is_some() {
             return None;
         }
-        format_rich_message(rich)
+        Some(rich)
     })
 }

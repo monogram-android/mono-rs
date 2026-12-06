@@ -9,7 +9,7 @@ use mono_proto_types::peers::{input_peer_from_cached, require_usable_peer};
 
 mod policy;
 
-pub use mono_proto::latest::api::InputRichMessage;
+pub use mono_proto::latest::api::{InputRichMessage, RichMessage};
 pub use policy::{PostingMode, RichMessagePolicy, get_policy};
 
 /// Freeze a send payload before registering its random ID.
@@ -23,13 +23,17 @@ pub fn encode_document(document: &InputRichMessage) -> Result<Vec<u8>, MtprotoEr
 /// complete encoding. A retry must use the original document bytes.
 pub fn decode_document(layer: u32, bytes: &[u8]) -> Result<InputRichMessage, MtprotoError> {
     if layer == 0 || layer > mono_proto::LATEST_API_LAYER {
-        return Err(MtprotoError::Message("unsupported rich message layer".into()));
+        return Err(MtprotoError::Message(
+            "unsupported rich message layer".into(),
+        ));
     }
     let mut decoder = Decoder::new(bytes, Limits::default()).map_err(rich_codec_error)?;
     let document = InputRichMessage::decode(&mut decoder).map_err(rich_codec_error)?;
     decoder.finish().map_err(rich_codec_error)?;
     if encode_document(&document)? != bytes {
-        return Err(MtprotoError::Message("rich message encoding changed".into()));
+        return Err(MtprotoError::Message(
+            "rich message encoding changed".into(),
+        ));
     }
     Ok(document)
 }
@@ -79,6 +83,29 @@ pub fn edit(
                     peer,
                     message_id,
                     document,
+                )
+            })
+        })
+    })
+}
+
+pub fn fetch_editable_document(
+    handle: u64,
+    chat_id: i64,
+    message_id: i32,
+    revision: i64,
+) -> Result<Option<RichMessage>, MtprotoError> {
+    with_interactive_client_mut(handle, |state| {
+        with_rpc_timeout_secs(15, || {
+            call_with_migrate(state, |state| {
+                mono_proto_messages::dialogs::rich_rpc::fetch_editable_rich_document(
+                    &mut state.snapshot,
+                    state.api_id,
+                    &state.peers,
+                    state.user_id,
+                    chat_id,
+                    message_id,
+                    revision,
                 )
             })
         })

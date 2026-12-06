@@ -582,13 +582,14 @@ fn rich_message_completion_checks_identity_and_preserves_math_entities() {
         PageBlockMathConstructor, PageBlockParagraphConstructor, RichMessage, RichMessageConstructor,
         TextMathConstructor,
     };
-    use super::rich_rpc::{complete_rich_text, partial_messages};
+    use super::rich_rpc::{complete_rich_text, editable_rich_document, partial_messages};
 
     let mut preview = mixed_representation_message();
     let Message::Message(body) = &mut preview else {
         unreachable!()
     };
-    body.flags = MessageConstructor::FROM_ID_FLAG;
+    body.flags = MessageConstructor::FROM_ID_FLAG | MessageConstructor::OUT_FLAG;
+    body.out = Some(Box::new(True::True(TrueConstructor {})));
     body.flags2 = MessageConstructor::RICH_MESSAGE_FLAG;
     let RichMessage::RichMessage(rich) = body.rich_message.as_deref_mut().unwrap();
     rich.flags = RichMessageConstructor::PART_FLAG;
@@ -604,9 +605,11 @@ fn rich_message_completion_checks_identity_and_preserves_math_entities() {
         from_bytes(&to_bytes(&response).unwrap(), Limits::default()).unwrap()
     };
     let dto = message_to_dto(&preview, &mut Default::default()).unwrap();
+    let revision = dto.edit_revision().unwrap_or(dto.date);
     let partial = response(vec![preview.clone()]);
     assert!(partial_messages(&partial).contains(&(dto.chat_id, dto.id)));
     assert!(complete_rich_text(&partial, &dto).is_none());
+    assert!(editable_rich_document(&partial, dto.chat_id, dto.id, revision).is_none());
 
     let mut full = preview;
     let Message::Message(body) = &mut full else {
@@ -634,7 +637,22 @@ fn rich_message_completion_checks_identity_and_preserves_math_entities() {
     };
     body.peer_id = Box::new(channel(99));
     assert!(complete_rich_text(&response(vec![other_peer.clone()]), &dto).is_none());
-    let formatted = complete_rich_text(&response(vec![other_peer, full]), &dto).unwrap();
+    let expected = match &full {
+        Message::Message(message) => message.rich_message.as_deref().unwrap().clone(),
+        _ => unreachable!(),
+    };
+    let mut incoming = full.clone();
+    if let Message::Message(message) = &mut incoming {
+        message.flags &= !MessageConstructor::OUT_FLAG;
+        message.out = None;
+    }
+    let rejected = response(vec![other_peer.clone(), incoming]);
+    assert!(editable_rich_document(&rejected, dto.chat_id, dto.id, revision).is_none());
+    let completed = response(vec![other_peer, full]);
+    assert!(editable_rich_document(&completed, dto.chat_id, dto.id + 1, revision).is_none());
+    assert!(editable_rich_document(&completed, dto.chat_id, dto.id, revision + 1).is_none());
+    assert_eq!(editable_rich_document(&completed, dto.chat_id, dto.id, revision), Some(&expected));
+    let formatted = complete_rich_text(&completed, &dto).unwrap();
     assert_eq!(
         formatted.text.lines().filter(|line| !line.is_empty()).collect::<Vec<_>>(),
         [inline, display],

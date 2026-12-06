@@ -145,6 +145,9 @@ pub struct MessageDto {
     pub reply_target: Option<ReplyTargetDto>,
     /// Compact JSON list of `{kind,offset,length,url?}` message entities.
     pub entities_json: Option<String>,
+    /// Set when the wire message identifies whether its text is a rich-page projection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_rich: Option<bool>,
     pub noforwards: bool,
     /// Legacy local lookup ID. New mappings set it only for a proven same-peer parent.
     pub reply_to_msg_id: Option<i32>,

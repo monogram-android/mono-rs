@@ -49,6 +49,7 @@ pub(crate) fn fill_rich_text(
             fetch_rich_text(snapshot, api_id, peers, user_id, dto)
         });
         if let Ok(Some(formatted)) = fetched {
+            dto.is_rich = Some(true);
             dto.text = Some(formatted.text);
             dto.entities_json = (!formatted.entities.is_empty())
                 .then(|| serde_json::to_string(formatted.entities.as_slice()).ok())

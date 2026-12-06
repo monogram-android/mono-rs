@@ -64,6 +64,7 @@ pub fn send_rich(
         media,
     )?;
     if short && let OutgoingMessageResult::Sent { message } = &mut result {
+        message.is_rich = Some(true);
         message.reply_to_msg_id = (reply_to > 0).then_some(reply_to);
         message.reply_to_top_id = (thread_id > 0).then_some(thread_id);
         message.forum_topic = thread_id > 0;

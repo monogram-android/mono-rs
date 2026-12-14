@@ -735,7 +735,7 @@ pub fn invoke_batch_until_results_streaming<P: mono_proto_engine::RetryPolicy>(
             &mut received,
             recv_attempt,
             recv_overall,
-            reused,
+            reused && !wait_for_keepalive,
             2_000,
             &mut transport.recv_buf,
         ) {
@@ -1259,7 +1259,7 @@ pub fn invoke_until_result<P: mono_proto_engine::RetryPolicy>(
             &mut received,
             recv_attempt,
             recv_overall,
-            reused,
+            reused && !wait_for_keepalive,
             2_000,
             &mut transport.recv_buf,
         ) {

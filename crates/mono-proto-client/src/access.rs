@@ -97,7 +97,7 @@ pub fn with_client_mut_binding<T>(
         _ => None,
     };
     let _gate = {
-        let _wait = mono_proto_media::perf::span("gate_wait.main");
+        let _wait = mono_proto_media::perf::span_dyn(|| format!("gate_wait.main.{class}"));
         client.main_gate.acquire(class)?
     };
     let mut io = lock_request_lane(&client.main, "lane_wait.main")?;

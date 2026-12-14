@@ -72,7 +72,8 @@ pub fn apply_fresh_cache(session_path: &Path, home_dc: i32) -> bool {
     }
     merge_home(home_dc, cached.endpoints.clone());
     if let Some(tmp_sessions) = cached.tmp_sessions {
-        crate::scheduler::set_main_session_allowance(Some(tmp_sessions));
+        let allowance = crate::scheduler::set_main_session_allowance(Some(tmp_sessions));
+        crate::perf::gauge("config.cached_main_session_allowance", i64::from(allowance));
     }
     write_status(
         session_path,

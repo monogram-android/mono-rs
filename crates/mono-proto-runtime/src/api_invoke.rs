@@ -1,5 +1,6 @@
 //! Shared InvokeWithLayer(InitConnection(...)) helpers for API RPCs.
 
+use std::cell::RefCell;
 use std::sync::LazyLock;
 
 use mono_proto::LATEST_API_LAYER;
@@ -206,14 +207,40 @@ where
         return Ok(Vec::new());
     }
     let replay_safe = replay_safe_method(Req::CONSTRUCTOR_ID);
-    let span = crate::perf::span("rpc:pipeline");
-    let raw = rpc::invoke_batch_raw_with_retry_streaming(
-        snapshot,
-        replay_safe,
-        |reused| {
-            let mut bodies = Vec::with_capacity(requests.len());
+    let _span = crate::perf::span("rpc:pipeline");
+    run_streaming_batch(api_id, requests, on_chunk, |make_bodies, complete| {
+        rpc::invoke_batch_raw_with_retry_streaming(snapshot, replay_safe, make_bodies, complete)
+            .map(|_| ())
+    })
+}
+
+fn run_streaming_batch<Req, Res>(
+    api_id: i32,
+    requests: Vec<Req>,
+    on_chunk: &mut dyn FnMut(usize, Result<Res, MtprotoError>) -> Option<Req>,
+    run: impl FnOnce(
+        &mut dyn FnMut(bool) -> Result<Vec<Vec<u8>>, MtprotoError>,
+        &mut dyn FnMut(usize, Result<&[u8], &MtprotoError>) -> Option<Vec<u8>>,
+    ) -> Result<(), MtprotoError>,
+) -> Result<Vec<Result<Res, MtprotoError>>, MtprotoError>
+where
+    Req: TlEncode + Boxed + Clone,
+    Res: BoxedDecode,
+{
+    let requests = RefCell::new(requests.into_iter().map(Some).collect::<Vec<_>>());
+    // Attempt-local indices restart after reconnect; the producer sees stable logical indices.
+    let attempt_indices = RefCell::new(Vec::new());
+    let mut results = Vec::new();
+    let mut refill_error = None;
+    let raw = run(
+        &mut |new_connection| {
+            let requests = requests.borrow();
+            let mut indices = attempt_indices.borrow_mut();
+            indices.clear();
+            let mut bodies = Vec::new();
             for (index, request) in requests.iter().enumerate() {
-                let encoded = if !reused && index == 0 {
+                let Some(request) = request else { continue };
+                let encoded = if new_connection && bodies.is_empty() {
                     rpc::encode_boxed_bytes(&wrap_init_connection_without_updates(
                         api_id,
                         request.clone(),
@@ -222,23 +249,47 @@ where
                     rpc::encode_boxed_bytes(&wrap_without_updates(request.clone()))?
                 };
                 bodies.push(encoded);
+                indices.push(index);
             }
             Ok(bodies)
         },
         &mut |index, raw_res| {
-            let res = match raw_res {
+            let mut indices = attempt_indices.borrow_mut();
+            let logical_index = indices[index];
+            let mut requests = requests.borrow_mut();
+            requests[logical_index] = None;
+            results.resize_with(requests.len(), || None);
+            let decode = || match raw_res {
                 Ok(bytes) => decode_response::<Res>(bytes),
                 Err(err) => Err((*err).clone()),
             };
-            let refill = on_chunk(index, res)?;
-            rpc::encode_boxed_bytes(&wrap_without_updates(refill)).ok()
+            results[logical_index] = Some(decode());
+            if refill_error.is_some() {
+                return None;
+            }
+            let refill = on_chunk(logical_index, decode())?;
+            match rpc::encode_boxed_bytes(&wrap_without_updates(refill.clone())) {
+                Ok(body) => {
+                    indices.push(requests.len());
+                    requests.push(Some(refill));
+                    Some(body)
+                }
+                Err(error) => {
+                    refill_error = Some(error);
+                    None
+                }
+            }
         },
     );
-    drop(span);
-    Ok(raw?
+    if let Some(error) = refill_error {
+        return Err(error);
+    }
+    raw?;
+    results.resize_with(requests.into_inner().len(), || None);
+    results
         .into_iter()
-        .map(|entry| entry.and_then(|body| decode_response::<Res>(&body)))
-        .collect())
+        .map(|entry| entry.ok_or_else(|| MtprotoError::Message("missing rpc result".into())))
+        .collect()
 }
 
 /// Short method label for perf spans. Unknown ids stay as hex so no method is

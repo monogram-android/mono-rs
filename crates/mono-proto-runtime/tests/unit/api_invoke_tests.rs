@@ -2,6 +2,44 @@ use super::*;
 use mono_proto::latest::api::{Bool, BoolTrueConstructor, HelpGetConfigRequest};
 
 #[test]
+fn streaming_retry_preserves_refilled_parts_and_logical_indices() {
+    use mono_proto::latest::api::{BoolTrueConstructor, UploadSaveFilePartRequest};
+
+    let part = |index| UploadSaveFilePartRequest {
+        file_id: 42,
+        file_part: index,
+        bytes: vec![index as u8; 4],
+    };
+    let encoded = |index| rpc::encode_boxed_bytes(&wrap_without_updates(part(index))).unwrap();
+    let initialized = |index| {
+        rpc::encode_boxed_bytes(&wrap_init_connection_without_updates(1, part(index))).unwrap()
+    };
+    let accepted = rpc::encode_boxed_bytes(&BoolTrueConstructor {}).unwrap();
+    let mut completed = Vec::new();
+    let result = run_streaming_batch::<_, Bool>(
+        1,
+        vec![part(0), part(1)],
+        &mut |index, response| {
+            assert!(matches!(response, Ok(Bool::BoolTrue(_))));
+            completed.push(index);
+            (index == 0).then(|| part(2))
+        },
+        |make_bodies, complete| {
+            assert_eq!(make_bodies(true)?, vec![initialized(0), encoded(1)]);
+            assert_eq!(complete(0, Ok(&accepted)), Some(encoded(2)));
+            assert_eq!(make_bodies(true)?, vec![initialized(1), encoded(2)]);
+            assert_eq!(complete(1, Ok(&accepted)), None);
+            assert_eq!(complete(0, Ok(&accepted)), None);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(completed, vec![0, 2, 1]);
+    assert_eq!(result.len(), 3);
+    assert!(result.iter().all(|item| matches!(item, Ok(Bool::BoolTrue(_)))));
+}
+
+#[test]
 fn reconnect_replays_reads_but_not_mutations_or_unknown_methods() {
     use mono_proto::latest::api::*;
     assert!(replay_safe_method(MessagesGetHistoryRequest::ID));

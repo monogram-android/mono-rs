@@ -67,13 +67,15 @@ fn verified_cdn_transfer_stages_then_publishes_through_session_guard() {
     let staged = media::StagedDownload::new(&fixture.dest).unwrap();
     let result = mono_proto_media::download::with_download_byte_limit(1, || {
         cdn_or_origin(
-            || receive_cdn_parts(
-                &fixture.job,
-                &fixture.dest,
-                &staged,
-                |_| Ok(Ok(fixture.encrypted.clone())),
-                |_| panic!("unexpected reupload"),
-            ),
+            || {
+                receive_cdn_parts(
+                    &fixture.job,
+                    &fixture.dest,
+                    &staged,
+                    |_| Ok(Ok(fixture.encrypted.clone())),
+                    |_| panic!("unexpected reupload"),
+                )
+            },
             || panic!("byte-limit rejection must not retry against the origin"),
         )
     });
@@ -137,6 +139,53 @@ fn corrupt_or_missing_cdn_hashes_never_write_and_fall_back_to_origin() {
         assert!(media::cdn_supported());
         assert_eq!(std::fs::read(&fixture.dest).unwrap(), b"origin verified");
     }
+}
+
+#[test]
+fn cdn_hashes_are_verified_across_a_full_part_and_short_tail() {
+    let mut fixture = Fixture::new("multi-part");
+    let full = vec![42; CDN_CHUNK as usize];
+    let tail = b"tail";
+    let next = i64::from(CDN_CHUNK);
+    fixture.job.file_hashes = [(0, full.as_slice()), (next, tail.as_slice())]
+        .into_iter()
+        .map(|(offset, bytes)| {
+            FileHash::FileHash(FileHashConstructor {
+                offset,
+                limit: bytes.len() as i32,
+                hash: Sha256::digest(bytes).to_vec(),
+            })
+        })
+        .collect();
+    let staged = media::StagedDownload::new(&fixture.dest).unwrap();
+    let mut offsets = Vec::new();
+    receive_cdn_parts(
+        &fixture.job,
+        &fixture.dest,
+        &staged,
+        |offset| {
+            offsets.push(offset);
+            let mut bytes = if offset == 0 {
+                full.clone()
+            } else {
+                tail.to_vec()
+            };
+            media::decrypt_cdn_part(
+                &fixture.job.encryption_key,
+                &fixture.job.encryption_iv,
+                offset,
+                &mut bytes,
+            )?;
+            Ok(Ok(bytes))
+        },
+        |_| panic!("unexpected reupload"),
+    )
+    .unwrap();
+    assert_eq!(offsets, vec![0, next]);
+    assert_eq!(
+        std::fs::read(staged.path()).unwrap(),
+        [full.as_slice(), tail].concat()
+    );
 }
 
 #[test]

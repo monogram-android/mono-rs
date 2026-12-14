@@ -479,6 +479,8 @@ pub fn should_open_second_media_lane(dc_id: i32, in_flight: usize) -> bool {
         && !crate::media_support::download_flood_active(dc_id)
 }
 
+const CDN_CHUNK: i32 = media::FAST_CHUNK;
+
 fn follow_cdn_redirect(
     handle: u64,
     api_id: i32,
@@ -535,15 +537,43 @@ fn follow_cdn_redirect(
     let staged = media::StagedDownload::new(dest)?;
     mono_proto_runtime::rpc::with_live_transport(&mut slot, || {
         mono_proto_runtime::rpc::with_rpc_timeout_secs(45, || {
+            let mut pending = std::collections::VecDeque::new();
+            let mut previous_offset = None;
             receive_cdn_parts(
                 job,
                 dest,
                 &staged,
                 |offset| {
+                    let retry = previous_offset.replace(offset) == Some(offset);
+                    if !retry && pending.is_empty() {
+                        let requests = (0..4)
+                            .map(|part| offset + part * i64::from(CDN_CHUNK))
+                            .take_while(|&at| {
+                                at == offset
+                                    || mono_proto_media::download::check_download_byte_limit(at)
+                                        .is_ok()
+                            })
+                            .map(|at| {
+                                media::get_cdn_file_request(job.file_token.clone(), at, CDN_CHUNK)
+                            })
+                            .collect();
+                        let results = api_invoke::invoke_api_batch_without_updates::<
+                            _,
+                            UploadCdnFile,
+                        >(&mut snap, api_id, requests)?;
+                        pending.extend(results);
+                    }
+                    if !retry {
+                        let Some(result) = pending.pop_front() else {
+                            return Err(MtprotoError::Message("missing CDN batch result".into()));
+                        };
+                        return media::cdn_file_bytes(result?);
+                    }
+                    // Reupload retries the current offset, not the rest of the window.
                     let response: UploadCdnFile = api_invoke::invoke_api_without_updates(
                         &mut snap,
                         api_id,
-                        media::get_cdn_file_request(job.file_token.clone(), offset, media::CHUNK),
+                        media::get_cdn_file_request(job.file_token.clone(), offset, CDN_CHUNK),
                     )?;
                     media::cdn_file_bytes(response)
                 },
@@ -619,7 +649,7 @@ fn receive_cdn_parts(
             return Err(MtprotoError::Message("cancelled".into()));
         }
         media::decrypt_cdn_part(&job.encryption_key, &job.encryption_iv, offset, &mut part)?;
-        if part.len() > media::CHUNK as usize
+        if part.len() > CDN_CHUNK as usize
             || !media::verify_cdn_part(&job.file_hashes, offset, &part)
         {
             return Err(MtprotoError::Message("CDN hash verification failed".into()));
@@ -631,7 +661,7 @@ fn receive_cdn_parts(
             .map_err(|e| MtprotoError::Message(e.to_string()))?;
         out.write_all(&part)
             .map_err(|e| MtprotoError::Message(e.to_string()))?;
-        if part.len() < media::CHUNK as usize {
+        if part.len() < CDN_CHUNK as usize {
             break;
         }
         offset += part.len() as i64;

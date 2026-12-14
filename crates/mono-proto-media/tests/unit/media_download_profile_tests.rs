@@ -15,11 +15,20 @@ fn download_profiles_bound_part_size_and_concurrency() {
     );
     assert_eq!(download_window(DownloadProfile::User).chunk, 512 * 1024);
     assert_eq!(download_window(DownloadProfile::User).in_flight, 8);
-    for profile in [DownloadProfile::Ordinary, DownloadProfile::Background] {
-        let window = download_window(profile);
-        assert_eq!(window.chunk, DEFAULT_CHUNK);
-        assert_eq!(window.in_flight, 4);
-    }
+    assert_eq!(
+        download_window(DownloadProfile::Ordinary),
+        DownloadWindow {
+            chunk: 256 * 1024,
+            in_flight: 4,
+        }
+    );
+    assert_eq!(
+        download_window(DownloadProfile::Background),
+        DownloadWindow {
+            chunk: DEFAULT_CHUNK,
+            in_flight: 4,
+        }
+    );
     assert_eq!(
         download_window(DownloadProfile::Thumb),
         DownloadWindow {

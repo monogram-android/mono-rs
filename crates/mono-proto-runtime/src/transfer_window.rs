@@ -25,8 +25,8 @@ pub struct DownloadWindow {
     pub in_flight: usize,
 }
 
-/// Visible, playing, and user files use 512 KiB and 8 parts. Other files stay
-/// at 128 KiB, and a thumb is one request.
+/// Visible, playing, and user files use 512 KiB and 8 parts. Ordinary files
+/// use 256 KiB and 4 parts; background files and thumbnails use 128 KiB.
 /// https://core.telegram.org/api/files
 pub fn window_candidate(
     chunk: i32,
@@ -47,7 +47,11 @@ pub fn download_window(profile: DownloadProfile) -> DownloadWindow {
             chunk: DEFAULT_CHUNK,
             in_flight: 1,
         },
-        DownloadProfile::Ordinary | DownloadProfile::Background => DownloadWindow {
+        DownloadProfile::Ordinary => DownloadWindow {
+            chunk: 256 * 1024,
+            in_flight: 4,
+        },
+        DownloadProfile::Background => DownloadWindow {
             chunk: DEFAULT_CHUNK,
             in_flight: 4,
         },

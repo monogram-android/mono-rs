@@ -105,6 +105,7 @@ pub fn get_dialogs(
         offset_id,
         offset_peer_id,
         folder_id,
+        40,
         PinnedDialogs::BestEffort,
     )
     .map(|page| page.chats)
@@ -131,6 +132,7 @@ pub fn get_dialogs_page(
         offset_id,
         offset_peer_id,
         folder_id,
+        40,
         PinnedDialogs::Required,
     )
 }
@@ -152,6 +154,7 @@ pub fn get_dialogs_page_with_pins(
     offset_id: i32,
     offset_peer_id: i64,
     folder_id: Option<i32>,
+    limit: i32,
     pins: PinnedDialogs,
 ) -> Result<DialogsPageDto, MtprotoError> {
     let offset_peer = if offset_peer_id == 0 {
@@ -169,7 +172,7 @@ pub fn get_dialogs_page_with_pins(
         offset_date,
         offset_id,
         offset_peer: Box::new(offset_peer),
-        limit: 40,
+        limit: limit.clamp(1, 100),
         hash: 0,
     };
     let head = offset_date == 0 && offset_id == 0 && offset_peer_id == 0;

@@ -73,6 +73,7 @@ fn first_chats_page(
                     0,
                     0,
                     Some(folder_id),
+                    40,
                     pins,
                 )
             })
@@ -491,6 +492,7 @@ pub fn load_more_chats(
         offset_id,
         offset_peer_id,
         folder_id,
+        40,
         PinnedDialogs::BestEffort,
     )
     .map(|page| page.chats)
@@ -503,12 +505,12 @@ pub fn load_more_chats_page(
     offset_peer_id: i64,
     folder_id: i32,
 ) -> Result<DialogsPageDto, MtprotoError> {
-    let pins = if scheduler::current_class() == scheduler::RequestClass::BackgroundRead {
-        PinnedDialogs::BestEffort
+    let (limit, pins) = if scheduler::current_class() == scheduler::RequestClass::BackgroundRead {
+        (100, PinnedDialogs::BestEffort)
     } else {
-        PinnedDialogs::Required
+        (40, PinnedDialogs::Required)
     };
-    more_chats_page(handle, offset_date, offset_id, offset_peer_id, folder_id, pins)
+    more_chats_page(handle, offset_date, offset_id, offset_peer_id, folder_id, limit, pins)
 }
 
 fn more_chats_page(
@@ -517,6 +519,7 @@ fn more_chats_page(
     offset_id: i32,
     offset_peer_id: i64,
     folder_id: i32,
+    limit: i32,
     pins: PinnedDialogs,
 ) -> Result<DialogsPageDto, MtprotoError> {
     with_read_lane(handle, |state| {
@@ -532,6 +535,7 @@ fn more_chats_page(
                     offset_id,
                     offset_peer_id,
                     (folder_id >= 0).then_some(folder_id),
+                    limit,
                     pins,
                 )
             })

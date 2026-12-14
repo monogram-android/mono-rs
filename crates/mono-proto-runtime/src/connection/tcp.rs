@@ -228,6 +228,11 @@ impl ObfuscatedTcp {
 
 impl Connection for ObfuscatedTcp {
     fn send(&mut self, packet: &[u8]) -> Result<(), TransportError> {
+        if let Some(ms) = crate::rpc_timeout::reuse_remaining_ms()
+            .map_err(|error| TransportError::Connection(error.to_string()))?
+        {
+            self.set_io_timeout_ms(ms);
+        }
         check_open()?;
         crate::request_control::register(&self.stream)?;
         match &mut self.inner {
@@ -249,6 +254,7 @@ impl Connection for ObfuscatedTcp {
                 Ok(result) => return Ok(result),
                 Err(error)
                     if std::time::Instant::now() < deadline
+                        && crate::rpc_timeout::reuse_deadline().is_none()
                         && is_waitable_io(&error.to_string()) =>
                 {
                     continue;

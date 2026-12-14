@@ -4,6 +4,38 @@ use std::cell::Cell;
 // A process-wide atomic let getHistory(8s) steal download_media(45s) mid-wait.
 thread_local! {
     static RPC_TIMEOUT_SECS: Cell<u64> = const { Cell::new(20) };
+    static REUSE_DEADLINE: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+}
+
+pub fn with_reuse_budget<T>(budget: std::time::Duration, body: impl FnOnce() -> T) -> T {
+    REUSE_DEADLINE.with(|cell| {
+        struct Restore<'a>(&'a Cell<Option<std::time::Instant>>, Option<std::time::Instant>);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let deadline = std::time::Instant::now() + budget;
+        let previous = cell.replace(Some(cell.get().map_or(deadline, |outer| outer.min(deadline))));
+        let _restore = Restore(cell, previous);
+        body()
+    })
+}
+
+pub(crate) fn reuse_deadline() -> Option<std::time::Instant> {
+    REUSE_DEADLINE.with(Cell::get)
+}
+
+pub(crate) fn reuse_remaining_ms() -> Result<Option<u64>, crate::MtprotoError> {
+    reuse_deadline().map(|deadline| {
+        let ms = deadline.saturating_duration_since(std::time::Instant::now()).as_millis() as u64;
+        // The transport applies a 50 ms minimum socket timeout.
+        if ms < 50 {
+            Err(crate::MtprotoError::Message("RPC timeout: optional read budget".into()))
+        } else {
+            Ok(ms)
+        }
+    }).transpose()
 }
 
 pub fn with_rpc_timeout_secs<T>(secs: u64, body: impl FnOnce() -> T) -> T {

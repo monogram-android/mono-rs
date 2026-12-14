@@ -28,6 +28,64 @@ fn new_server_session_retires_update_catch_up_on_the_same_transport() {
 }
 
 #[test]
+fn optional_read_does_not_replace_a_parked_transport_for_another_dc() {
+    use std::time::Duration;
+    use mono_proto_session::{OsRandom, Snapshot};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let transport = super::super::framing::open_live_addr(
+        2, &listener.local_addr().unwrap().to_string(), None, 1,
+    ).unwrap();
+    let (_peer, _) = listener.accept().unwrap();
+    let mut slot = Some(transport);
+    let mut snapshot = Snapshot::new(3, &mut OsRandom).unwrap();
+    snapshot.auth_key = Some(vec![7; 256]);
+    let result = super::super::live::with_live_transport(&mut slot, || {
+        crate::rpc_timeout::with_reuse_budget(Duration::from_millis(700), || {
+            super::invoke_raw_with_retry_factory(&mut snapshot, true, |_| {
+                panic!("optional read must not send on an unrelated transport")
+            })
+        })
+    });
+    assert!(matches!(result, Err(crate::MtprotoError::Message(message)) if message == "optional read requires a live transport"));
+    assert_eq!(slot.unwrap().dc_id, 2);
+}
+
+#[test]
+fn optional_read_retires_a_silent_transport_without_reconnecting() {
+    use mono_proto_session::{OsRandom, Snapshot};
+    use std::time::{Duration, Instant};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let transport = super::super::framing::open_live_addr(
+        2,
+        &listener.local_addr().unwrap().to_string(),
+        None,
+        1,
+    )
+    .unwrap();
+    let (_peer, _) = listener.accept().unwrap();
+    let mut slot = Some(transport);
+    let mut snapshot = Snapshot::new(2, &mut OsRandom).unwrap();
+    snapshot.auth_key = Some(vec![7; 256]);
+    let started = Instant::now();
+    let mut sends = 0;
+    let result = super::super::live::with_live_transport(&mut slot, || {
+        crate::rpc_timeout::with_reuse_budget(Duration::from_millis(120), || {
+            super::invoke_raw_with_retry_factory(&mut snapshot, true, |fresh| {
+                assert!(!fresh);
+                sends += 1;
+                Ok(vec![1; 4])
+            })
+        })
+    });
+    assert!(result.is_err());
+    assert_eq!(sends, 1);
+    assert!(slot.is_none());
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
 fn streaming_refill_is_sent_before_waiting_for_another_packet() {
     use mono_proto_crypto::{Direction, MessageToEncrypt, encrypt_message};
     use mono_proto_engine::{Engine, ExponentialBackoff};

@@ -201,12 +201,14 @@ pub fn recv_framed(
                 } else {
                     attempt_deadline.saturating_duration_since(now).as_millis() as u64
                 };
-                conn.set_io_timeout_ms(wait_ms.max(50));
+                let strict_ms = crate::rpc_timeout::reuse_remaining_ms()?;
+                conn.set_io_timeout_ms(strict_ms.unwrap_or_else(|| wait_ms.max(50)));
                 let n = match conn.receive(recv_buf) {
                     Ok(n) => n,
                     Err(e) if is_waitable_io(&e.to_string()) => {
                         let last_ctor = LAST_INBOUND_CTOR.with(|c| c.get());
-                        if fail_fast_idle(reused, *received, needed, available, last_ctor)
+                        if strict_ms.is_some()
+                            || fail_fast_idle(reused, *received, needed, available, last_ctor)
                             || idle_empty_first_byte(*received, needed, available)
                             || idle_needs_liveness_probe(*received, needed, available, last_ctor)
                         {

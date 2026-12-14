@@ -68,6 +68,12 @@ pub fn set_update_catch_up(dc_id: i32, completed_at: Option<Instant>) {
     });
 }
 
+pub(crate) fn has_live(dc_id: i32) -> bool {
+    LIVE.with(|cell| {
+        cell.borrow().last().and_then(Option::as_ref).is_some_and(|transport| transport.dc_id == dc_id)
+    })
+}
+
 pub fn take_live(dc_id: i32) -> Option<LiveTransport> {
     LIVE.with(|cell| {
         let mut stack = cell.borrow_mut();

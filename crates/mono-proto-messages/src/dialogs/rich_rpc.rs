@@ -7,7 +7,7 @@ use std::collections::HashSet;
 
 use super::{history::message_rows, message_map::format_rich_message};
 use crate::peers::{self, CachedPeer, peer_chat_id};
-use crate::{MessageDto, MtprotoError, api_invoke, media, rpc};
+use crate::{MessageDto, MtprotoError, api_invoke, media};
 
 pub(crate) fn partial_messages(response: &MessagesMessages) -> HashSet<(i64, i32)> {
     message_rows(response)
@@ -38,8 +38,10 @@ pub(crate) fn fill_rich_text(
     }) else {
         return;
     };
-    let fetched =
-        rpc::with_rpc_timeout_secs(1, || fetch_rich_text(snapshot, api_id, peers, user_id, dto));
+    let fetched = mono_proto_runtime::rpc_timeout::with_reuse_budget(
+        std::time::Duration::from_millis(700),
+        || fetch_rich_text(snapshot, api_id, peers, user_id, dto),
+    );
     if let Ok(Some(formatted)) = fetched {
         dto.is_rich = Some(true);
         dto.text = Some(formatted.text);

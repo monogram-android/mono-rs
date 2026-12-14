@@ -219,22 +219,32 @@ where
             max_attempts: 3,
         },
     };
+    let reuse_deadline = crate::rpc_timeout::reuse_deadline();
+    crate::rpc_timeout::reuse_remaining_ms()?;
+    if reuse_deadline.is_some() && !super::live::has_live(snapshot.dc_id) {
+        return Err(MtprotoError::Message("optional read requires a live transport".into()));
+    }
     let mut last_error: Option<MtprotoError> = None;
     let mut reconnect_attempts = 0;
     let started = std::time::Instant::now();
-    let overall_deadline = started + std::time::Duration::from_secs(timeout_secs);
-    let hard_cap = started
-        + std::time::Duration::from_secs(timeout_secs.saturating_mul(2).max(timeout_secs + 8));
+    let overall_deadline =
+        reuse_deadline.unwrap_or(started + std::time::Duration::from_secs(timeout_secs));
+    let hard_cap = reuse_deadline.unwrap_or(
+        started + std::time::Duration::from_secs(timeout_secs.saturating_mul(2).max(timeout_secs + 8)),
+    );
     let dc_for_eps = snapshot.dc_id;
-    let pinned = resolved_same_ip_endpoints(dc_for_eps);
-    let pinned_refs: Vec<&str> = pinned.iter().map(|s| s.as_ref()).collect();
-    let extras: Vec<crate::dns_endpoints::TxtEndpoint> =
-        crate::dns_endpoints::endpoints_for(dc_for_eps)
+    let (same_ip_tries, extras) = if reuse_deadline.is_some() {
+        (1, Vec::new())
+    } else {
+        let pinned = resolved_same_ip_endpoints(dc_for_eps);
+        let pinned_refs: Vec<&str> = pinned.iter().map(|s| s.as_ref()).collect();
+        let extras = crate::dns_endpoints::endpoints_for(dc_for_eps)
             .into_iter()
             .filter(|e| extra_reconnect_same_host(&pinned_refs, &e.addr))
             .take(3)
             .collect();
-    let same_ip_tries = pinned.len().min(3).max(1);
+        (pinned.len().min(3).max(1), extras)
+    };
     let max_attempts = same_ip_tries + extras.len();
     let mut supervisor = ConnectionSupervisor::acquire(snapshot.dc_id)?;
     for attempt in 0..max_attempts {
@@ -271,6 +281,9 @@ where
             crate::perf::count("rpc.reconnect.attempt");
         }
         let opened = supervisor.connect(|| {
+            if reuse_deadline.is_some() {
+                return Err(MtprotoError::Message("optional read requires a live transport".into()));
+            }
             if attempt < same_ip_tries {
                 // Same host:port as the live session. Rotating 443→5222→80 after a
                 // stall is what produced recv=0 on :80 / :5222 through the emulator path.
@@ -1172,6 +1185,7 @@ pub fn invoke_until_result<P: mono_proto_engine::RetryPolicy>(
         transport.last_io = std::time::Instant::now();
     }
     loop {
+        crate::rpc_timeout::reuse_remaining_ms()?;
         check_silent_requests(
             engine,
             transport,

@@ -163,10 +163,12 @@ fn viewer_pages_encode_opaque_offsets_and_bounded_limits() {
     use mono_proto::codec::{Decoder, Limits, TlDecode};
     use mono_proto::latest::api::{InputPeer, InputPeerSelfConstructor};
     for offset in [None, Some("opaque+/=cursor")] {
+        let filter = offset.map(|_| ReactionChoiceDto { emoticon: String::new(), document_id: 17 });
         let request = reaction_page_request(
             InputPeer::InputPeerSelf(InputPeerSelfConstructor {}),
             37,
             offset,
+            filter.as_ref(),
         );
         let bytes = crate::rpc::encode_boxed_bytes(&request).unwrap();
         let mut decoder = Decoder::new(&bytes, Limits::default()).unwrap();
@@ -177,6 +179,7 @@ fn viewer_pages_encode_opaque_offsets_and_bounded_limits() {
         let row = MessagesGetMessageReactionsListRequest::decode(&mut decoder).unwrap();
         decoder.finish().unwrap();
         assert_eq!(row.offset.as_deref(), offset);
+        assert_eq!(row.reaction.is_some(), filter.is_some());
         assert_eq!(row.limit, 50);
         assert_eq!(row.id, 37);
         let request = poll_page_request(

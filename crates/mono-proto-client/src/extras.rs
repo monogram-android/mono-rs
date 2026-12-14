@@ -206,16 +206,27 @@ pub fn get_message_reactions_page(
     message_id: i32,
     offset: Option<String>,
 ) -> Result<mono_proto_messages::extras_rpc::ReactionPeersDto, MtprotoError> {
+    get_filtered_message_reactions_page(handle, chat_id, message_id, offset, None)
+}
+
+pub fn get_filtered_message_reactions_page(
+    handle: u64,
+    chat_id: i64,
+    message_id: i32,
+    offset: Option<String>,
+    filter: Option<&crate::ReactionChoiceDto>,
+) -> Result<mono_proto_messages::extras_rpc::ReactionPeersDto, MtprotoError> {
     with_client_mut(handle, |state| {
         call_with_migrate(state, |state| {
             with_peer_refresh(state, chat_id, |state| {
-                mono_proto_messages::extras_rpc::get_message_reactions_page(
+                mono_proto_messages::extras_rpc::get_filtered_message_reactions_page(
                     &mut state.snapshot,
                     state.api_id,
                     &state.peers,
                     chat_id,
                     message_id,
                     offset.as_deref(),
+                    filter,
                 )
             })
         })

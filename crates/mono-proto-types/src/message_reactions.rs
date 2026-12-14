@@ -17,11 +17,13 @@ pub fn reactions_to_json(reactions: Option<&MessageReactions>) -> Option<String>
                 "e": e.emoticon,
                 "c": rc.count,
                 "me": chosen,
+                "list": body.can_see_list.is_some(),
             })),
             Reaction::ReactionCustomEmoji(e) => rows.push(json!({
                 "d": e.document_id,
                 "c": rc.count,
                 "me": chosen,
+                "list": body.can_see_list.is_some(),
             })),
             _ => {}
         }

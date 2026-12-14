@@ -817,16 +817,26 @@ fn reaction_page_request(
     peer: mono_proto::latest::api::InputPeer,
     id: i32,
     offset: Option<&str>,
+    filter: Option<&ReactionChoiceDto>,
 ) -> MessagesGetMessageReactionsListRequest {
+    let reaction = filter.map(|filter| Box::new(if filter.document_id != 0 {
+        Reaction::ReactionCustomEmoji(ReactionCustomEmojiConstructor {
+            document_id: filter.document_id,
+        })
+    } else {
+        Reaction::ReactionEmoji(ReactionEmojiConstructor {
+            emoticon: filter.emoticon.clone(),
+        })
+    }));
     MessagesGetMessageReactionsListRequest {
-        flags: if offset.is_some() {
+        flags: (if offset.is_some() {
             MessagesGetMessageReactionsListRequest::OFFSET_FLAG
         } else {
             0
-        },
+        }) | if reaction.is_some() { MessagesGetMessageReactionsListRequest::REACTION_FLAG } else { 0 },
         peer: Box::new(peer),
         id,
-        reaction: None,
+        reaction,
         offset: offset.map(str::to_owned),
         limit: 50,
     }
@@ -869,6 +879,18 @@ pub fn get_message_reactions_page(
     message_id: i32,
     offset: Option<&str>,
 ) -> Result<ReactionPeersDto, MtprotoError> {
+    get_filtered_message_reactions_page(snapshot, api_id, peers, chat_id, message_id, offset, None)
+}
+
+pub fn get_filtered_message_reactions_page(
+    snapshot: &mut Snapshot,
+    api_id: i32,
+    peers: &HashMap<i64, CachedPeer>,
+    chat_id: i64,
+    message_id: i32,
+    offset: Option<&str>,
+    filter: Option<&ReactionChoiceDto>,
+) -> Result<ReactionPeersDto, MtprotoError> {
     if message_id <= 0 {
         return Err(MtprotoError::Message("message id required".into()));
     }
@@ -876,15 +898,20 @@ pub fn get_message_reactions_page(
     let response: MessagesMessageReactionsList = api_invoke::invoke_api(
         snapshot,
         api_id,
-        reaction_page_request(input_peer_from_cached(cached), message_id, offset),
+        reaction_page_request(input_peer_from_cached(cached), message_id, offset, filter),
     )?;
     let MessagesMessageReactionsList::MessagesMessageReactionsList(body) = response else {
         return Err(MtprotoError::Message(
             "unexpected messageReactionsList".into(),
         ));
     };
-    let titles: HashMap<i64, crate::CompactString> =
+    let mut titles: HashMap<i64, crate::CompactString> =
         vector_boxed_items(&body.users).map(user_title).collect();
+    titles.extend(vector_boxed_items(&body.chats).filter_map(|chat| match chat {
+        TlChat::Chat(chat) => Some((peers::chat_id_for_chat(chat.id), chat.title.as_str().into())),
+        TlChat::Channel(chat) => Some((peers::chat_id_for_channel(chat.id), chat.title.as_str().into())),
+        _ => None,
+    }));
     let mut peers_out = Vec::new();
     for row in vector_boxed_items(&body.reactions) {
         let MessagePeerReaction::MessagePeerReaction(item) = row else {

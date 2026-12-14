@@ -218,6 +218,18 @@ impl<'a> LaneWaiter<'a> {
             .wake
             .wait_for(&mut self.gate.state.lock(), Duration::from_millis(5));
     }
+
+    fn wait_single_lane(&self, timeout: Duration) {
+        let mut state = self.gate.state.lock();
+        let now = self.gate.clock.now_ms();
+        let next = state
+            .waiters
+            .iter()
+            .min_by_key(|waiter| waiter.order_at(now));
+        if state.busy || !next.is_some_and(|waiter| waiter.ticket == self.ticket) {
+            self.gate.wake.wait_for(&mut state, timeout);
+        }
+    }
 }
 
 impl Drop for LaneWaiter<'_> {
@@ -308,6 +320,12 @@ impl LaneGate {
     /// Blocks until this request's class holds the lane.
     pub fn acquire(&self, class: RequestClass) -> Result<LaneGuard<'_>, MtprotoError> {
         let waiter = self.enqueue(class)?;
+        // Bound requests still discover cancellation and promotion through polling.
+        let timeout = Duration::from_millis(if crate::request_control::current_id() == 0 {
+            20
+        } else {
+            5
+        });
         loop {
             crate::request_control::check().map_err(|e| MtprotoError::Message(e.to_string()))?;
             if let Some(promoted) = crate::request_control::promoted_class() {
@@ -316,7 +334,7 @@ impl LaneGate {
             if let Some(guard) = waiter.try_acquire() {
                 return Ok(guard);
             }
-            waiter.wait();
+            waiter.wait_single_lane(timeout);
         }
     }
 }

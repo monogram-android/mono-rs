@@ -3,10 +3,7 @@ use mono_proto::latest::api::{
     RichMessage,
 };
 use mono_proto_session::Snapshot;
-use std::{
-    collections::HashSet,
-    time::{Duration, Instant},
-};
+use std::collections::HashSet;
 
 use super::{history::message_rows, message_map::format_rich_message};
 use crate::peers::{self, CachedPeer, peer_chat_id};
@@ -34,29 +31,23 @@ pub(crate) fn fill_rich_text(
     partial: &HashSet<(i64, i32)>,
     dtos: &mut [MessageDto],
 ) {
-    let candidates = dtos.iter_mut().filter(|dto| {
+    let Some(dto) = dtos.iter_mut().find(|dto| {
         partial.contains(&(dto.chat_id, dto.id))
             || (dto.media_kind.as_deref() == Some("unsupported")
                 && dto.text.as_ref().is_none_or(|text| text.is_empty()))
-    });
-    let started = Instant::now();
-    for dto in candidates.take(3) {
-        // Budget one second for each request and stop starting new work after the first second.
-        if started.elapsed() >= Duration::from_secs(1) {
-            break;
-        }
-        let fetched = rpc::with_rpc_timeout_secs(1, || {
-            fetch_rich_text(snapshot, api_id, peers, user_id, dto)
-        });
-        if let Ok(Some(formatted)) = fetched {
-            dto.is_rich = Some(true);
-            dto.text = Some(formatted.text);
-            dto.entities_json = (!formatted.entities.is_empty())
-                .then(|| serde_json::to_string(formatted.entities.as_slice()).ok())
-                .flatten();
-            if dto.media_kind.as_deref() == Some("unsupported") {
-                dto.media_kind = None;
-            }
+    }) else {
+        return;
+    };
+    let fetched =
+        rpc::with_rpc_timeout_secs(1, || fetch_rich_text(snapshot, api_id, peers, user_id, dto));
+    if let Ok(Some(formatted)) = fetched {
+        dto.is_rich = Some(true);
+        dto.text = Some(formatted.text);
+        dto.entities_json = (!formatted.entities.is_empty())
+            .then(|| serde_json::to_string(formatted.entities.as_slice()).ok())
+            .flatten();
+        if dto.media_kind.as_deref() == Some("unsupported") {
+            dto.media_kind = None;
         }
     }
 }

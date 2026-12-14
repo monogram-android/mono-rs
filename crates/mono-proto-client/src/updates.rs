@@ -583,6 +583,7 @@ fn trace_update_stage<T>(stage: &str, run: impl FnOnce() -> T) -> T {
 }
 
 pub fn drain_updates(handle: u64) -> Result<UpdateDrainDto, MtprotoError> {
+    mono_proto_media::perf::count("updates.drain_calls");
     drain_updates_with(
         handle,
         recovery_now,

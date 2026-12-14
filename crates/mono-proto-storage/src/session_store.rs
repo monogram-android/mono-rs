@@ -140,6 +140,8 @@ impl FileSessionStore {
         })();
         if result.is_err() {
             let _ = fs::remove_file(&tmp);
+        } else {
+            crate::perf::gauge("session_save.bytes", bytes.len() as i64);
         }
         result.map_err(|e| SessionError::Persistence(e.to_string()))
     }

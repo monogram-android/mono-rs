@@ -6,8 +6,10 @@ fn records_windows_bounded_samples_and_noops_when_disabled() {
     set_enabled(false);
     span("off").with(|| ());
     count("off");
-    let disabled = snapshot_json(true);
-    assert!(!disabled.contains("\"op\":\"off\""), "{disabled}");
+    gauge("off", 123);
+    let disabled: serde_json::Value = serde_json::from_str(&snapshot_json(true)).expect("json");
+    assert_eq!(disabled["gauges"], serde_json::json!([]));
+    assert_eq!(disabled["ops"], serde_json::json!([]));
 
     set_enabled(true);
     span("unit").with(|| std::thread::sleep(std::time::Duration::from_millis(1)));
@@ -38,9 +40,18 @@ fn records_windows_bounded_samples_and_noops_when_disabled() {
     let emptied = snapshot_json(true);
     assert!(!emptied.contains("\"op\":\"unit\""), "{emptied}");
     span("kept").with(|| ());
-    let kept = snapshot_json(false);
-    assert!(kept.contains("\"op\":\"kept\""), "{kept}");
-    let again = snapshot_json(true);
-    assert!(again.contains("\"op\":\"kept\""), "{again}");
+    gauge("session_save.bytes", 100);
+    gauge("session_save.bytes", 120);
+    for reset in [false, true] {
+        let json = snapshot_json(reset);
+        let snapshot: serde_json::Value = serde_json::from_str(&json).expect("json");
+        assert!(json.contains("\"op\":\"kept\""), "{json}");
+        assert_eq!(
+            snapshot["gauges"],
+            serde_json::json!([["session_save.bytes", 120]])
+        );
+    }
+    let cleared: serde_json::Value = serde_json::from_str(&snapshot_json(false)).expect("json");
+    assert_eq!(cleared["gauges"], serde_json::json!([]));
     set_enabled(false);
 }

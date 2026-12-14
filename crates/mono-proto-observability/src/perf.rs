@@ -34,6 +34,7 @@ pub struct PerfOp {
 
 static OPS: Mutex<Vec<PerfOp>> = Mutex::new(Vec::new());
 static COUNTERS: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+static GAUGES: Mutex<Vec<(&'static str, i64)>> = Mutex::new(Vec::new());
 
 pub fn set_enabled(enabled: bool) {
     ENABLED.store(enabled, Ordering::Relaxed);
@@ -84,6 +85,17 @@ fn bump(op: &str) {
     }
 }
 
+pub fn gauge(op: &'static str, value: i64) {
+    if !enabled() {
+        return;
+    }
+    let mut gauges = GAUGES.lock();
+    match gauges.iter_mut().find(|(name, _)| *name == op) {
+        Some((_, current)) => *current = value,
+        None => gauges.push((op, value)),
+    }
+}
+
 pub fn record(op: &str, micros: u64) {
     let at_us = epoch().elapsed().as_micros() as u64;
     let mut ops = OPS.lock();
@@ -116,6 +128,7 @@ struct Snapshot<'a> {
     at_us: u64,
     ops: &'a [PerfOp],
     counters: &'a [(String, u64)],
+    gauges: &'a [(&'static str, i64)],
 }
 
 /// `reset` clears the table so one dump describes one measurement window.
@@ -123,10 +136,19 @@ pub fn snapshot_json(reset: bool) -> String {
     let now_us = epoch().elapsed().as_micros() as u64;
     let ops = std::mem::take(&mut *OPS.lock());
     let counters = std::mem::take(&mut *COUNTERS.lock());
+    let gauges = {
+        let mut guard = GAUGES.lock();
+        if reset {
+            std::mem::take(&mut *guard)
+        } else {
+            guard.clone()
+        }
+    };
     let snapshot = Snapshot {
         at_us: now_us,
         ops: &ops,
         counters: &counters,
+        gauges: &gauges,
     };
     let json = serde_json::to_string(&snapshot).unwrap_or_else(|_| "{}".into());
     if !reset {

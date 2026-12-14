@@ -264,7 +264,12 @@ fn config_home_options(home_dc: i32, cfg: Config) -> Result<(Vec<TxtEndpoint>, i
     let Config::Config(cfg) = cfg;
     // `tmp_sessions` is the server's permission for parallel main sessions on a
     // non-media DC; opening more than it allows kills the authorization (406).
-    crate::scheduler::set_main_session_allowance(cfg.tmp_sessions);
+    let allowance = crate::scheduler::set_main_session_allowance(cfg.tmp_sessions);
+    crate::perf::gauge(
+        "config.tmp_sessions",
+        i64::from(cfg.tmp_sessions.unwrap_or(-1)),
+    );
+    crate::perf::gauge("config.main_session_allowance", i64::from(allowance));
     let expires = cfg.expires;
     let mut out = Vec::new();
     CDN_ENDPOINTS

@@ -503,14 +503,12 @@ pub fn load_more_chats_page(
     offset_peer_id: i64,
     folder_id: i32,
 ) -> Result<DialogsPageDto, MtprotoError> {
-    more_chats_page(
-        handle,
-        offset_date,
-        offset_id,
-        offset_peer_id,
-        folder_id,
-        PinnedDialogs::Required,
-    )
+    let pins = if scheduler::current_class() == scheduler::RequestClass::BackgroundRead {
+        PinnedDialogs::BestEffort
+    } else {
+        PinnedDialogs::Required
+    };
+    more_chats_page(handle, offset_date, offset_id, offset_peer_id, folder_id, pins)
 }
 
 fn more_chats_page(

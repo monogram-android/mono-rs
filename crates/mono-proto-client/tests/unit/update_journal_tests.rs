@@ -474,6 +474,69 @@ fn admitted_push_evidence_identifies_the_real_persisted_batch_but_not_redelivery
 }
 
 #[test]
+fn due_channel_recovery_runs_despite_live_message_delivery() {
+    let path = temp_session("channel-recovery-during-delivery");
+    let handle = create_client(1, "hash".into(), path.to_string_lossy().into());
+    let client = get_client(handle).unwrap();
+    let chat_id = mono_proto_types::peers::chat_id_for_channel(7);
+    client.main.lock().snapshot.auth_key = Some(vec![1; 256]);
+    {
+        let mut data = client.data.lock();
+        data.home_auth_key = Some(vec![1; 256]);
+        data.user_id = Some(42);
+        data.updates = cursor(100);
+        data.channel_pts.insert(chat_id, 50);
+        data.last_history_chat_id = chat_id;
+        data.channel_recovery.push_back(super::ChannelRecovery {
+            chat_id,
+            due_at: 0,
+            watching: false,
+        });
+    }
+    client
+        .policy
+        .main_session_allowance
+        .store(1, super::Ordering::Relaxed);
+    super::start_updates(handle).unwrap();
+    let mut requests = Vec::new();
+    let drain = super::drain_updates_with(
+        handle,
+        super::recovery_now,
+        std::time::Instant::now,
+        |_, _| {
+            Ok(Some(vec![super::UpdatePacket {
+                body: message_push(11, 101),
+                origin: super::UpdatePacketOrigin::RpcResponse,
+            }]))
+        },
+        |_, _| panic!("unexpected bootstrap"),
+        |_, _, _, _, _, _| panic!("unexpected account difference"),
+        |_, _, _, _, requested_chat, pts| {
+            requests.push((requested_chat, pts));
+            Ok(super::updates_rpc::ChannelDifferencePage {
+                events: Vec::new(),
+                pts: 51,
+                final_page: true,
+                timeout: None,
+                pending_channels: Vec::new(),
+            })
+        },
+    )
+    .unwrap();
+    assert_eq!(requests, [(chat_id, 50)]);
+    let [batch] = drain.batches.as_slice() else {
+        panic!("expected one batch");
+    };
+    assert!(batch.events.iter().any(|event| matches!(event,
+        UpdateEventDto::NewMessage { message } if message.id == 11
+    )));
+    assert_eq!(batch.channel_pts_after[0].pts, 51);
+    acknowledge_update_batch(handle, batch.account_generation, batch.batch_id).unwrap();
+    destroy_client(handle);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
 fn reconnect_requires_a_new_difference_before_admitting_live_recovery_evidence() {
     use mono_proto_runtime::{rpc, tcp};
     use std::net::TcpListener;

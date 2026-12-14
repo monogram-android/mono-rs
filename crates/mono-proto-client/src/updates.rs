@@ -969,10 +969,7 @@ fn drain_updates_with(
         // prevent the common cursor or another channel from progressing.
         let recovery_budget = std::time::Instant::now() + std::time::Duration::from_secs(8);
         for _ in 0..1 {
-            if interactive_request_pending(&client)
-                || defer_recovery
-                || std::time::Instant::now() >= recovery_budget
-            {
+            if interactive_request_pending(&client) || Instant::now() >= recovery_budget {
                 break;
             }
             let index = {
@@ -1079,7 +1076,6 @@ fn drain_updates_with(
         );
         let lazy_batch = if lazy_retry_due(lazy_retry_at, monotonic_now())
             && !interactive_request_pending(&client)
-            && !defer_recovery
             && !needs_difference
         {
             take_lazy_batch(

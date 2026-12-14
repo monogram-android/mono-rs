@@ -56,6 +56,24 @@ fn staging_hands_out_every_part_once() {
 }
 
 #[test]
+fn refill_reads_exactly_one_part_after_acceptance_and_owner_check() {
+    use mono_proto::latest::api::{BoolFalseConstructor, BoolTrueConstructor};
+
+    let _policy = stock_policy();
+    let path = temp_file("refill", FILE_PART_FAST * 2 + 3);
+    let mut staging = open_staging(&item(&path, "document")).unwrap();
+    assert_eq!(staging.next_batch(2).unwrap().unwrap().bytes.len(), 2);
+    let accepted = || Ok(Bool::BoolTrue(BoolTrueConstructor {}));
+    assert!(refill_upload_part(&mut staging, || panic!("rejected part"), Ok(Bool::BoolFalse(BoolFalseConstructor {}))).is_err());
+    assert!(refill_upload_part(&mut staging, || Err(MtprotoError::Message("stale owner".into())), accepted()).is_err());
+    let (index, bytes) = refill_upload_part(&mut staging, || Ok(()), accepted()).unwrap().unwrap();
+    assert_eq!((index, bytes), (2, vec![7; 3]));
+    assert!(refill_upload_part(&mut staging, || Ok(()), accepted()).unwrap().is_none());
+    drop(staging);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn staging_rejects_oversized_photos_and_empty_files() {
     let photo = temp_file("big-photo", PHOTO_MAX as usize + 1);
     let Err(err) = open_staging(&item(&photo, "photo")) else {

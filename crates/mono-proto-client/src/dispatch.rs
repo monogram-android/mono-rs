@@ -1263,8 +1263,8 @@ pub fn save_items(
     api_id: i32,
     items: &[crate::UploadItemDto],
 ) -> Result<Vec<UploadStaging>, MtprotoError> {
-    save_items_with(client, api_id, items, |snapshot, batch| {
-        mono_proto_messages::upload_rpc::save_batch(snapshot, api_id, batch)
+    save_items_staged(client, items, None, |snapshot, staging, check| {
+        mono_proto_messages::upload_rpc::save_streaming(snapshot, api_id, staging, check)
     })
 }
 
@@ -1282,7 +1282,7 @@ pub fn save_items_with(
 
 fn save_items_with_owner(
     client: &Arc<Client>,
-    api_id: i32,
+    _api_id: i32,
     items: &[crate::UploadItemDto],
     expected_owner: Option<UploadOwner>,
     mut accept: impl FnMut(
@@ -1290,7 +1290,25 @@ fn save_items_with_owner(
         &mono_proto_messages::upload_rpc::UploadBatch,
     ) -> Result<(), MtprotoError>,
 ) -> Result<Vec<UploadStaging>, MtprotoError> {
-    let _ = api_id;
+    save_items_staged(client, items, expected_owner, |snapshot, staging, check| {
+        let width = staging.in_flight();
+        upload_batches(staging, width, |batch| {
+            check()?;
+            accept(snapshot, batch)
+        })
+    })
+}
+
+fn save_items_staged(
+    client: &Arc<Client>,
+    items: &[crate::UploadItemDto],
+    expected_owner: Option<UploadOwner>,
+    mut accept: impl FnMut(
+        &mut mono_proto_session::Snapshot,
+        &mut UploadStaging,
+        &mut dyn FnMut() -> Result<(), MtprotoError>,
+    ) -> Result<(), MtprotoError>,
+) -> Result<Vec<UploadStaging>, MtprotoError> {
     let _policy = mono_proto_runtime::transfer_policy::bind(Arc::clone(&client.policy));
     let (home, pfs, owner, upload_owner) = {
         let _gate = client.main_gate.acquire(scheduler::current_class())?;
@@ -1352,35 +1370,30 @@ fn save_items_with_owner(
                     .map(|(_, _, rtt)| rtt);
                 let mut staging =
                     mono_proto_messages::upload_rpc::open_staging_with_rtt(item, rtt)?;
-                let width = staging.in_flight();
-                upload_batches(&mut staging, width, |batch| {
+                let dc_id = io.snapshot.dc_id;
+                let measure = !measured && staging.has_large_part();
+                let result = accept(&mut io.snapshot, &mut staging, &mut || {
                     check_upload_owner(client, upload_owner)?;
                     crate::media_support::check_transfer_flood(
-                        io.snapshot.dc_id,
+                        dc_id,
                         crate::media_support::TransferClass::Upload,
-                    )?;
-                    let result = accept(&mut io.snapshot, batch);
-                    if result.is_ok()
-                        && !measured
-                        && batch.bytes.iter().any(|part| part.len() > 32 * 1024)
-                    {
-                        measured = true;
-                        if let Ok(Some(rtt)) =
-                            mono_proto_runtime::rpc::ping_existing_rtt(&mut io.snapshot)
-                        {
-                            *client.policy.upload_rtt.lock() =
-                                Some((io.snapshot.dc_id, std::time::Instant::now(), rtt));
-                        }
+                    )
+                });
+                if result.is_ok() && measure {
+                    measured = true;
+                    if let Ok(Some(rtt)) = mono_proto_runtime::rpc::ping_existing_rtt(&mut io.snapshot) {
+                        *client.policy.upload_rtt.lock() =
+                            Some((dc_id, std::time::Instant::now(), rtt));
                     }
-                    if let Err(error) = &result {
-                        crate::media_support::note_transfer_flood(
-                            io.snapshot.dc_id,
-                            crate::media_support::TransferClass::Upload,
-                            error,
-                        );
-                    }
-                    result
-                })?;
+                }
+                if let Err(error) = &result {
+                    crate::media_support::note_transfer_flood(
+                        dc_id,
+                        crate::media_support::TransferClass::Upload,
+                        error,
+                    );
+                }
+                result?;
                 out.push(staging);
             }
             Ok(out)
@@ -1874,11 +1887,16 @@ fn send_uploads_with_options(
         )
     };
     let mut activity = UploadActivity::new(&client, chat_id, top_msg_id, &items[0].kind, announce);
-    let staging =
+    let staging = if activity.action.is_some() {
         save_items_with_owner(&client, api_id, &items, Some(owner), |snapshot, batch| {
             activity.report(snapshot, api_id, batch);
             mono_proto_messages::upload_rpc::save_batch(snapshot, api_id, batch)
-        })?;
+        })?
+    } else {
+        save_items_staged(&client, &items, Some(owner), |snapshot, staging, check| {
+            mono_proto_messages::upload_rpc::save_streaming(snapshot, api_id, staging, check)
+        })?
+    };
     let (results, session_id) = with_interactive_client_mut(handle, |state| {
         check_upload_owner(&client, owner)?;
         if state.journal.account_generation != owner.generation || !state.journal.admission_open() {

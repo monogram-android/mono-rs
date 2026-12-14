@@ -444,6 +444,7 @@ pub struct UploadStaging {
     next: i32,
     part_size: usize,
     in_flight: usize,
+    size: u64,
 }
 
 pub fn open_staging(item: &UploadItemDto) -> Result<UploadStaging, MtprotoError> {
@@ -482,10 +483,15 @@ pub fn open_staging_with_rtt(
         next: 0,
         part_size: limits.part_size,
         in_flight: limits.in_flight,
+        size,
     })
 }
 
 impl UploadStaging {
+    pub fn has_large_part(&self) -> bool {
+        self.part_size > 32 * 1024 && self.size > 32 * 1024
+    }
+
     pub fn is_complete(&self) -> bool {
         self.next >= self.parts_total
     }
@@ -516,6 +522,99 @@ impl UploadStaging {
         self.next = end;
         Some(Ok(batch))
     }
+}
+
+pub fn save_streaming(
+    snapshot: &mut Snapshot,
+    api_id: i32,
+    staging: &mut UploadStaging,
+    mut check_owner: impl FnMut() -> Result<(), MtprotoError>,
+) -> Result<(), MtprotoError> {
+    let mut check = || {
+        check_owner()?;
+        crate::request_control::check()
+            .map_err(|_| MtprotoError::Message("request cancelled".into()))
+    };
+    check()?;
+    let Some(initial) = staging.next_batch(staging.in_flight()) else {
+        return Ok(());
+    };
+    let initial = initial?;
+    let file_id = initial.file_id;
+    if initial.big {
+        let parts_total = initial.parts_total;
+        save_streaming_parts(snapshot, api_id, staging, initial, check, |file_part, bytes| {
+            UploadSaveBigFilePartRequest {
+                file_id,
+                file_part,
+                file_total_parts: parts_total,
+                bytes,
+            }
+        })
+    } else {
+        save_streaming_parts(snapshot, api_id, staging, initial, check, |file_part, bytes| {
+            UploadSaveFilePartRequest {
+                file_id,
+                file_part,
+                bytes,
+            }
+        })
+    }
+}
+
+fn save_streaming_parts<Req>(
+    snapshot: &mut Snapshot,
+    api_id: i32,
+    staging: &mut UploadStaging,
+    initial: UploadBatch,
+    mut check: impl FnMut() -> Result<(), MtprotoError>,
+    make: impl Fn(i32, Vec<u8>) -> Req,
+) -> Result<(), MtprotoError>
+where
+    Req: mono_proto::codec::TlEncode + mono_proto::codec::Boxed + Clone,
+{
+    let requests = (initial.offset..)
+        .zip(initial.bytes)
+        .map(|(index, bytes)| make(index, bytes))
+        .collect();
+    let mut failure = None;
+    let results = api_invoke::invoke_api_batch_without_updates_streaming::<_, Bool>(
+        snapshot,
+        api_id,
+        requests,
+        &mut |_, response| {
+            if failure.is_some() {
+                return None;
+            }
+            match refill_upload_part(staging, &mut check, response) {
+                Ok(Some((index, bytes))) => Some(make(index, bytes)),
+                Ok(None) => None,
+                Err(error) => {
+                    failure = Some(error);
+                    None
+                }
+            }
+        },
+    );
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    results?;
+    Ok(())
+}
+
+fn refill_upload_part(
+    staging: &mut UploadStaging,
+    check: impl FnOnce() -> Result<(), MtprotoError>,
+    response: Result<Bool, MtprotoError>,
+) -> Result<Option<(i32, Vec<u8>)>, MtprotoError> {
+    if !matches!(response?, Bool::BoolTrue(_)) {
+        return Err(MtprotoError::Message("upload part rejected".into()));
+    }
+    check()?;
+    Ok(staging.next_batch(1).transpose()?.map(|part| {
+        (part.offset, part.bytes.into_iter().next().expect("one staged part"))
+    }))
 }
 
 pub fn save_batch(

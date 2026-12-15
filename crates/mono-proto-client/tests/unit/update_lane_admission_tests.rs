@@ -3,6 +3,32 @@ use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[test]
+fn admission_age_tracks_only_continuously_eligible_open_gap() {
+    use std::time::{Duration, Instant};
+
+    let mut age = super::ChannelAdmissionAge::default();
+    let now = Instant::now();
+    assert_eq!(age.observe(Some((1, 7)), now), Some(Duration::ZERO));
+    assert_eq!(
+        age.observe(Some((1, 7)), now + Duration::from_secs(5)),
+        Some(Duration::from_secs(5))
+    );
+    assert_eq!(age.observe(None, now + Duration::from_secs(6)), None);
+    assert_eq!(
+        age.observe(Some((1, 7)), now + Duration::from_secs(7)),
+        Some(Duration::ZERO)
+    );
+    assert_eq!(
+        age.observe(Some((1, 8)), now + Duration::from_secs(8)),
+        Some(Duration::ZERO)
+    );
+    assert_eq!(
+        age.observe(Some((2, 8)), now + Duration::from_secs(9)),
+        Some(Duration::ZERO)
+    );
+}
+
+#[test]
 fn expired_global_gap_is_ready_without_consuming_buffered_packets() {
     use std::time::{Duration, Instant};
 

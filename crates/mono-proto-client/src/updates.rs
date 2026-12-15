@@ -42,6 +42,25 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
+pub(crate) struct ChannelAdmissionAge {
+    candidate: Option<(i64, i64, Instant)>,
+}
+
+impl ChannelAdmissionAge {
+    fn observe(&mut self, candidate: Option<(i64, i64)>, now: Instant) -> Option<Duration> {
+        let Some((session, chat)) = candidate else {
+            self.candidate = None;
+            return None;
+        };
+        let entry = self.candidate.get_or_insert((session, chat, now));
+        if (entry.0, entry.1) != (session, chat) {
+            *entry = (session, chat, now);
+        }
+        Some(now.saturating_duration_since(entry.2))
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct RecoveryAges {
     owner: Option<(Option<i64>, i64)>,
     epoch: Option<u64>,
@@ -339,6 +358,25 @@ fn open_channel_gap_due(data: &ClientData, wall_now: u64, monotonic_now: Instant
             Some(entry) if !entry.watching => entry.due_at <= wall_now,
             _ => data.lazy_channel_recovery.contains(&chat_id),
         }
+}
+
+fn due_open_channel_gap(data: &ClientData, wall: u64, now: Instant) -> Option<(i64, i64)> {
+    if data.user_id.is_none()
+        || !data.updates_started
+        || data.session_dead
+        || !data.journal.admission_open()
+        || data
+            .difference_flood_wait
+            .is_some_and(|(start, wait)| now.saturating_duration_since(start) < wait)
+        || data.journal.has_undelivered()
+        || !data.channel_recovery.iter().any(|entry| {
+            entry.chat_id == data.last_history_chat_id && !entry.watching && entry.due_at <= wall
+        })
+        || !open_channel_gap_due(data, wall, now)
+    {
+        return None;
+    }
+    Some((data.home_session_id, data.last_history_chat_id))
 }
 
 /// A cursor becomes durable only after `getDifference` applies it. Fetching
@@ -727,11 +765,14 @@ fn drain_updates_with(
 ) -> Result<UpdateDrainDto, MtprotoError> {
     let client = get_client(handle)?;
     let recording = mono_proto_media::perf::recording_epoch();
-    if interactive_request_pending(&client) {
-        return Ok(UpdateDrainDto::default());
-    }
     {
         let mut d = client.data.lock();
+        let now = monotonic_now();
+        let candidate = due_open_channel_gap(&d, wall_now(), now);
+        d.channel_admission.observe(candidate, now);
+        if interactive_request_pending(&client) {
+            return Ok(UpdateDrainDto::default());
+        }
         let owner = (d.user_id, d.home_session_id);
         d.recovery_ages.configure(recording, owner.0, owner.1);
         if d.journal.has_undelivered() {

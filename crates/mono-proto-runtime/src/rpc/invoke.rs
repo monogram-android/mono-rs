@@ -660,6 +660,7 @@ fn pump_batch<P: mono_proto_engine::RetryPolicy>(
     completion: &mut BatchCompletion<'_>,
 ) -> Result<Vec<RawBatchResult>, BatchError> {
     LAST_INBOUND_CTOR.with(|c| c.set(0));
+    let mut payload = crate::download_metrics::Attempt::new();
     let mut sent_for_clock = std::collections::BTreeMap::new();
     let mut next_index = bodies.len();
     let mut pending: Vec<(usize, RequestHandle<Vec<u8>>)> = Vec::with_capacity(bodies.len());
@@ -753,6 +754,7 @@ fn pump_batch<P: mono_proto_engine::RetryPolicy>(
                     .map_err(|e| MtprotoError::Message(e.to_string()))?;
                 *send_started = true;
                 send_framed(&mut transport.conn, &mut transport.framing, &sealed)?;
+                payload.sent(outbound.message_id, &outbound.body);
                 if pending_ids.contains(&outbound.message_id) {
                     sent_for_clock
                         .entry(outbound.message_id)
@@ -908,7 +910,7 @@ fn pump_batch<P: mono_proto_engine::RetryPolicy>(
             match event {
                 InboundEvent::RpcResult { req_msg_id, body } => {
                     match engine.receive_result(req_msg_id, body, inbound.message.message_id) {
-                        Ok(()) => {}
+                        Ok(()) => payload.completed(req_msg_id),
                         Err(mono_proto_engine::Error::UnknownRequest(_)) => {}
                         Err(e) => {
                             return Err(MtprotoError::Message(e.to_string()).into());
@@ -926,6 +928,7 @@ fn pump_batch<P: mono_proto_engine::RetryPolicy>(
                         clock,
                         message_id,
                         Some(&mut silent),
+                        Some(&mut payload),
                     )?;
                 }
                 InboundEvent::BadMessage {
@@ -953,11 +956,13 @@ fn pump_batch<P: mono_proto_engine::RetryPolicy>(
                     }
                     for outbound in take_salt_resend(engine, bad_msg_id, clock)? {
                         silent.resent(bad_msg_id, outbound.message_id, std::time::Instant::now());
+                        payload.resent(bad_msg_id, outbound.message_id);
                         let padding = make_padding(outbound.body.len())?;
                         let sealed = engine
                             .seal_outbound(&outbound, &padding)
                             .map_err(|e| MtprotoError::Message(e.to_string()))?;
                         send_framed(&mut transport.conn, &mut transport.framing, &sealed)?;
+                        payload.sent(outbound.message_id, &outbound.body);
                         transport.last_io = std::time::Instant::now();
                     }
                 }
@@ -992,6 +997,7 @@ fn replay_updates_rejection<P: mono_proto_engine::RetryPolicy>(
     clock: &SystemClock,
     message_id: i64,
     mut silent: Option<&mut super::main_policy::SilentRequests>,
+    mut payload: Option<&mut crate::download_metrics::Attempt>,
 ) -> Result<bool, MtprotoError> {
     let resent = take_salt_resend(engine, message_id, clock)?;
     if !resent.is_empty() {
@@ -999,11 +1005,17 @@ fn replay_updates_rejection<P: mono_proto_engine::RetryPolicy>(
             if let Some(silent) = silent.as_mut() {
                 silent.resent(message_id, outbound.message_id, std::time::Instant::now());
             }
+            if let Some(payload) = payload.as_mut() {
+                payload.resent(message_id, outbound.message_id);
+            }
             let padding = make_padding(outbound.body.len())?;
             let sealed = engine
                 .seal_outbound(&outbound, &padding)
                 .map_err(|e| MtprotoError::Message(e.to_string()))?;
             send_framed(conn, framing, &sealed)?;
+            if let Some(payload) = payload.as_mut() {
+                payload.sent(outbound.message_id, &outbound.body);
+            }
         }
         return Ok(true);
     }
@@ -1068,6 +1080,7 @@ fn ingest_update_packet<P: mono_proto_engine::RetryPolicy>(
                     &mut transport.framing,
                     clock,
                     message_id,
+                    None,
                     None,
                 )?;
             }
@@ -1269,6 +1282,7 @@ fn invoke_until_result<P: mono_proto_engine::RetryPolicy>(
     media_rpc: Option<u32>,
 ) -> Result<Vec<u8>, MtprotoError> {
     LAST_INBOUND_CTOR.with(|c| c.set(0));
+    let mut payload = crate::download_metrics::Attempt::new();
     let mut sent_for_clock = std::collections::BTreeMap::new();
     let method = RawMethod { body: request_body };
     let handle = engine
@@ -1354,6 +1368,7 @@ fn invoke_until_result<P: mono_proto_engine::RetryPolicy>(
                 // unknown, even when the transport reports an error.
                 *send_started = true;
                 send_framed(&mut transport.conn, &mut transport.framing, &sealed)?;
+                payload.sent(outbound.message_id, &outbound.body);
                 if handle.message_id() == outbound.message_id {
                     sent_for_clock
                         .entry(outbound.message_id)
@@ -1441,6 +1456,7 @@ fn invoke_until_result<P: mono_proto_engine::RetryPolicy>(
                     let media_error = media_rpc.map(|id| (id, map_rpc_error(&body)));
                     match engine.receive_result(req_msg_id, body, inbound.message.message_id) {
                         Ok(()) => {
+                            payload.completed(req_msg_id);
                             if let Some((id, error)) = media_error {
                                 crate::api_invoke::record_media_rpc_response(id, error.as_ref());
                             }
@@ -1462,6 +1478,7 @@ fn invoke_until_result<P: mono_proto_engine::RetryPolicy>(
                         clock,
                         message_id,
                         Some(&mut silent),
+                        Some(&mut payload),
                     )?;
                 }
                 InboundEvent::BadMessage {
@@ -1492,11 +1509,13 @@ fn invoke_until_result<P: mono_proto_engine::RetryPolicy>(
                     }
                     for outbound in take_salt_resend(engine, bad_msg_id, clock)? {
                         silent.resent(bad_msg_id, outbound.message_id, std::time::Instant::now());
+                        payload.resent(bad_msg_id, outbound.message_id);
                         let padding = make_padding(outbound.body.len())?;
                         let sealed = engine
                             .seal_outbound(&outbound, &padding)
                             .map_err(|e| MtprotoError::Message(e.to_string()))?;
                         send_framed(&mut transport.conn, &mut transport.framing, &sealed)?;
+                        payload.sent(outbound.message_id, &outbound.body);
                         transport.last_io = std::time::Instant::now();
                     }
                     // A rejected ping/ack is not evidence that the RPC failed.

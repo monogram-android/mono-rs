@@ -153,10 +153,12 @@ fn invoke_media_batch_even_odd(
     let timeout = mono_proto_runtime::rpc::rpc_timeout_secs();
     let class = mono_proto_runtime::scheduler::current_class();
     let request_id = mono_proto_runtime::request_control::current_id();
+    let measurement = mono_proto_runtime::download_metrics::current();
     let run = |snapshot: &mut mono_proto_session::Snapshot,
                slot: &mut Option<mono_proto_runtime::rpc::LiveTransport>,
                requests,
                on_chunk: &mut dyn FnMut(_, _) -> _| {
+        let _measurement = mono_proto_runtime::download_metrics::bind(measurement.clone());
         let _policy = mono_proto_runtime::transfer_policy::bind(client.policy.clone());
         mono_proto_runtime::request_control::with_shared_binding(request_id, || {
             mono_proto_runtime::scheduler::with_class(class, || {
@@ -226,6 +228,7 @@ pub fn download_media_range_on_lane_dc(
     offset: Option<i64>,
     target_dc: i32,
 ) -> Result<String, MtprotoError> {
+    let _measurement = mono_proto_runtime::download_metrics::scope();
     loop {
         let _span = mono_proto_media::perf::span("media_file");
         let mut io = lock_media_lane(client)?;

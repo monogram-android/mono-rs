@@ -190,6 +190,166 @@ fn receive_batch_part(peer: &mut Peer, session_id: i64, index: i32, initialize: 
 }
 
 #[test]
+fn origin_payload_peak_uses_written_requests_and_correlated_replies() {
+    use crate::api_invoke::{self, wrap_init_connection_without_updates, wrap_without_updates};
+    use crate::download_metrics;
+    use mono_proto::latest::api::{
+        Bool, BoolTrueConstructor, InputDocumentFileLocationConstructor, InputFileLocation,
+        UploadGetFileRequest,
+    };
+
+    const ISOLATED: &str = "MONO_ORIGIN_PAYLOAD_WIRE_ISOLATED";
+    if std::env::var_os(ISOLATED).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "rpc::transport_performance::origin_payload_peak_uses_written_requests_and_correlated_replies"])
+            .env(ISOLATED, "1").output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    fn file(limit: i32) -> UploadGetFileRequest {
+        UploadGetFileRequest {
+            flags: 0,
+            precise: None,
+            cdn_supported: None,
+            location: Box::new(InputFileLocation::InputDocumentFileLocation(
+                InputDocumentFileLocationConstructor {
+                    id: 1,
+                    access_hash: 2,
+                    file_reference: vec![],
+                    thumb_size: String::new(),
+                },
+            )),
+            offset: 0,
+            limit,
+        }
+    }
+    fn receive_file(peer: &mut Peer, session: i64, limit: i32, init: bool) -> i64 {
+        let expected = if init {
+            encode_boxed_bytes(&wrap_init_connection_without_updates(1, file(limit))).unwrap()
+        } else {
+            encode_boxed_bytes(&wrap_without_updates(file(limit))).unwrap()
+        };
+        loop {
+            let message = peer.receive(session);
+            if message.body == expected {
+                return message.message_id;
+            }
+            let ctor = u32::from_le_bytes(message.body[..4].try_into().unwrap());
+            assert!(ctor == MSGS_ACK || ctor == mono_proto::transport::GetFutureSaltsRequest::ID);
+        }
+    }
+    crate::perf::set_enabled(true);
+    crate::perf::snapshot_json(true);
+    for case in ["refill", "single", "cancel", "retry"] {
+        let _scope = download_metrics::scope();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let mut state = snapshot();
+        let session = state.session_id;
+        let peer = std::thread::spawn(move || {
+            let mut peer = Peer::accept(&listener);
+            let first = receive_file(&mut peer, session, 128 * 1024, true);
+            let accepted = encode_boxed_bytes(&BoolTrueConstructor {}).unwrap();
+            if case == "single" {
+                let error = encode_boxed_bytes(&RpcErrorConstructor {
+                    error_code: 420,
+                    error_message: "FLOOD_WAIT_17".into(),
+                })
+                .unwrap();
+                peer.respond_with(first, session, 0, &error);
+            } else {
+                let second = receive_file(&mut peer, session, 256 * 1024, false);
+                peer.respond_with(second, session, 0, &accepted);
+                if case == "refill" || case == "retry" {
+                    let mut refill = receive_file(&mut peer, session, 512 * 1024, false);
+                    let mut first = first;
+                    if case == "retry" {
+                        drop(peer);
+                        peer = Peer::accept(&listener);
+                        // Reconnect replays only the unresolved first request and refill.
+                        first = receive_file(&mut peer, session, 128 * 1024, true);
+                        refill = receive_file(&mut peer, session, 512 * 1024, false);
+                    }
+                    peer.respond_with(refill, session, 1, &accepted);
+                    peer.respond_with(first, session, 2, &accepted);
+                }
+            }
+            peer.socket.read_to_end(&mut Vec::new()).unwrap();
+        });
+        let mut slot = None;
+        with_dc_endpoints_override(2, &[&address, &address], || {
+            with_live_transport(&mut slot, || {
+                if case == "single" {
+                    let result: Result<Bool, _> =
+                        api_invoke::invoke_api_without_updates(&mut state, 1, file(128 * 1024));
+                    assert!(
+                        matches!(result, Err(MtprotoError::Message(message)) if message == "RPC 420: FLOOD_WAIT_17")
+                    );
+                } else if case == "refill" || case == "retry" {
+                    let mut completed = Vec::new();
+                    let results: Vec<Result<Bool, _>> =
+                        api_invoke::invoke_api_batch_without_updates_streaming(
+                            &mut state,
+                            1,
+                            vec![file(128 * 1024), file(256 * 1024)],
+                            &mut |index, result| {
+                                assert!(result.is_ok());
+                                completed.push(index);
+                                (index == 1).then(|| file(512 * 1024))
+                            },
+                        )
+                        .unwrap();
+                    assert_eq!(completed, [1, 2, 0]);
+                    assert_eq!(results.len(), 3);
+                } else {
+                    let id = control::create();
+                    let result = control::with_shared_binding(id, || {
+                        api_invoke::invoke_api_batch_without_updates_consuming(
+                            &mut state,
+                            1,
+                            vec![file(128 * 1024), file(256 * 1024)],
+                            &mut |_, result: Result<Bool, _>| {
+                                assert!(result.is_ok());
+                                control::cancel(id);
+                                Err(MtprotoError::Message("cancelled".into()))
+                            },
+                        )
+                    });
+                    control::release(id);
+                    assert!(
+                        matches!(result, Err(MtprotoError::Message(message)) if message == "cancelled")
+                    );
+                }
+            })
+        });
+        drop(slot);
+        peer.join().unwrap();
+    }
+    let snapshot: serde_json::Value =
+        serde_json::from_str(&crate::perf::snapshot_json(true)).unwrap();
+    let op = snapshot["ops"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|op| op["op"] == "media.origin.peak_requested_payload_bytes")
+        .unwrap();
+    assert_eq!(op["count"], 4);
+    let peaks: Vec<_> = op["samples"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|sample| sample["us"].as_u64().unwrap())
+        .collect();
+    assert_eq!(peaks, [640 * 1024, 128 * 1024, 384 * 1024, 640 * 1024]);
+    crate::perf::set_enabled(false);
+}
+
+#[test]
 fn consuming_batch_refills_one_slot_and_drains_out_of_order() {
     use crate::api_invoke::invoke_api_batch_without_updates_consuming;
     use mono_proto::codec::BoxedDecode;

@@ -248,6 +248,7 @@ fn updates_reader_resends_the_future_salt_query() {
             &SystemClock,
             message_id,
             None,
+            None,
         )
         .expect("resend")
     );
@@ -337,6 +338,7 @@ fn salt_resend_status_probe_uses_the_new_wire_id() {
         &super::SystemClock,
         handle.message_id(),
         Some(&mut silent),
+        None,
     )
     .unwrap();
     let resent_packet = framing.decode(&conn.0).unwrap().payload;

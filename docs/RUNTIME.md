@@ -103,6 +103,41 @@ The credential-free integration tests reproduce Telegram's published [authorizat
 
 Tests that need live Telegram credentials are excluded by default. Runtime adapters, a trusted-key distribution policy and live DC interoperability remain the integrator's job, not part of the protocol core.
 
+## Origin download measurement
+
+With perf recording enabled, `media.origin.peak_requested_payload_bytes` records
+one sample when a scoped logical download ends, including error or cancellation.
+It is the maximum sum of positive `upload.getFile.limit` values whose transport
+writes succeeded and whose authenticated, correlated RPC results have not yet
+been accepted by the engine. Both successful and error replies release capacity
+before acknowledgement IO and consumer callbacks. An aborted attempt releases
+its remaining capacity; retries retain the transfer's peak without accumulating
+old attempts. Salt and service rejection resends retain one logical request slot.
+
+The client scopes message-media downloads (including source refresh and thumbnail
+fallback), wallpapers, and direct origin lane/home-session entry points. Nested
+calls share the outer scope. Both media lanes explicitly inherit that scope;
+independent concurrent downloads have independent peaks. Origin fallback after a
+CDN redirect remains in the same scope, but CDN RPCs do not count. Exact-photo,
+catalog and other callers bypassing these entry points are outside this metric.
+An individual playback range is one call, not an aggregate of later range calls.
+
+The existing JSON schema is unchanged: `samples[].us`, `sum_us` and `max_us` carry
+**bytes** for this fixed operation name; `count` counts transfers with at least
+one fully written origin request. `max_us` is the largest per-transfer peak,
+not the peak across all concurrent transfers. No request, account, file or path
+identifier is emitted. Attribute a measurement arm by isolating its transfer and
+requiring `count == 1`. Samples appear at scope completion, not during the live
+transfer, and are rejected after recording is disabled or restarted. Snapshot
+reset does not change the recording epoch: the terminal sample still describes
+the entire scoped transfer, so start recording/reset before starting the arm.
+
+Queued or discarded refills, pre-send failures, and writes that fail after a
+possible partial send do not count. Requested capacity includes full limits for
+short/EOF replies until they arrive, not actual payload size. This is neither a
+socket-buffer/RSS/wire-byte measurement nor proof of remote receipt. Inline-only
+and other transfers with no fully written origin request emit no sample.
+
 ## Verification
 
 ```sh

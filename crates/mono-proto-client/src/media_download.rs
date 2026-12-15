@@ -152,6 +152,7 @@ pub fn download_wallpaper(
     access_hash: i64,
     dest_path: String,
 ) -> Result<String, MtprotoError> {
+    let _measurement = mono_proto_runtime::download_metrics::scope();
     let client = get_client(handle)?;
     let (api_id, home, media) = with_client_mut(handle, |state| {
         let media = call_with_migrate(state, |state| {
@@ -638,6 +639,7 @@ pub fn download_message_media_range_checked(
     offset: Option<i64>,
     expected_cache_key: Option<&str>,
 ) -> Result<String, MtprotoError> {
+    let _measurement = mono_proto_runtime::download_metrics::scope();
     let client = get_client(handle)?;
     let _first_chunk = mono_proto_media::perf::recording_epoch().and_then(|epoch| {
         let started = std::time::Instant::now();
@@ -1274,6 +1276,7 @@ pub fn download_media_range_on_lane(
     dest: &Path,
     offset: Option<i64>,
 ) -> Result<String, MtprotoError> {
+    let _measurement = mono_proto_runtime::download_metrics::scope();
     let _policy = mono_proto_runtime::transfer_policy::bind(std::sync::Arc::clone(&client.policy));
     let _ordinary = if media::bound_download_window().is_none() {
         Some(media::bind_download_profile(
@@ -1392,6 +1395,7 @@ pub fn download_media_range_on_home_session(
     dest: &Path,
     offset: Option<i64>,
 ) -> Result<String, MtprotoError> {
+    let _measurement = mono_proto_runtime::download_metrics::scope();
     loop {
         let _span = mono_proto_media::perf::span("media_file_home");
         let (session_id, dc) = {

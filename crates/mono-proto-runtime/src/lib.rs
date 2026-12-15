@@ -7,6 +7,8 @@ pub use connection::dc;
 pub use connection::dns_endpoints;
 pub use connection::dns_txt;
 pub mod invoke_scope;
+#[doc(hidden)]
+pub mod download_metrics;
 pub mod main_policy;
 pub use auth::passkeys;
 pub mod request_class;

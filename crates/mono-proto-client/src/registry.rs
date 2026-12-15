@@ -62,4 +62,8 @@ impl<T> ClientRegistry<T> {
     pub fn lock(&self) -> MutexGuard<'_, HashMap<u64, Arc<T>>> {
         self.clients.lock()
     }
+
+    pub(crate) fn try_lock(&self) -> Option<MutexGuard<'_, HashMap<u64, Arc<T>>>> {
+        self.clients.try_lock()
+    }
 }

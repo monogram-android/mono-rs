@@ -8,6 +8,10 @@ mod update_journal_tests;
 #[path = "../tests/unit/update_lane_admission_tests.rs"]
 mod update_lane_admission_tests;
 
+#[path = "update_settlement.rs"]
+mod settlement;
+pub use settlement::{background_update_settled_age_ms, request_background_update_difference};
+
 use crate::access::{interactive_request_pending, with_client_transport, with_read_lane};
 use crate::client::Client;
 use crate::lanes::{SessionIo, schedule_file_cleanup};

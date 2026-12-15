@@ -114,12 +114,25 @@ pub fn media_lane_order() -> std::ops::Range<usize> {
 
 /// Priority gate for one lane, used by the read and media families.
 ///
-/// Waiters are admitted by class priority, FIFO inside a class. Waits are timed so
-/// cancellation (`request_control`) is honoured while queued.
+/// Waiters are admitted by class priority, FIFO inside a class.
 pub struct LaneGate {
+    queue: Arc<GateQueue>,
+    clock: Arc<dyn SchedulerClock>,
+}
+
+#[derive(Default)]
+pub(crate) struct GateQueue {
     state: Mutex<GateState>,
     wake: Condvar,
-    clock: Arc<dyn SchedulerClock>,
+}
+
+impl GateQueue {
+    pub(crate) fn request_changed(&self) {
+        // Synchronize with the check immediately before sleeping.
+        let mut state = self.state.lock();
+        state.request_generation = state.request_generation.wrapping_add(1);
+        self.wake.notify_all();
+    }
 }
 
 pub trait SchedulerClock: Send + Sync {
@@ -153,6 +166,7 @@ struct GateState {
     busy: bool,
     waiters: VecDeque<Waiter>,
     next_ticket: u64,
+    request_generation: u64,
 }
 
 struct Waiter {
@@ -185,7 +199,7 @@ pub struct LaneWaiter<'a> {
 
 impl<'a> LaneWaiter<'a> {
     pub fn try_acquire(&self) -> Option<LaneGuard<'a>> {
-        let mut state = self.gate.state.lock();
+        let mut state = self.gate.queue.state.lock();
         let now = self.gate.clock.now_ms();
         let best = state
             .waiters
@@ -201,6 +215,7 @@ impl<'a> LaneWaiter<'a> {
 
     pub fn is_next(&self) -> bool {
         self.gate
+            .queue
             .state
             .lock()
             .waiters
@@ -214,20 +229,27 @@ impl<'a> LaneWaiter<'a> {
     }
 
     pub fn wait(&self) {
+        // Family callers sleep on one gate, but another lane may become available.
         self.gate
+            .queue
             .wake
-            .wait_for(&mut self.gate.state.lock(), Duration::from_millis(5));
+            .wait_for(&mut self.gate.queue.state.lock(), Duration::from_millis(5));
     }
 
-    fn wait_single_lane(&self, timeout: Duration) {
-        let mut state = self.gate.state.lock();
+    fn wait_single_lane(&self, request_generation: u64) {
+        let mut state = self.gate.queue.state.lock();
         let now = self.gate.clock.now_ms();
         let next = state
             .waiters
             .iter()
             .min_by_key(|waiter| waiter.order_at(now));
-        if state.busy || !next.is_some_and(|waiter| waiter.ticket == self.ticket) {
-            self.gate.wake.wait_for(&mut state, timeout);
+        if state.request_generation == request_generation
+            && (state.busy || !next.is_some_and(|waiter| waiter.ticket == self.ticket))
+        {
+            self.gate
+                .queue
+                .wake
+                .wait_for(&mut state, Duration::from_millis(20));
         }
     }
 }
@@ -235,19 +257,19 @@ impl<'a> LaneWaiter<'a> {
 impl Drop for LaneWaiter<'_> {
     fn drop(&mut self) {
         self.gate
+            .queue
             .state
             .lock()
             .waiters
             .retain(|waiter| waiter.ticket != self.ticket);
-        self.gate.wake.notify_all();
+        self.gate.queue.wake.notify_all();
     }
 }
 
 impl Default for LaneGate {
     fn default() -> Self {
         Self {
-            state: Mutex::new(GateState::default()),
-            wake: Condvar::new(),
+            queue: Arc::new(GateQueue::default()),
             clock: Arc::new(SystemSchedulerClock::default()),
         }
     }
@@ -260,23 +282,23 @@ impl LaneGate {
 
     pub fn with_clock(clock: Arc<dyn SchedulerClock>) -> Self {
         Self {
-            state: Mutex::new(GateState::default()),
-            wake: Condvar::new(),
+            queue: Arc::new(GateQueue::default()),
             clock,
         }
     }
 
     pub fn promote(&self, ticket: u64, class: RequestClass) {
-        let mut state = self.state.lock();
-        if let Some(waiter) = state.waiters.iter_mut().find(|w| w.ticket == ticket) {
-            waiter.priority = waiter.priority.min(class.priority());
+        let mut state = self.queue.state.lock();
+        if let Some(waiter) = state.waiters.iter_mut().find(|w| w.ticket == ticket)
+            && class.priority() < waiter.priority
+        {
+            waiter.priority = class.priority();
+            self.queue.wake.notify_all();
         }
-        drop(state);
-        self.wake.notify_all();
     }
 
     pub fn enqueue(&self, class: RequestClass) -> Result<LaneWaiter<'_>, MtprotoError> {
-        let mut state = self.state.lock();
+        let mut state = self.queue.state.lock();
         if state.waiters.len() >= MAX_LANE_WAITERS {
             return Err(MtprotoError::Message(
                 "request queue capacity exceeded".into(),
@@ -291,20 +313,20 @@ impl LaneGate {
             priority: class.priority(),
             queued_at: self.clock.now_ms(),
         });
-        self.wake.notify_all();
+        self.queue.wake.notify_all();
         Ok(LaneWaiter { gate: self, ticket })
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn waiter_count(&self) -> usize {
-        self.state.lock().waiters.len()
+        self.queue.state.lock().waiters.len()
     }
 
     /// Non-blocking admission. Fails when the lane is busy *or* when a higher-priority
     /// waiter is already queued, so a fast path can never jump the queue.
     pub fn try_acquire(&self, class: RequestClass) -> Option<LaneGuard<'_>> {
         let priority = class.priority();
-        let mut state = self.state.lock();
+        let mut state = self.queue.state.lock();
         if state.busy
             || state
                 .waiters
@@ -320,13 +342,9 @@ impl LaneGate {
     /// Blocks until this request's class holds the lane.
     pub fn acquire(&self, class: RequestClass) -> Result<LaneGuard<'_>, MtprotoError> {
         let waiter = self.enqueue(class)?;
-        // Bound requests still discover cancellation and promotion through polling.
-        let timeout = Duration::from_millis(if crate::request_control::current_id() == 0 {
-            20
-        } else {
-            5
-        });
+        let _request_wake = crate::request_control::wake_gate_on_request_change(&self.queue);
         loop {
+            let request_generation = self.queue.state.lock().request_generation;
             crate::request_control::check().map_err(|e| MtprotoError::Message(e.to_string()))?;
             if let Some(promoted) = crate::request_control::promoted_class() {
                 waiter.promote(promoted);
@@ -334,7 +352,7 @@ impl LaneGate {
             if let Some(guard) = waiter.try_acquire() {
                 return Ok(guard);
             }
-            waiter.wait_single_lane(timeout);
+            waiter.wait_single_lane(request_generation);
         }
     }
 }
@@ -342,10 +360,10 @@ impl LaneGate {
 impl Drop for LaneGuard<'_> {
     fn drop(&mut self) {
         {
-            let mut state = self.gate.state.lock();
+            let mut state = self.gate.queue.state.lock();
             state.busy = false;
         }
-        self.gate.wake.notify_all();
+        self.gate.queue.wake.notify_all();
     }
 }
 

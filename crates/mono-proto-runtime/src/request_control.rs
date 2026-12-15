@@ -1,5 +1,6 @@
 //! Request cancellation independent of the lifetime of a client or socket lane.
 use crate::collections::{HashMap, HashMapExt};
+use crate::scheduler::GateQueue;
 use crate::tcp::ConnectionControl;
 use mono_proto_transport::Error;
 use parking_lot::Mutex;
@@ -14,6 +15,8 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 static REQUESTS: LazyLock<Mutex<HashMap<u64, Arc<ConnectionControl>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static PROMOTIONS: LazyLock<Mutex<HashMap<u64, u8>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static GATE_WAKES: LazyLock<Mutex<HashMap<u64, Vec<Arc<GateQueue>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 thread_local! {
     static CURRENT: RefCell<(u64, Option<Arc<ConnectionControl>>)> = const { RefCell::new((0, None)) };
     static SHARED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -61,6 +64,7 @@ pub fn cancel(id: u64) {
     let control = REQUESTS.lock().get(&id).cloned();
     if let Some(control) = control {
         control.close();
+        wake_gates(id);
     }
 }
 
@@ -73,11 +77,54 @@ pub fn promote(id: u64, class: crate::request_class::RequestClass) {
     if !REQUESTS.lock().contains_key(&id) {
         return;
     }
-    let mut promotions = PROMOTIONS.lock();
-    let entry = promotions.entry(id).or_insert(class.bits());
-    let current = crate::request_class::RequestClass::from_bits(*entry);
-    if current.is_none_or(|c| class.priority() < c.priority()) {
-        *entry = class.bits();
+    {
+        let mut promotions = PROMOTIONS.lock();
+        if let Some(current) = promotions
+            .get(&id)
+            .and_then(|bits| crate::request_class::RequestClass::from_bits(*bits))
+            && class.priority() >= current.priority()
+        {
+            return;
+        }
+        promotions.insert(id, class.bits());
+    }
+    wake_gates(id);
+}
+
+pub(crate) struct GateWakeRegistration<'a> {
+    id: u64,
+    gate: &'a Arc<GateQueue>,
+}
+
+pub(crate) fn wake_gate_on_request_change(
+    gate: &Arc<GateQueue>,
+) -> Option<GateWakeRegistration<'_>> {
+    let id = current_id();
+    if id == 0 {
+        return None;
+    }
+    GATE_WAKES.lock().entry(id).or_default().push(gate.clone());
+    Some(GateWakeRegistration { id, gate })
+}
+
+impl Drop for GateWakeRegistration<'_> {
+    fn drop(&mut self) {
+        let mut registrations = GATE_WAKES.lock();
+        if let Some(gates) = registrations.get_mut(&self.id) {
+            if let Some(index) = gates.iter().position(|gate| Arc::ptr_eq(gate, self.gate)) {
+                gates.swap_remove(index);
+            }
+            if gates.is_empty() {
+                registrations.remove(&self.id);
+            }
+        }
+    }
+}
+
+fn wake_gates(id: u64) {
+    let gates = GATE_WAKES.lock().get(&id).cloned().unwrap_or_default();
+    for gate in gates {
+        gate.request_changed();
     }
 }
 

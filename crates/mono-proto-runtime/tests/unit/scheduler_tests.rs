@@ -169,9 +169,63 @@ fn cancelled_waiter_does_not_block_following_requests() {
     crate::request_control::bind(previous);
     crate::request_control::release(request);
     assert!(result.is_err());
-    assert!(gate.state.lock().waiters.is_empty());
+    assert_eq!(gate.waiter_count(), 0);
     drop(held);
     assert!(gate.try_acquire(RequestClass::BackgroundMedia).is_some());
+}
+
+#[test]
+fn request_changes_wake_each_registered_gate_and_drop_unregisters() {
+    use crate::request_control as control;
+
+    let first = LaneGate::new();
+    let second = LaneGate::new();
+    let request = control::create();
+    let previous = control::bind(request);
+    let first_registration = control::wake_gate_on_request_change(&first.queue).unwrap();
+    let second_registration = control::wake_gate_on_request_change(&second.queue).unwrap();
+    control::bind(previous);
+
+    std::thread::scope(|scope| {
+        let mut state = first.queue.state.lock();
+        let promotion = scope.spawn(|| control::promote(request, RequestClass::InteractiveRead));
+        assert!(
+            !first
+                .queue
+                .wake
+                .wait_while_for(
+                    &mut state,
+                    |state| state.request_generation == 0,
+                    Duration::from_secs(2),
+                )
+                .timed_out()
+        );
+        drop(state);
+        promotion.join().unwrap();
+    });
+    assert_eq!(second.queue.state.lock().request_generation, 1);
+    drop(second_registration);
+
+    std::thread::scope(|scope| {
+        let mut state = first.queue.state.lock();
+        let cancellation = scope.spawn(|| control::cancel(request));
+        assert!(
+            !first
+                .queue
+                .wake
+                .wait_while_for(
+                    &mut state,
+                    |state| state.request_generation == 1,
+                    Duration::from_secs(2),
+                )
+                .timed_out()
+        );
+        drop(state);
+        cancellation.join().unwrap();
+    });
+    assert_eq!(second.queue.state.lock().request_generation, 1);
+    drop(first_registration);
+    control::release(request);
 }
 
 #[test]
@@ -360,7 +414,7 @@ fn visible_media_precedes_queued_background_reads() {
         })
     };
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while gate.state.lock().waiters.len() != 2 {
+    while gate.waiter_count() != 2 {
         assert!(
             std::time::Instant::now() < deadline,
             "waiters did not register"

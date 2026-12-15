@@ -37,7 +37,8 @@ use mono_proto_types::peers::{channel_id_from_chat_id, chat_id_for_channel};
 use mono_proto_types::updates_state::UpdatesStateDto;
 use mono_proto_updates::{recovery::*, rpc as updates_rpc};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
@@ -109,11 +110,31 @@ impl RecoveryAges {
     }
 }
 
-struct ActiveUpdateRequest<'a>(&'a AtomicU64);
+struct ActiveUpdateRequest<'a>(&'a Client);
+
+struct ProtectedRecovery<'a>(&'a Client);
+
+impl<'a> ProtectedRecovery<'a> {
+    fn grant(client: &'a Client) -> Result<Option<Self>, MtprotoError> {
+        let mut active = client.active_update_request.lock();
+        request_control::check().map_err(|error| MtprotoError::Message(error.to_string()))?;
+        if interactive_request_pending(client) {
+            return Ok(None);
+        }
+        active.protected = true;
+        Ok(Some(Self(client)))
+    }
+}
+
+impl Drop for ProtectedRecovery<'_> {
+    fn drop(&mut self) {
+        self.0.active_update_request.lock().protected = false;
+    }
+}
 
 impl Drop for ActiveUpdateRequest<'_> {
     fn drop(&mut self) {
-        self.0.store(0, Ordering::Release);
+        *self.0.active_update_request.lock() = Default::default();
     }
 }
 
@@ -735,10 +756,8 @@ fn drain_updates_with(
         return Ok(UpdateDrainDto::default());
     };
     let active_request = request_control::current_id();
-    client
-        .active_update_request
-        .store(active_request, Ordering::Release);
-    let _active_request = ActiveUpdateRequest(&client.active_update_request);
+    client.active_update_request.lock().request = active_request;
+    let _active_request = ActiveUpdateRequest(&client);
     let expire_channel_flood_waits = |d: &mut ClientData| {
         let now = monotonic_now();
         let before = d.channel_flood_until.len();
@@ -1119,21 +1138,36 @@ fn drain_updates_with(
             if !entry.watching {
                 sync.start(client.data.lock().is_syncing, &mut events);
             }
+            let protected = if entry.watching {
+                None
+            } else {
+                match ProtectedRecovery::grant(&client)? {
+                    Some(grant) => Some(grant),
+                    None => {
+                        recovery.push_front(entry);
+                        break;
+                    }
+                }
+            };
             let chat_id = entry.chat_id;
             let pts = channel_pts.get(&chat_id).copied().unwrap_or(1);
             let _span = mono_proto_media::perf::span("updates.channel_diff");
-            match trace_update_stage("channel difference", || {
-                mono_proto_runtime::rpc::with_rpc_timeout_secs(8, || {
-                    drain_channel_difference(
-                        &mut io.snapshot,
-                        api_id,
-                        &mut peers,
-                        &mut media,
-                        chat_id,
-                        pts,
-                    )
+            let page = {
+                let _protected = protected;
+                trace_update_stage("channel difference", || {
+                    mono_proto_runtime::rpc::with_rpc_timeout_secs(8, || {
+                        drain_channel_difference(
+                            &mut io.snapshot,
+                            api_id,
+                            &mut peers,
+                            &mut media,
+                            chat_id,
+                            pts,
+                        )
+                    })
                 })
-            }) {
+            };
+            match page {
                 Ok(page) => {
                     if recording.is_some() && page.final_page && !entry.watching {
                         let started = client.data.lock().recovery_ages.channel.remove(&chat_id);

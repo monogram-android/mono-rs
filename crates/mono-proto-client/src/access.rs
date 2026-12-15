@@ -19,10 +19,10 @@ pub fn interactive_request_pending(client: &Client) -> bool {
     client.interactive_waiters.load(Ordering::Acquire) != 0
 }
 
-fn cancel_active_update(client: &Client) {
-    let request_id = client.active_update_request.load(Ordering::Acquire);
-    if request_id != 0 {
-        request_control::cancel(request_id);
+pub(crate) fn cancel_active_update(client: &Client) {
+    let active = client.active_update_request.lock();
+    if active.request != 0 && !active.protected {
+        request_control::cancel(active.request);
     }
 }
 

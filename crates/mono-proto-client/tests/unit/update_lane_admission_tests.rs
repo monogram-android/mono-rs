@@ -158,9 +158,7 @@ fn interactive_admission_cancels_active_background_update_request() {
         crate::construct::create_client(1, "test-api-hash".into(), path.to_string_lossy().into());
     let client = crate::registry::get_client(handle).expect("client");
     let request = mono_proto_runtime::request_control::create();
-    client
-        .active_update_request
-        .store(request, Ordering::Release);
+    client.active_update_request.lock().request = request;
     let previous = mono_proto_runtime::request_control::bind(request);
 
     let result = crate::access::with_interactive_client_mut(handle, |_| Ok(()));
@@ -171,6 +169,70 @@ fn interactive_admission_cancels_active_background_update_request() {
     mono_proto_runtime::request_control::release(request);
     crate::registry::destroy_client(handle);
     let _ = fs::remove_file(path);
+}
+
+#[test]
+fn protected_recovery_and_interactive_cancellation_are_serialized() {
+    use mono_proto_runtime::request_control;
+    use std::sync::{Arc, mpsc};
+
+    let handle = crate::construct::create_client(1, "hash".into(), String::new());
+    let client = crate::registry::get_client(handle).unwrap();
+    let request = request_control::create();
+    let previous = request_control::bind(request);
+    client.active_update_request.lock().request = request;
+
+    let protected = super::ProtectedRecovery::grant(&client).unwrap().unwrap();
+    let (sent, received) = mpsc::channel();
+    let other = Arc::clone(&client);
+    let thread = std::thread::spawn(move || {
+        crate::access::cancel_active_update(&other);
+        sent.send(()).unwrap();
+    });
+    received.recv().unwrap();
+    thread.join().unwrap();
+    assert!(request_control::check().is_ok());
+    request_control::cancel(request);
+    assert!(request_control::check().is_err());
+    drop(protected);
+    assert!(super::ProtectedRecovery::grant(&client).is_err());
+
+    request_control::bind(previous);
+    request_control::release(request);
+    crate::registry::destroy_client(handle);
+}
+
+#[test]
+fn pending_interactive_request_prevents_protection() {
+    let handle = crate::construct::create_client(1, "hash".into(), String::new());
+    let client = crate::registry::get_client(handle).unwrap();
+    client.interactive_waiters.store(1, Ordering::Release);
+    assert!(super::ProtectedRecovery::grant(&client).unwrap().is_none());
+    crate::registry::destroy_client(handle);
+}
+
+#[test]
+fn preemption_winning_the_lock_prevents_a_recovery_grant() {
+    use mono_proto_runtime::request_control;
+    use std::sync::{Arc, mpsc};
+
+    let handle = crate::construct::create_client(1, "hash".into(), String::new());
+    let client = crate::registry::get_client(handle).unwrap();
+    let request = request_control::create();
+    let previous = request_control::bind(request);
+    client.active_update_request.lock().request = request;
+    let (sent, received) = mpsc::channel();
+    let other = Arc::clone(&client);
+    let thread = std::thread::spawn(move || {
+        crate::access::cancel_active_update(&other);
+        sent.send(()).unwrap();
+    });
+    received.recv().unwrap();
+    thread.join().unwrap();
+    assert!(super::ProtectedRecovery::grant(&client).is_err());
+    request_control::bind(previous);
+    request_control::release(request);
+    crate::registry::destroy_client(handle);
 }
 
 #[test]

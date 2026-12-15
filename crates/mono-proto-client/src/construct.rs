@@ -229,7 +229,7 @@ fn build_client(
             persist_running: AtomicBool::new(false),
             persist_exhausted: AtomicBool::new(false),
             interactive_waiters: AtomicU64::new(0),
-            active_update_request: AtomicU64::new(0),
+            active_update_request: Mutex::new(Default::default()),
         }),
     );
     handle

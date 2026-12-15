@@ -25,5 +25,11 @@ pub struct Client {
     pub persist_running: AtomicBool,
     pub persist_exhausted: AtomicBool,
     pub interactive_waiters: AtomicU64,
-    pub active_update_request: AtomicU64,
+    pub(crate) active_update_request: Mutex<ActiveUpdate>,
+}
+
+#[derive(Default)]
+pub(crate) struct ActiveUpdate {
+    pub request: u64,
+    pub protected: bool,
 }

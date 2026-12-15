@@ -13,7 +13,7 @@ fn recovery_age_retains_first_detection_across_rescheduling_and_resets_for_sessi
     let first = std::time::Instant::now();
     let later = first + std::time::Duration::from_secs(9);
     let mut ages = super::RecoveryAges::default();
-    ages.owner(Some(42), 1);
+    ages.configure(Some(1), Some(42), 1);
     ages.start_global(first);
     ages.start_global(later);
     super::RecoveryAges::start(&mut ages.channel, 7, first);
@@ -23,12 +23,26 @@ fn recovery_age_retains_first_detection_across_rescheduling_and_resets_for_sessi
     assert_eq!(ages.global, Some(first));
     assert_eq!(ages.channel.get(&7), Some(&first));
     assert_eq!(ages.lazy.get(&7), Some(&first));
-    ages.owner(Some(42), 1);
+    ages.configure(Some(1), Some(42), 1);
     assert_eq!(ages.global, Some(first));
-    ages.owner(Some(42), 2);
+    ages.configure(Some(3), Some(42), 1);
     assert!(ages.global.is_none());
     assert!(ages.channel.is_empty());
     assert!(ages.lazy.is_empty());
+    ages.start_global(later);
+    ages.configure(None, Some(42), 1);
+    assert!(ages.global.is_none());
+    ages.configure(Some(5), Some(42), 1);
+    ages.start_global(later);
+    assert_eq!(ages.global, Some(later));
+    let chat = mono_proto_types::peers::chat_id_for_channel(7);
+    let lazy = [chat].into_iter().collect();
+    ages.schedule_channels(&[chat], &lazy, later);
+    ages.schedule_channels(&[chat], &lazy, later + std::time::Duration::from_secs(1));
+    assert_eq!(ages.channel.get(&chat), Some(&later));
+    assert_eq!(ages.lazy.get(&chat), Some(&later));
+    ages.configure(Some(5), Some(42), 2);
+    assert!(ages.global.is_none());
 }
 
 fn message_event(id: i32) -> UpdateEventDto {

@@ -43,16 +43,19 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 pub(crate) struct RecoveryAges {
     owner: Option<(Option<i64>, i64)>,
+    epoch: Option<u64>,
     global: Option<Instant>,
     channel: HashMap<i64, Instant>,
     lazy: HashMap<i64, Instant>,
 }
 
 impl RecoveryAges {
-    fn owner(&mut self, user: Option<i64>, session: i64) {
-        if self.owner != Some((user, session)) {
+    fn configure(&mut self, epoch: Option<u64>, user: Option<i64>, session: i64) {
+        let owner = epoch.map(|_| (user, session));
+        if self.owner != owner || self.epoch != epoch {
             *self = Self {
-                owner: Some((user, session)),
+                owner,
+                epoch,
                 ..Default::default()
             };
         }
@@ -75,9 +78,6 @@ impl RecoveryAges {
     }
 
     fn schedule_channels(&mut self, ids: &[i64], lazy: &HashSet<i64>, now: Instant) {
-        if !mono_proto_media::perf::enabled() {
-            return;
-        }
         for &id in ids {
             if channel_id_from_chat_id(id).is_some() {
                 if Self::start(&mut self.channel, id, now) {
@@ -90,11 +90,18 @@ impl RecoveryAges {
         }
     }
 
-    fn finish(started: Option<Instant>, now: Instant, name: &'static str) {
-        if let Some(started) = started.filter(|_| mono_proto_media::perf::enabled()) {
-            mono_proto_media::perf::record(
+    fn finish(
+        epoch: Option<u64>,
+        started: Option<Instant>,
+        now: impl FnOnce() -> Instant,
+        name: &'static str,
+    ) {
+        if let (Some(epoch), Some(started)) = (epoch, started) {
+            mono_proto_media::perf::record_for_epoch(
+                epoch,
                 name,
-                now.saturating_duration_since(started)
+                now()
+                    .saturating_duration_since(started)
                     .as_micros()
                     .min(u64::MAX as u128) as u64,
             );
@@ -696,11 +703,14 @@ fn drain_updates_with(
         -> Result<updates_rpc::ChannelDifferencePage, MtprotoError>,
 ) -> Result<UpdateDrainDto, MtprotoError> {
     let client = get_client(handle)?;
+    let recording = mono_proto_media::perf::recording_epoch();
     if interactive_request_pending(&client) {
         return Ok(UpdateDrainDto::default());
     }
     {
-        let d = client.data.lock();
+        let mut d = client.data.lock();
+        let owner = (d.user_id, d.home_session_id);
+        d.recovery_ages.configure(recording, owner.0, owner.1);
         if d.journal.has_undelivered() {
             return Ok(UpdateDrainDto {
                 replay_required: true,
@@ -778,8 +788,10 @@ fn drain_updates_with(
             }
             d.difference_flood_wait = None;
         }
-        let owner = (d.user_id, d.home_session_id);
-        d.recovery_ages.owner(owner.0, owner.1);
+        if recording.is_some() {
+            let owner = (d.user_id, d.home_session_id);
+            d.recovery_ages.configure(recording, owner.0, owner.1);
+        }
         expire_channel_flood_waits(&mut d);
         (
             d.api_id,
@@ -859,7 +871,7 @@ fn drain_updates_with(
             receive_pushes(&mut io.snapshot, needs_difference)
         })?;
         needs_difference = pushes.is_none();
-        if needs_difference && mono_proto_media::perf::enabled() {
+        if needs_difference && recording.is_some() {
             client
                 .data
                 .lock()
@@ -957,7 +969,7 @@ fn drain_updates_with(
                             Ok(true)
                         }
                         Err(MtprotoError::Message(message)) if message == "updates gap" => {
-                            if mono_proto_media::perf::enabled() {
+                            if recording.is_some() {
                                 client
                                     .data
                                     .lock()
@@ -973,7 +985,7 @@ fn drain_updates_with(
                 Ok(recovery_required) => {
                     needs_difference = recovery_required;
                     if recovery_required {
-                        if mono_proto_media::perf::enabled() {
+                        if recording.is_some() {
                             client
                                 .data
                                 .lock()
@@ -981,11 +993,12 @@ fn drain_updates_with(
                                 .start_global(monotonic_now());
                         }
                         mono_proto_runtime::rpc::set_update_catch_up(io.snapshot.dc_id, None);
-                    } else if io.pending_push.is_empty() {
+                    } else if recording.is_some() && io.pending_push.is_empty() {
                         let started = client.data.lock().recovery_ages.global.take();
                         RecoveryAges::finish(
+                            recording,
                             started,
-                            monotonic_now(),
+                            &monotonic_now,
                             "updates.recovery.global.reordered_age",
                         );
                     }
@@ -997,7 +1010,7 @@ fn drain_updates_with(
                     io.pending_push = Default::default();
                     mono_proto_runtime::rpc::drop_live_transport();
                     needs_difference = true;
-                    if mono_proto_media::perf::enabled() {
+                    if recording.is_some() {
                         client
                             .data
                             .lock()
@@ -1039,11 +1052,12 @@ fn drain_updates_with(
             // packets retained behind the gap before using the new state.
             io.pending_push = Default::default();
             events.extend(page);
-            if !has_more {
+            if recording.is_some() && !has_more {
                 let started = client.data.lock().recovery_ages.global.take();
                 RecoveryAges::finish(
+                    recording,
                     started,
-                    monotonic_now(),
+                    &monotonic_now,
                     "updates.recovery.global.completed_age",
                 );
             }
@@ -1053,17 +1067,6 @@ fn drain_updates_with(
             );
         }
         let now = wall_now();
-        let newly_observed: Vec<_> = pending_channels
-            .iter()
-            .copied()
-            .filter(|id| {
-                mono_proto_media::perf::enabled()
-                    && !recovery
-                        .iter()
-                        .any(|entry| entry.chat_id == *id && !entry.watching)
-                    && !lazy_queue.contains(id)
-            })
-            .collect();
         let pending_channels = route_lazy_channels(
             pending_channels,
             open_chat,
@@ -1071,11 +1074,13 @@ fn drain_updates_with(
             lazy_enabled,
             &mut lazy_queue,
         );
-        client.data.lock().recovery_ages.schedule_channels(
-            &newly_observed,
-            &lazy_queue,
-            monotonic_now(),
-        );
+        if recording.is_some() && !pending_channels.is_empty() {
+            client.data.lock().recovery_ages.schedule_channels(
+                &pending_channels,
+                &lazy_queue,
+                monotonic_now(),
+            );
+        }
         pull_priority_channels(
             &mut lazy_queue,
             &mut recovery,
@@ -1128,11 +1133,12 @@ fn drain_updates_with(
                 })
             }) {
                 Ok(page) => {
-                    if page.final_page && !entry.watching {
+                    if recording.is_some() && page.final_page && !entry.watching {
                         let started = client.data.lock().recovery_ages.channel.remove(&chat_id);
                         RecoveryAges::finish(
+                            recording,
                             started,
-                            monotonic_now(),
+                            &monotonic_now,
                             "updates.recovery.channel.completed_age",
                         );
                     }
@@ -1146,18 +1152,6 @@ fn drain_updates_with(
                         open_chat,
                         now,
                     );
-                    let newly_observed: Vec<_> = page
-                        .pending_channels
-                        .iter()
-                        .copied()
-                        .filter(|id| {
-                            mono_proto_media::perf::enabled()
-                                && !recovery
-                                    .iter()
-                                    .any(|entry| entry.chat_id == *id && !entry.watching)
-                                && !lazy_queue.contains(id)
-                        })
-                        .collect();
                     let page_pending = route_lazy_channels(
                         page.pending_channels,
                         open_chat,
@@ -1165,11 +1159,13 @@ fn drain_updates_with(
                         lazy_enabled,
                         &mut lazy_queue,
                     );
-                    client.data.lock().recovery_ages.schedule_channels(
-                        &newly_observed,
-                        &lazy_queue,
-                        monotonic_now(),
-                    );
+                    if recording.is_some() && !page_pending.is_empty() {
+                        client.data.lock().recovery_ages.schedule_channels(
+                            &page_pending,
+                            &lazy_queue,
+                            monotonic_now(),
+                        );
+                    }
                     prepare_channel_recovery(&mut recovery, page_pending, open_chat, now);
                 }
                 Err(err) => {
@@ -1197,20 +1193,24 @@ fn drain_updates_with(
                         }
                         recovery.push_back(entry);
                     } else {
-                        let mut d = client.data.lock();
-                        let channel = d.recovery_ages.channel.remove(&chat_id);
-                        let lazy = d.recovery_ages.lazy.remove(&chat_id);
-                        drop(d);
-                        RecoveryAges::finish(
-                            channel,
-                            monotonic_now(),
-                            "updates.recovery.channel.terminal_age",
-                        );
-                        RecoveryAges::finish(
-                            lazy,
-                            monotonic_now(),
-                            "updates.recovery.lazy.terminal_age",
-                        );
+                        if recording.is_some() {
+                            let mut d = client.data.lock();
+                            let channel = d.recovery_ages.channel.remove(&chat_id);
+                            let lazy = d.recovery_ages.lazy.remove(&chat_id);
+                            drop(d);
+                            RecoveryAges::finish(
+                                recording,
+                                channel,
+                                &monotonic_now,
+                                "updates.recovery.channel.terminal_age",
+                            );
+                            RecoveryAges::finish(
+                                recording,
+                                lazy,
+                                &monotonic_now,
+                                "updates.recovery.lazy.terminal_age",
+                            );
+                        }
                         lazy_queue.remove(&chat_id);
                         if chat_id == open_chat {
                             stopped_channel = Some(chat_id);
@@ -1259,13 +1259,16 @@ fn drain_updates_with(
                 })
             }) {
                 Ok(page) => {
-                    for id in lazy_batch.iter().filter(|id| !page.unresolved.contains(id)) {
-                        let started = client.data.lock().recovery_ages.lazy.remove(id);
-                        RecoveryAges::finish(
-                            started,
-                            monotonic_now(),
-                            "updates.recovery.lazy.completed_age",
-                        );
+                    if recording.is_some() {
+                        for id in lazy_batch.iter().filter(|id| !page.unresolved.contains(id)) {
+                            let started = client.data.lock().recovery_ages.lazy.remove(id);
+                            RecoveryAges::finish(
+                                recording,
+                                started,
+                                &monotonic_now,
+                                "updates.recovery.lazy.completed_age",
+                            );
+                        }
                     }
                     lazy_retry_at = Some(lazy_retry_deadline(monotonic_now(), None));
                     restore_lazy_batch(&mut lazy_queue, &page.unresolved);
@@ -1278,12 +1281,13 @@ fn drain_updates_with(
                     }
                     if !terminal_channel_error(&err) {
                         restore_lazy_batch(&mut lazy_queue, &lazy_batch);
-                    } else {
+                    } else if recording.is_some() {
                         for id in &lazy_batch {
                             let started = client.data.lock().recovery_ages.lazy.remove(id);
                             RecoveryAges::finish(
+                                recording,
                                 started,
-                                monotonic_now(),
+                                &monotonic_now,
                                 "updates.recovery.lazy.terminal_age",
                             );
                         }
@@ -1443,15 +1447,20 @@ fn drain_updates_with(
         }
         d.updates = next_cursor;
         d.channel_pts = applied.channel_pts;
-        d.recovery_ages.channel.retain(|id, _| {
-            applied
+        if !d.recovery_ages.channel.is_empty() {
+            let pending: HashSet<_> = applied
                 .recovery
                 .iter()
-                .any(|entry| entry.chat_id == *id && !entry.watching)
-        });
-        d.recovery_ages
-            .lazy
-            .retain(|id, _| applied.lazy_queue.contains(id));
+                .filter(|entry| !entry.watching)
+                .map(|entry| entry.chat_id)
+                .collect();
+            d.recovery_ages.channel.retain(|id, _| pending.contains(id));
+        }
+        if !d.recovery_ages.lazy.is_empty() {
+            d.recovery_ages
+                .lazy
+                .retain(|id, _| applied.lazy_queue.contains(id));
+        }
         d.channel_recovery = applied.recovery;
         d.seen_messages = applied.seen_messages;
         d.lazy_channel_recovery = applied.lazy_queue;

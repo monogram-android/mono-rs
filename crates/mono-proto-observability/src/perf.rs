@@ -1,7 +1,7 @@
 //! Opt-in netcode timing spans: op names and durations only, never payloads.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use parking_lot::Mutex;
@@ -10,7 +10,7 @@ use serde::Serialize;
 /// Ring size per op.
 const MAX_SAMPLES: usize = 64;
 
-static ENABLED: AtomicBool = AtomicBool::new(false);
+static RECORDING: AtomicU64 = AtomicU64::new(0);
 
 fn epoch() -> &'static Instant {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -37,11 +37,19 @@ static COUNTERS: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 static GAUGES: Mutex<Vec<(&'static str, i64)>> = Mutex::new(Vec::new());
 
 pub fn set_enabled(enabled: bool) {
-    ENABLED.store(enabled, Ordering::Relaxed);
+    let _ops = OPS.lock();
+    let _ = RECORDING.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
+        ((state & 1 != 0) != enabled).then(|| state.wrapping_add(1))
+    });
 }
 
 pub fn enabled() -> bool {
-    ENABLED.load(Ordering::Relaxed)
+    recording_epoch().is_some()
+}
+
+pub fn recording_epoch() -> Option<u64> {
+    let state = RECORDING.load(Ordering::Relaxed);
+    (state & 1 != 0).then_some(state)
 }
 
 pub fn span(op: &'static str) -> Span {
@@ -99,6 +107,19 @@ pub fn gauge(op: &'static str, value: i64) {
 pub fn record(op: &str, micros: u64) {
     let at_us = epoch().elapsed().as_micros() as u64;
     let mut ops = OPS.lock();
+    record_into(&mut ops, op, micros, at_us);
+}
+
+pub fn record_for_epoch(recording: u64, op: &str, micros: u64) {
+    let mut ops = OPS.lock();
+    if recording_epoch() != Some(recording) {
+        return;
+    }
+    let at_us = epoch().elapsed().as_micros() as u64;
+    record_into(&mut ops, op, micros, at_us);
+}
+
+fn record_into(ops: &mut Vec<PerfOp>, op: &str, micros: u64, at_us: u64) {
     let entry = match ops.iter_mut().find(|entry| entry.op == op) {
         Some(entry) => entry,
         None => {

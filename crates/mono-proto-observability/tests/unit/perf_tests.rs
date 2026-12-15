@@ -12,6 +12,15 @@ fn records_windows_bounded_samples_and_noops_when_disabled() {
     assert_eq!(disabled["ops"], serde_json::json!([]));
 
     set_enabled(true);
+    let first_epoch = recording_epoch().expect("enabled epoch");
+    set_enabled(true);
+    assert_eq!(recording_epoch(), Some(first_epoch));
+    set_enabled(false);
+    assert_eq!(recording_epoch(), None);
+    set_enabled(true);
+    assert_ne!(recording_epoch(), Some(first_epoch));
+    record_for_epoch(first_epoch, "stale", 5);
+    assert!(!snapshot_json(false).contains("stale"));
     span("unit").with(|| std::thread::sleep(std::time::Duration::from_millis(1)));
     count("fallback");
     count("fallback");

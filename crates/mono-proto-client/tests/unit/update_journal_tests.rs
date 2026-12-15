@@ -8,6 +8,29 @@ use mono_proto_storage::update_journal::*;
 use mono_proto_types::{event_types::UpdateEventDto, updates_state::UpdatesStateDto};
 use std::sync::Arc;
 
+#[test]
+fn recovery_age_retains_first_detection_across_rescheduling_and_resets_for_session() {
+    let first = std::time::Instant::now();
+    let later = first + std::time::Duration::from_secs(9);
+    let mut ages = super::RecoveryAges::default();
+    ages.owner(Some(42), 1);
+    ages.start_global(first);
+    ages.start_global(later);
+    super::RecoveryAges::start(&mut ages.channel, 7, first);
+    super::RecoveryAges::start(&mut ages.channel, 7, later);
+    super::RecoveryAges::start(&mut ages.lazy, 7, first);
+    super::RecoveryAges::start(&mut ages.lazy, 7, later);
+    assert_eq!(ages.global, Some(first));
+    assert_eq!(ages.channel.get(&7), Some(&first));
+    assert_eq!(ages.lazy.get(&7), Some(&first));
+    ages.owner(Some(42), 1);
+    assert_eq!(ages.global, Some(first));
+    ages.owner(Some(42), 2);
+    assert!(ages.global.is_none());
+    assert!(ages.channel.is_empty());
+    assert!(ages.lazy.is_empty());
+}
+
 fn message_event(id: i32) -> UpdateEventDto {
     UpdateEventDto::MessagesDeleted {
         chat_id: Some(7),

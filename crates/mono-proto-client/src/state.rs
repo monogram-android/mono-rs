@@ -54,6 +54,7 @@ pub struct ClientData {
     /// Optional metadata previews; gaps remain durable in `channel_recovery`.
     pub lazy_channel_recovery: HashSet<i64>,
     pub lazy_retry_at: Option<(Instant, Duration)>,
+    pub(crate) recovery_ages: crate::updates::RecoveryAges,
     pub journal: Arc<UpdateJournal>,
 }
 

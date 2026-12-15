@@ -244,7 +244,7 @@ pub fn download_media_range_on_lane_dc(
             );
         }
         let staged = stage_for(dest, offset)?;
-        let mut io2 = if should_open_second_media_lane(target_dc, media::download_in_flight()) {
+        let mut io2 = if should_open_second_media_lane(target_dc, offset) {
             try_lock_second_media_lane(client)
         } else {
             None
@@ -260,10 +260,7 @@ pub fn download_media_range_on_lane_dc(
         if !second_ready {
             io2 = None;
         }
-        let mut preparation = if io2.is_none()
-            && offset.is_none()
-            && should_open_second_media_lane(target_dc, media::download_in_flight())
-        {
+        let mut preparation = if io2.is_none() && should_open_second_media_lane(target_dc, offset) {
             get_client(handle).ok().map(|worker_client| {
                 let class = scheduler::current_class();
                 let expected_session = home.session_id;
@@ -313,7 +310,7 @@ pub fn download_media_range_on_lane_dc(
                         .is_some_and(MediaLanePreparation::finished)
                     {
                         preparation = None;
-                        if should_open_second_media_lane(lane_dc, media::download_in_flight()) {
+                        if should_open_second_media_lane(lane_dc, offset) {
                             io2 = try_lock_second_media_lane(client).filter(|lane| {
                                 download_temp_ready(lane, client, lane_dc, home.auth_key.as_deref())
                             });
@@ -473,8 +470,10 @@ impl Drop for DcAuthRetry {
     }
 }
 
-pub fn should_open_second_media_lane(dc_id: i32, in_flight: usize) -> bool {
-    in_flight > 1
+fn should_open_second_media_lane(dc_id: i32, offset: Option<i64>) -> bool {
+    // A range owns one compact playback part. Smaller fallback chunks can share its lease.
+    offset.is_none()
+        && media::download_in_flight() > 1
         && mono_proto_runtime::scheduler::active_media_lanes() > 1
         && !crate::media_support::download_flood_active(dc_id)
 }
@@ -670,3 +669,7 @@ fn receive_cdn_parts(
     out.flush()
         .map_err(|e| MtprotoError::Message(e.to_string()))
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/media_lane_tests.rs"]
+mod media_lane_tests;

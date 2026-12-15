@@ -319,6 +319,7 @@ pub fn try_lock_second_media_lane(client: &Client) -> Option<LaneLease<'_>> {
     if scheduler::family(class) != scheduler::LaneFamily::Media {
         return None;
     }
+    let _admission = client.media_gate.try_acquire(class)?;
     for index in scheduler::media_lane_order() {
         if let Some(lease) = client
             .media

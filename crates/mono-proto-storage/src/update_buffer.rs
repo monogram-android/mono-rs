@@ -11,6 +11,15 @@ pub struct PushBuffer {
 }
 
 impl PushBuffer {
+    /// Deadline for a detected gap, or immediate recovery after buffer overflow.
+    /// `None` also covers packets which have not yet been examined for gaps.
+    pub fn recovery_due(&self, now: Instant) -> bool {
+        self.overflow
+            || self.gap_since.is_some_and(|started| {
+                now.saturating_duration_since(started) >= Duration::from_millis(500)
+            })
+    }
+
     pub fn is_empty(&self) -> bool {
         self.packets.is_empty() && !self.overflow
     }
@@ -74,8 +83,8 @@ impl PushBuffer {
             self.gap_since = None;
             return Ok(false);
         }
-        let started = self.gap_since.get_or_insert(now);
-        if now.saturating_duration_since(*started) >= Duration::from_millis(500) {
+        self.gap_since.get_or_insert(now);
+        if self.recovery_due(now) {
             *self = Self::default();
             return Ok(true);
         }

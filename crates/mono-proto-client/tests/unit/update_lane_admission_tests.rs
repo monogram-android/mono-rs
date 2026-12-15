@@ -3,6 +3,46 @@ use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[test]
+fn expired_global_gap_is_ready_without_consuming_buffered_packets() {
+    use std::time::{Duration, Instant};
+
+    let handle = crate::construct::create_client(1, "hash".into(), String::new());
+    let client = crate::registry::get_client(handle).unwrap();
+    client.data.lock().user_id = Some(42);
+    super::start_updates(handle).unwrap();
+    {
+        let mut io = client.main.lock();
+        io.pending_push.append(vec![vec![1]]);
+        assert!(
+            !io.pending_push
+                .resolve(Instant::now() - Duration::from_secs(1), |_| Ok::<_, ()>(
+                    false
+                ))
+                .unwrap()
+        );
+    }
+    assert!(super::updates_ready(handle, None));
+    assert!(super::updates_ready(handle, None));
+    assert!(!client.main.lock().pending_push.is_empty());
+    client.interactive_waiters.store(1, Ordering::Release);
+    assert!(!super::updates_ready(handle, None));
+    client.interactive_waiters.store(0, Ordering::Release);
+    client.data.lock().difference_flood_wait = Some((Instant::now(), Duration::from_secs(60)));
+    assert!(!super::updates_ready(handle, None));
+    client.data.lock().difference_flood_wait = None;
+    assert!(super::updates_ready(handle, None));
+    {
+        let mut data = client.data.lock();
+        let journal = std::sync::Arc::make_mut(&mut data.journal);
+        for _ in 0..mono_proto_storage::update_journal::MAX_UNACKED_BATCHES {
+            journal.push(Vec::new(), None, Vec::new());
+        }
+    }
+    assert!(!super::updates_ready(handle, None));
+    crate::registry::destroy_client(handle);
+}
+
+#[test]
 fn buffered_update_probe_neither_consumes_packets_nor_waits_for_the_lane() {
     use mono_proto_runtime::{rpc, tcp};
     use std::net::TcpListener;

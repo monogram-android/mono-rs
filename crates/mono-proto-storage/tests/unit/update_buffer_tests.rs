@@ -61,14 +61,19 @@ fn unresolved_gap_expires_once_without_extending_on_more_packets() {
     let mut buffer = PushBuffer::default();
     let now = Instant::now();
     buffer.append(vec![vec![2]]);
+    assert!(!buffer.recovery_due(now));
     assert!(!buffer.resolve(now, |_| Ok::<_, ()>(false)).unwrap());
+    assert!(!buffer.recovery_due(now + Duration::from_millis(499)));
     buffer.append(vec![vec![3]]);
+    assert!(buffer.recovery_due(now + Duration::from_millis(500)));
+    assert!(buffer.recovery_due(now + Duration::from_secs(1)));
     assert!(
         buffer
             .resolve(now + Duration::from_millis(500), |_| Ok::<_, ()>(false))
             .unwrap()
     );
     assert!(buffer.is_empty());
+    assert!(!buffer.recovery_due(now + Duration::from_secs(1)));
     assert!(
         !buffer
             .resolve(now + Duration::from_secs(1), |_| Ok::<_, ()>(false))
@@ -80,6 +85,7 @@ fn unresolved_gap_expires_once_without_extending_on_more_packets() {
 fn queue_overflow_requires_recovery_without_applying_partial_queue() {
     let mut buffer = PushBuffer::default();
     buffer.append(vec![vec![0]; 257]);
+    assert!(buffer.recovery_due(Instant::now()));
     assert!(
         buffer
             .resolve(Instant::now(), |_| -> Result<bool, ()> {

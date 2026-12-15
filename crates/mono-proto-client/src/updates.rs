@@ -192,7 +192,7 @@ pub fn start_updates(handle: u64) -> Result<(), MtprotoError> {
     Ok(())
 }
 
-/// Reports work ready on the home lane or a due gap in the open channel.
+/// Reports work ready on the home lane or a due recovery gap.
 /// Only the normal drain consumes packets and advances the journal.
 pub fn updates_ready(handle: u64, open_chat: Option<i64>) -> bool {
     let Ok(client) = get_client(handle) else {
@@ -208,7 +208,8 @@ pub fn updates_ready(handle: u64, open_chat: Option<i64>) -> bool {
         .transport
         .as_ref()
         .is_some_and(|transport| !transport.updates.is_empty());
-    if !buffered && open_chat.and_then(channel_id_from_chat_id).is_none() {
+    let global_due = io.pending_push.recovery_due(Instant::now());
+    if !buffered && !global_due && open_chat.and_then(channel_id_from_chat_id).is_none() {
         return false;
     }
     let Some(data) = client.data.try_lock() else {
@@ -216,6 +217,7 @@ pub fn updates_ready(handle: u64, open_chat: Option<i64>) -> bool {
     };
     update_wake_allowed(&data)
         && (buffered
+            || global_due
             || (open_chat == Some(data.last_history_chat_id)
                 && open_channel_gap_due(&data, recovery_now(), Instant::now())))
 }

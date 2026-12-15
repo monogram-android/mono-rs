@@ -245,12 +245,14 @@ fn origin_payload_peak_uses_written_requests_and_correlated_replies() {
     }
     crate::perf::set_enabled(true);
     crate::perf::snapshot_json(true);
-    for case in ["refill", "single", "cancel", "retry"] {
+    for case in ["refill", "single", "cancel", "retry", "overlap"] {
         let _scope = download_metrics::scope();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap().to_string();
         let mut state = snapshot();
         let session = state.session_id;
+        let mut other_state = snapshot();
+        let other_session = other_state.session_id;
         let peer = std::thread::spawn(move || {
             let mut peer = Peer::accept(&listener);
             let first = receive_file(&mut peer, session, 128 * 1024, true);
@@ -265,7 +267,12 @@ fn origin_payload_peak_uses_written_requests_and_correlated_replies() {
             } else {
                 let second = receive_file(&mut peer, session, 256 * 1024, false);
                 peer.respond_with(second, session, 0, &accepted);
-                if case == "refill" || case == "retry" {
+                if case == "overlap" {
+                    let mut other = Peer::accept(&listener);
+                    let id = receive_file(&mut other, other_session, 64 * 1024, true);
+                    other.respond_with(id, other_session, 0, &accepted);
+                }
+                if matches!(case, "refill" | "retry" | "overlap") {
                     let mut refill = receive_file(&mut peer, session, 512 * 1024, false);
                     let mut first = first;
                     if case == "retry" {
@@ -290,7 +297,7 @@ fn origin_payload_peak_uses_written_requests_and_correlated_replies() {
                     assert!(
                         matches!(result, Err(MtprotoError::Message(message)) if message == "RPC 420: FLOOD_WAIT_17")
                     );
-                } else if case == "refill" || case == "retry" {
+                } else if matches!(case, "refill" | "retry" | "overlap") {
                     let mut completed = Vec::new();
                     let results: Vec<Result<Bool, _>> =
                         api_invoke::invoke_api_batch_without_updates_streaming(
@@ -300,6 +307,18 @@ fn origin_payload_peak_uses_written_requests_and_correlated_replies() {
                             &mut |index, result| {
                                 assert!(result.is_ok());
                                 completed.push(index);
+                                if case == "overlap" && index == 1 {
+                                    let mut other_slot = None;
+                                    let result: Result<Bool, _> =
+                                        with_live_transport(&mut other_slot, || {
+                                            api_invoke::invoke_api_without_updates(
+                                                &mut other_state,
+                                                1,
+                                                file(64 * 1024),
+                                            )
+                                        });
+                                    assert!(result.is_ok());
+                                }
                                 (index == 1).then(|| file(512 * 1024))
                             },
                         )
@@ -332,20 +351,30 @@ fn origin_payload_peak_uses_written_requests_and_correlated_replies() {
     }
     let snapshot: serde_json::Value =
         serde_json::from_str(&crate::perf::snapshot_json(true)).unwrap();
-    let op = snapshot["ops"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|op| op["op"] == "media.origin.peak_requested_payload_bytes")
-        .unwrap();
-    assert_eq!(op["count"], 4);
-    let peaks: Vec<_> = op["samples"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|sample| sample["us"].as_u64().unwrap())
-        .collect();
-    assert_eq!(peaks, [640 * 1024, 128 * 1024, 384 * 1024, 640 * 1024]);
+    let assert_peaks = |name: &str, expected: &[u64]| {
+        let op = snapshot["ops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|op| op["op"] == name)
+            .unwrap();
+        assert_eq!(op["count"], expected.len());
+        let peaks: Vec<_> = op["samples"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|sample| sample["us"].as_u64().unwrap())
+            .collect();
+        assert_eq!(peaks, expected, "{name}");
+    };
+    assert_peaks(
+        "media.origin.peak_requested_payload_bytes",
+        &[640 * 1024, 128 * 1024, 384 * 1024, 640 * 1024, 640 * 1024],
+    );
+    assert_peaks(
+        "media.origin.peak_managed_sockets_with_pending_get_file",
+        &[1, 1, 1, 1, 2],
+    );
     crate::perf::set_enabled(false);
 }
 

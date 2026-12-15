@@ -660,7 +660,7 @@ fn pump_batch<P: mono_proto_engine::RetryPolicy>(
     completion: &mut BatchCompletion<'_>,
 ) -> Result<Vec<RawBatchResult>, BatchError> {
     LAST_INBOUND_CTOR.with(|c| c.set(0));
-    let mut payload = crate::download_metrics::Attempt::new();
+    let mut payload = crate::download_metrics::Attempt::new(transport.conn.connection_id());
     let mut sent_for_clock = std::collections::BTreeMap::new();
     let mut next_index = bodies.len();
     let mut pending: Vec<(usize, RequestHandle<Vec<u8>>)> = Vec::with_capacity(bodies.len());
@@ -1282,7 +1282,7 @@ fn invoke_until_result<P: mono_proto_engine::RetryPolicy>(
     media_rpc: Option<u32>,
 ) -> Result<Vec<u8>, MtprotoError> {
     LAST_INBOUND_CTOR.with(|c| c.set(0));
-    let mut payload = crate::download_metrics::Attempt::new();
+    let mut payload = crate::download_metrics::Attempt::new(transport.conn.connection_id());
     let mut sent_for_clock = std::collections::BTreeMap::new();
     let method = RawMethod { body: request_body };
     let handle = engine

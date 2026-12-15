@@ -105,14 +105,24 @@ Tests that need live Telegram credentials are excluded by default. Runtime adapt
 
 ## Origin download measurement
 
-With perf recording enabled, `media.origin.peak_requested_payload_bytes` records
-one sample when a scoped logical download ends, including error or cancellation.
-It is the maximum sum of positive `upload.getFile.limit` values whose transport
-writes succeeded and whose authenticated, correlated RPC results have not yet
-been accepted by the engine. Both successful and error replies release capacity
-before acknowledgement IO and consumer callbacks. An aborted attempt releases
-its remaining capacity; retries retain the transfer's peak without accumulating
-old attempts. Salt and service rejection resends retain one logical request slot.
+With perf recording enabled, each origin metric records one sample when a scoped
+logical download ends, including error or cancellation, if it dispatched at least
+one qualifying request.
+
+A qualifying request is a typed `upload.getFile` with a positive `limit`, including
+supported invocation wrappers. It counts from a successful transport write until
+the engine accepts its authenticated, correlated RPC result. Successful and error
+replies release capacity before acknowledgement IO and consumer callbacks. Attempt
+teardown releases remaining requests. Retries retain the transfer's peak and salt
+or service rejection resends retain one logical request slot.
+
+- `media.origin.peak_requested_payload_bytes` is the maximum sum of outstanding
+  requests' limits.
+- `media.origin.peak_managed_sockets_with_pending_get_file` is the maximum number
+  of distinct managed transport connections with at least one outstanding
+  qualifying request at the same time. Pipelined requests and cloned handles
+  share one connection identity. Reconnection creates a fresh identity. This
+  sample excludes idle sockets and sockets carrying only other RPCs.
 
 The client scopes message-media downloads (including source refresh and thumbnail
 fallback), wallpapers, and direct origin lane/home-session entry points. Nested
@@ -122,11 +132,12 @@ CDN redirect remains in the same scope, but CDN RPCs do not count. Exact-photo,
 catalog and other callers bypassing these entry points are outside this metric.
 An individual playback range is one call, not an aggregate of later range calls.
 
-The existing JSON schema is unchanged: `samples[].us`, `sum_us` and `max_us` carry
-**bytes** for this fixed operation name; `count` counts transfers with at least
-one fully written origin request. `max_us` is the largest per-transfer peak,
-not the peak across all concurrent transfers. No request, account, file or path
-identifier is emitted. Attribute a measurement arm by isolating its transfer and
+The existing JSON fields `samples[].us`, `sum_us` and `max_us` carry bytes for the
+payload metric and socket counts for the socket metric. `count` counts sampled
+transfers and `max_us` is the largest per-transfer peak. These metrics measure
+outstanding request capacity. They exclude wire byte totals, total open socket
+counts, and CDN requests. Samples contain no connection, request, account, file
+or path identifiers. Attribute a measurement arm by isolating its transfer and
 requiring `count == 1`. Samples appear at scope completion, not during the live
 transfer, and are rejected after recording is disabled or restarted. Snapshot
 reset does not change the recording epoch: the terminal sample still describes

@@ -1,6 +1,7 @@
 //! Opt-in origin request capacity, shared by the lanes of one logical download.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -20,6 +21,19 @@ thread_local! {
 struct Totals {
     current: u64,
     peak: u64,
+    pending_by_connection: HashMap<u64, usize>,
+    peak_sockets: u64,
+}
+
+impl Totals {
+    fn release(&mut self, connection_id: u64, requests: usize, bytes: u64) {
+        self.current -= bytes;
+        let pending = self.pending_by_connection.get_mut(&connection_id).unwrap();
+        *pending -= requests;
+        if *pending == 0 {
+            self.pending_by_connection.remove(&connection_id);
+        }
+    }
 }
 
 pub struct Measurement {
@@ -29,13 +43,18 @@ pub struct Measurement {
 
 impl Drop for Measurement {
     fn drop(&mut self) {
-        let peak = self.totals.get_mut().peak;
-        if peak > 0 {
-            // The existing sample schema says `us`; this fixed metric carries bytes.
+        let totals = self.totals.get_mut();
+        if totals.peak_sockets > 0 {
+            // These operation names give the existing `us` fields their units.
             crate::perf::record_for_epoch(
                 self.epoch,
                 "media.origin.peak_requested_payload_bytes",
-                peak,
+                totals.peak,
+            );
+            crate::perf::record_for_epoch(
+                self.epoch,
+                "media.origin.peak_managed_sockets_with_pending_get_file",
+                totals.peak_sockets,
             );
         }
     }
@@ -77,13 +96,15 @@ impl Drop for Binding {
 
 pub(crate) struct Attempt {
     measurement: Option<Arc<Measurement>>,
+    connection_id: u64,
     pending: Vec<(i64, u64)>,
 }
 
 impl Attempt {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(connection_id: u64) -> Self {
         Self {
             measurement: current(),
+            connection_id,
             pending: Vec::new(),
         }
     }
@@ -104,13 +125,23 @@ impl Attempt {
         let mut totals = measurement.totals.lock();
         totals.current += bytes;
         totals.peak = totals.peak.max(totals.current);
+        *totals
+            .pending_by_connection
+            .entry(self.connection_id)
+            .or_default() += 1;
+        totals.peak_sockets = totals
+            .peak_sockets
+            .max(totals.pending_by_connection.len() as u64);
     }
 
     pub(crate) fn completed(&mut self, id: i64) {
         if let Some(index) = self.pending.iter().position(|(pending, _)| *pending == id) {
             let (_, bytes) = self.pending.swap_remove(index);
             if let Some(measurement) = &self.measurement {
-                measurement.totals.lock().current -= bytes;
+                measurement
+                    .totals
+                    .lock()
+                    .release(self.connection_id, 1, bytes);
             }
         }
     }
@@ -124,9 +155,14 @@ impl Attempt {
 
 impl Drop for Attempt {
     fn drop(&mut self) {
-        if let Some(measurement) = &self.measurement {
-            measurement.totals.lock().current -=
-                self.pending.iter().map(|(_, bytes)| bytes).sum::<u64>();
+        if !self.pending.is_empty()
+            && let Some(measurement) = &self.measurement
+        {
+            measurement.totals.lock().release(
+                self.connection_id,
+                self.pending.len(),
+                self.pending.iter().map(|(_, bytes)| bytes).sum(),
+            );
         }
     }
 }

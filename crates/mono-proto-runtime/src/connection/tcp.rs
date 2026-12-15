@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::net::TcpStream;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use mono_proto_socket::tcp as transport_tcp;
@@ -190,10 +191,15 @@ enum NativeTransportConnection {
 pub struct ObfuscatedTcp {
     inner: NativeTransportConnection,
     stream: Arc<TcpStream>,
+    connection_id: u64,
     read_timeout: Duration,
 }
 
 impl ObfuscatedTcp {
+    pub(crate) fn connection_id(&self) -> u64 {
+        self.connection_id
+    }
+
     /// Release this socket from a finished request before returning it to its lane.
     pub fn detach_request(&self) -> Result<(), TransportError> {
         crate::request_control::detach_socket(&self.stream)
@@ -340,9 +346,11 @@ pub fn connect_obfuscated_timeout_obf(
             )
         }
     };
+    static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
     let mut connection = ObfuscatedTcp {
         inner,
         stream,
+        connection_id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
         read_timeout: Duration::from_secs(connect_secs.max(1)),
     };
     connection.set_io_timeout(connect_secs.max(1));

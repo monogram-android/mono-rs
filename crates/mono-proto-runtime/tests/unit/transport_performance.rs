@@ -388,7 +388,7 @@ fn consuming_batch_refills_one_slot_and_drains_out_of_order() {
             peer.respond_with(refill, session_id, index as usize - 1, &accepted);
         }
         peer.respond_with(first, session_id, 17, &rpc_error);
-        peer.socket.read_to_end(&mut Vec::new()).unwrap();
+        assert_consumer_socket_closed(&mut peer.socket);
     });
 
     let mut slot = None;
@@ -440,7 +440,7 @@ fn consuming_batch_callback_error_closes_socket_without_retry() {
         let _pending = receive_batch_part(&mut peer, session_id, 1, false);
         let accepted = encode_boxed_bytes(&BoolTrueConstructor {}).unwrap();
         peer.respond_with(first, session_id, 0, &accepted);
-        peer.socket.read_to_end(&mut Vec::new()).unwrap();
+        assert_consumer_socket_closed(&mut peer.socket);
     });
 
     let mut slot = None;
@@ -468,6 +468,12 @@ fn consuming_batch_callback_error_closes_socket_without_retry() {
     peer.join().unwrap();
     listener.set_nonblocking(true).unwrap();
     assert!(matches!(listener.accept(), Err(err) if err.kind() == std::io::ErrorKind::WouldBlock));
+}
+
+fn assert_consumer_socket_closed(socket: &mut TcpStream) {
+    if let Err(error) = socket.read_to_end(&mut Vec::new()) {
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset, "{error}");
+    }
 }
 
 #[test]

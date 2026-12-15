@@ -574,6 +574,98 @@ fn expired_global_gap_recovers_during_live_message_delivery() {
 }
 
 #[test]
+fn aged_lazy_turn_runs_under_contention_and_keeps_durable_gap() {
+    use mono_proto_types::peers::{CachedPeer, PeerKind};
+    let path = temp_session("reserved-lazy-turn");
+    let handle = create_client(1, "hash".into(), path.to_string_lossy().into());
+    let client = get_client(handle).unwrap();
+    let chat = super::chat_id_for_channel(17);
+    client.main.lock().snapshot.auth_key = Some(vec![1; 256]);
+    let now = std::time::Instant::now();
+    {
+        let mut data = client.data.lock();
+        data.home_auth_key = Some(vec![1; 256]);
+        data.user_id = Some(42);
+        data.updates = cursor(100);
+        data.lazy_channel_updates = true;
+        data.lazy_channel_recovery.insert(chat);
+        data.channel_recovery.push_back(super::ChannelRecovery {
+            chat_id: chat,
+            due_at: 0,
+            watching: false,
+        });
+        data.peers.insert(
+            chat,
+            CachedPeer {
+                kind: PeerKind::Channel,
+                id: 17,
+                access_hash: 123,
+                min_hash: false,
+            },
+        );
+        let session = data.home_session_id;
+        data.lazy_reservation_age.observe(
+            Some((session, 0)),
+            now - std::time::Duration::from_secs(6),
+        );
+    }
+    client
+        .policy
+        .main_session_allowance
+        .store(1, super::Ordering::Relaxed);
+    super::start_updates(handle).unwrap();
+    client
+        .interactive_waiters
+        .store(1, super::Ordering::Release);
+    let mut called = false;
+    let drain = super::drain_updates_with_lazy(
+        handle,
+        super::recovery_now,
+        || now,
+        |_, _| panic!("unexpected receive"),
+        |_, _| panic!("unexpected bootstrap"),
+        |_, _, _, _, _, _| panic!("unexpected global difference"),
+        |_, _, _, _, _, _| panic!("unexpected channel difference"),
+        |_, _, _, _, _, batch| {
+            called = true;
+            assert_eq!(batch, [chat]);
+            assert!(client.active_update_request.lock().protected);
+            Ok(super::updates_rpc::LazyChannelPage {
+                chats: Vec::new(),
+                unresolved: Vec::new(),
+            })
+        },
+    )
+    .unwrap();
+    assert!(called);
+    assert!(drain.batches.is_empty());
+    let data = client.data.lock();
+    assert!(
+        data.channel_recovery
+            .iter()
+            .any(|entry| entry.chat_id == chat && !entry.watching)
+    );
+    assert!(!data.lazy_channel_recovery.contains(&chat));
+    let session = data.home_session_id;
+    drop(data);
+    persist_journal_sync(&client, session).unwrap();
+    client
+        .interactive_waiters
+        .store(0, super::Ordering::Release);
+    destroy_client(handle);
+    let restarted = create_client(1, "hash".into(), path.to_string_lossy().into());
+    let restored = get_client(restarted).unwrap();
+    assert!(restored
+        .data
+        .lock()
+        .channel_recovery
+        .iter()
+        .any(|entry| entry.chat_id == chat && !entry.watching));
+    destroy_client(restarted);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
 fn aged_open_channel_recovery_runs_one_reserved_turn_with_interactive_waiter() {
     let path = temp_session("reserved-channel-turn");
     let handle = create_client(1, "hash".into(), path.to_string_lossy().into());

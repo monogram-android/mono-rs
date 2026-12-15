@@ -415,6 +415,31 @@ fn due_open_channel_gap(data: &ClientData, wall: u64, now: Instant) -> Option<(i
     Some((data.home_session_id, data.last_history_chat_id))
 }
 
+fn due_lazy_candidate(data: &ClientData, now: Instant) -> Option<(i64, i64)> {
+    if data.user_id.is_none()
+        || !data.updates_started
+        || data.session_dead
+        || data.updates.is_none()
+        || !data.journal.admission_open()
+        || data.journal.has_undelivered()
+        || data
+            .difference_flood_wait
+            .is_some_and(|(start, wait)| now.saturating_duration_since(start) < wait)
+        || !data.lazy_channel_updates
+        || !lazy_retry_due(data.lazy_retry_at, now)
+    {
+        return None;
+    }
+    if !data.lazy_channel_recovery.iter().any(|id| {
+        *id != data.last_history_chat_id
+            && !data.lazy_sync_exceptions.contains(id)
+            && mono_proto_types::peers::usable_cached_peer(&data.peers, *id).is_some()
+    }) {
+        return None;
+    }
+    Some((data.home_session_id, 0))
+}
+
 /// A cursor becomes durable only after `getDifference` applies it. Fetching
 /// `updates.getState` is used solely as the in-memory bootstrap cursor in
 /// `drain_updates`; persisting that server head could skip a crash-window gap.
@@ -799,6 +824,56 @@ fn drain_updates_with(
     )
         -> Result<updates_rpc::ChannelDifferencePage, MtprotoError>,
 ) -> Result<UpdateDrainDto, MtprotoError> {
+    drain_updates_with_lazy(
+        handle,
+        wall_now,
+        monotonic_now,
+        receive_pushes,
+        get_updates_state,
+        drain_difference,
+        &mut drain_channel_difference,
+        updates_rpc::drain_lazy_channels,
+    )
+}
+
+fn drain_updates_with_lazy(
+    handle: u64,
+    wall_now: impl Fn() -> u64,
+    monotonic_now: impl Fn() -> Instant,
+    receive_pushes: impl FnOnce(
+        &mut mono_proto_session::Snapshot,
+        bool,
+    ) -> Result<Option<Vec<UpdatePacket>>, MtprotoError>,
+    get_updates_state: impl FnOnce(
+        &mut mono_proto_session::Snapshot,
+        i32,
+    ) -> Result<UpdatesStateDto, MtprotoError>,
+    drain_difference: impl FnOnce(
+        &mut mono_proto_session::Snapshot,
+        i32,
+        &mut HashMap<i64, mono_proto_types::peers::CachedPeer>,
+        &mut mono_proto_media::media::MediaIndex,
+        &mut UpdatesStateDto,
+        &mut Vec<i64>,
+    ) -> Result<(Vec<UpdateEventDto>, bool), MtprotoError>,
+    mut drain_channel_difference: impl FnMut(
+        &mut mono_proto_session::Snapshot,
+        i32,
+        &mut HashMap<i64, mono_proto_types::peers::CachedPeer>,
+        &mut mono_proto_media::media::MediaIndex,
+        i64,
+        i32,
+    )
+        -> Result<updates_rpc::ChannelDifferencePage, MtprotoError>,
+    drain_lazy: impl FnOnce(
+        &mut mono_proto_session::Snapshot,
+        i32,
+        &mut HashMap<i64, mono_proto_types::peers::CachedPeer>,
+        &mut mono_proto_media::media::MediaIndex,
+        &HashMap<i64, i32>,
+        &[i64],
+    ) -> Result<updates_rpc::LazyChannelPage, MtprotoError>,
+) -> Result<UpdateDrainDto, MtprotoError> {
     let client = get_client(handle)?;
     let recording = mono_proto_media::perf::recording_epoch();
     let reserved_candidate = {
@@ -807,11 +882,22 @@ fn drain_updates_with(
         let now = monotonic_now();
         let eligible = due_open_channel_gap(&d, wall_now(), now);
         let age = d.channel_reservation_age.observe(eligible, now);
-        let reserved = eligible.filter(|_| {
-            interactive
-                && age.is_some_and(|age| age >= Duration::from_secs(5))
-                && d.updates.is_some()
-        });
+        let lazy_eligible = due_lazy_candidate(&d, now);
+        let lazy_age = d.lazy_reservation_age.observe(lazy_eligible, now);
+        let reserved = eligible
+            .filter(|_| {
+                interactive
+                    && age.is_some_and(|age| age >= Duration::from_secs(5))
+                    && d.updates.is_some()
+            })
+            .map(|candidate| (candidate, false))
+            .or_else(|| {
+                lazy_eligible
+                    .filter(|_| {
+                        interactive && lazy_age.is_some_and(|age| age >= Duration::from_secs(5))
+                    })
+                    .map(|candidate| (candidate, true))
+            });
         let identity = (
             d.user_id,
             d.home_dc,
@@ -870,9 +956,13 @@ fn drain_updates_with(
         };
         pair
     };
-    if let Some((candidate, ref identity)) = reserved_candidate {
+    if let Some(((candidate, lazy), ref identity)) = reserved_candidate {
         let d = client.data.lock();
-        if due_open_channel_gap(&d, wall_now(), monotonic_now()) != Some(candidate)
+        if (if lazy {
+            due_lazy_candidate(&d, monotonic_now())
+        } else {
+            due_open_channel_gap(&d, wall_now(), monotonic_now())
+        }) != Some(candidate)
             || d.updates.is_none()
             || (
                 d.user_id,
@@ -1247,7 +1337,10 @@ fn drain_updates_with(
         // prevent the common cursor or another channel from progressing.
         let recovery_budget = std::time::Instant::now() + std::time::Duration::from_secs(8);
         for _ in 0..1 {
-            if (reserved_candidate.is_none() && interactive_request_pending(&client))
+            if reserved_candidate
+                .as_ref()
+                .is_some_and(|((_, lazy), _)| *lazy)
+                || (reserved_candidate.is_none() && interactive_request_pending(&client))
                 || Instant::now() >= recovery_budget
             {
                 break;
@@ -1257,7 +1350,7 @@ fn drain_updates_with(
                 expire_channel_flood_waits(&mut d);
                 let current_open = d.last_history_chat_id;
                 recovery.retain(|entry| !entry.watching || entry.chat_id == current_open);
-                if let Some((candidate, ref identity)) = reserved_candidate {
+                if let Some(((candidate, _), ref identity)) = reserved_candidate {
                     if due_open_channel_gap(&d, wall_now(), monotonic_now()) != Some(candidate) {
                         None
                     } else if (
@@ -1312,7 +1405,7 @@ fn drain_updates_with(
                     .observe(None, monotonic_now());
             }
             let chat_id = entry.chat_id;
-            if let Some((candidate, ref identity)) = reserved_candidate {
+            if let Some(((candidate, _), ref identity)) = reserved_candidate {
                 let d = client.data.lock();
                 if due_open_channel_gap(&d, wall_now(), monotonic_now()) != Some(candidate)
                     || (
@@ -1443,9 +1536,12 @@ fn drain_updates_with(
             &lazy_exceptions,
             wall_now(),
         );
-        let lazy_batch = if reserved_candidate.is_none()
+        let lazy_reserved = reserved_candidate
+            .as_ref()
+            .is_some_and(|((_, lazy), _)| *lazy);
+        let lazy_batch = if (reserved_candidate.is_none() || lazy_reserved)
             && lazy_retry_due(lazy_retry_at, monotonic_now())
-            && !interactive_request_pending(&client)
+            && (lazy_reserved || !interactive_request_pending(&client))
             && !needs_difference
         {
             take_lazy_batch(
@@ -1457,19 +1553,55 @@ fn drain_updates_with(
             Vec::new()
         };
         if !lazy_batch.is_empty() {
+            if let Some(((candidate, true), ref identity)) = reserved_candidate {
+                let d = client.data.lock();
+                if due_lazy_candidate(&d, monotonic_now()) != Some(candidate)
+                    || (
+                        d.user_id,
+                        d.home_dc,
+                        &d.home_auth_key,
+                        d.journal.account_generation,
+                    ) != (identity.0, identity.1, &identity.2, identity.3)
+                {
+                    return Err(expired_session_lease());
+                }
+                if lazy_batch.iter().any(|id| {
+                    !d.lazy_channel_recovery.contains(id)
+                        || *id == d.last_history_chat_id
+                        || d.lazy_sync_exceptions.contains(id)
+                        || mono_proto_types::peers::usable_cached_peer(&d.peers, *id).is_none()
+                }) {
+                    return Err(expired_session_lease());
+                }
+            }
             let _span = mono_proto_media::perf::span("updates.lazy_channels");
-            match trace_update_stage("channel dialog previews", || {
-                mono_proto_runtime::rpc::with_rpc_timeout_secs(8, || {
-                    updates_rpc::drain_lazy_channels(
-                        &mut io.snapshot,
-                        api_id,
-                        &mut peers,
-                        &mut media,
-                        &channel_pts,
-                        &lazy_batch,
-                    )
+            let result = {
+                let _protected = if lazy_reserved {
+                    ProtectedRecovery::grant_inner(&client, true)?
+                } else {
+                    None
+                };
+                if lazy_reserved {
+                    client
+                        .data
+                        .lock()
+                        .lazy_reservation_age
+                        .observe(None, monotonic_now());
+                }
+                trace_update_stage("channel dialog previews", || {
+                    mono_proto_runtime::rpc::with_rpc_timeout_secs(8, || {
+                        drain_lazy(
+                            &mut io.snapshot,
+                            api_id,
+                            &mut peers,
+                            &mut media,
+                            &channel_pts,
+                            &lazy_batch,
+                        )
+                    })
                 })
-            }) {
+            };
+            match result {
                 Ok(page) => {
                     if recording.is_some() {
                         for id in lazy_batch.iter().filter(|id| !page.unresolved.contains(id)) {

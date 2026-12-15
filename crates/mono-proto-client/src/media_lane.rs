@@ -24,10 +24,9 @@ fn invoke_lane_batch(
     ) -> Option<mono_proto::latest::api::UploadGetFileRequest>,
 ) -> Result<Vec<Result<mono_proto::latest::api::UploadFile, MtprotoError>>, MtprotoError> {
     with_client_transport(client, slot, || {
-        mono_proto_runtime::api_invoke::invoke_api_batch_without_updates_streaming::<
-            _,
-            mono_proto::latest::api::UploadFile,
-        >(snapshot, api_id, requests, on_chunk)
+        mono_proto_runtime::api_invoke::invoke_get_file_batch_streaming(
+            snapshot, api_id, requests, on_chunk,
+        )
     })
 }
 
@@ -142,11 +141,7 @@ fn invoke_media_batch_even_odd(
     let even_reqs: Vec<_> = even_idx.iter().map(|i| requests[*i].clone()).collect();
     let odd_reqs: Vec<_> = odd_idx.iter().map(|i| requests[*i].clone()).collect();
     if snap_b.is_none() || slot_b.is_none() || odd_reqs.is_empty() || even_reqs.is_empty() {
-        return with_client_transport(client, slot_a, || {
-            mono_proto_runtime::api_invoke::invoke_api_batch_without_updates_streaming(
-                snap_a, api_id, requests, on_chunk,
-            )
-        });
+        return invoke_lane_batch(client, snap_a, slot_a, api_id, requests, on_chunk);
     }
     let snap_b = snap_b.unwrap();
     let slot_b = slot_b.unwrap();

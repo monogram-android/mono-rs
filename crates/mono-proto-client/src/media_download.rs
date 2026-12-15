@@ -639,7 +639,7 @@ pub fn download_message_media_range_checked(
     offset: Option<i64>,
     expected_cache_key: Option<&str>,
 ) -> Result<String, MtprotoError> {
-    let _measurement = mono_proto_runtime::download_metrics::scope();
+    let _measurement = mono_proto_runtime::download_metrics::persisted_file_scope();
     let client = get_client(handle)?;
     let _first_chunk = mono_proto_media::perf::recording_epoch().and_then(|epoch| {
         let started = std::time::Instant::now();
@@ -1424,10 +1424,12 @@ pub fn download_media_range_on_home_session(
                     }
                     ensure_ready(state)?;
                     mono_proto_runtime::rpc::with_rpc_timeout_secs(45, || {
-                        mono_proto_runtime::api_invoke::invoke_api_batch_without_updates_streaming::<
-                            _,
-                            mono_proto::latest::api::UploadFile,
-                        >(&mut state.snapshot, api_id, requests, on_chunk)
+                        mono_proto_runtime::api_invoke::invoke_get_file_batch_streaming(
+                            &mut state.snapshot,
+                            api_id,
+                            requests,
+                            on_chunk,
+                        )
                     })
                 })
             },

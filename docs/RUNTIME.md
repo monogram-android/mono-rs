@@ -105,9 +105,9 @@ Tests that need live Telegram credentials are excluded by default. Runtime adapt
 
 ## Origin download measurement
 
-With perf recording enabled, each origin metric records one sample when a scoped
-logical download ends, including error or cancellation, if it dispatched at least
-one qualifying request.
+With perf recording enabled, the two capacity metrics record one sample each
+when a scoped logical download ends, including error or cancellation, if it
+dispatched at least one qualifying request.
 
 A qualifying request is a typed `upload.getFile` with a positive `limit`, including
 supported invocation wrappers. It counts from a successful transport write until
@@ -148,6 +148,21 @@ possible partial send do not count. Requested capacity includes full limits for
 short/EOF replies until they arrive, not actual payload size. This is neither a
 socket-buffer/RSS/wire-byte measurement nor proof of remote receipt. Inline-only
 and other transfers with no fully written origin request emit no sample.
+
+### First decoded origin payload
+
+`media.origin.first_payload_us` measures elapsed microseconds from entry into
+`download_message_media_range_checked` to the first fully decoded, correlated,
+nonempty `upload.getFile` payload within the requested limit. It records at the
+streaming result, before the consumer callback, lane handoff, or file write.
+The timer includes work inside that call such as lookup, lane setup, and retries.
+Both lanes and origin retries share one sample for the call. CDN redirects and
+CDN payloads, empty EOF replies, malformed results, RPC errors, control messages,
+and duplicate replies do not qualify. A warm cache hit, inline media, or a transfer
+with no qualifying origin payload produces no sample. Resumed downloads time the
+first newly received qualifying payload. The existing perf epoch must be active
+at entry and at recording. This measures application-level payload latency,
+including result decoding.
 
 ### Observed global update-gap timing
 

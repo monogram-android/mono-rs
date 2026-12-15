@@ -6,7 +6,8 @@ use std::sync::LazyLock;
 use mono_proto::LATEST_API_LAYER;
 use mono_proto::codec::{Boxed, BoxedDecode, TlEncode};
 use mono_proto::latest::api::{
-    InitConnectionRequest, InvokeWithLayerRequest, InvokeWithoutUpdatesRequest,
+    InitConnectionRequest, InvokeWithLayerRequest, InvokeWithoutUpdatesRequest, UploadFile,
+    UploadGetFileRequest,
 };
 use mono_proto_session::Snapshot;
 use parking_lot::Mutex;
@@ -195,15 +196,54 @@ where
     Req: TlEncode + Boxed + Clone,
     Res: BoxedDecode,
 {
+    invoke_streaming_batch(snapshot, api_id, requests, on_chunk, |_, _| {})
+}
+
+#[doc(hidden)]
+pub fn invoke_get_file_batch_streaming(
+    snapshot: &mut Snapshot,
+    api_id: i32,
+    requests: Vec<UploadGetFileRequest>,
+    on_chunk: &mut dyn FnMut(
+        usize,
+        Result<UploadFile, MtprotoError>,
+    ) -> Option<UploadGetFileRequest>,
+) -> Result<Vec<Result<UploadFile, MtprotoError>>, MtprotoError> {
+    invoke_streaming_batch(
+        snapshot,
+        api_id,
+        requests,
+        on_chunk,
+        crate::download_metrics::observe_origin_payload,
+    )
+}
+
+fn invoke_streaming_batch<Req, Res>(
+    snapshot: &mut Snapshot,
+    api_id: i32,
+    requests: Vec<Req>,
+    on_chunk: &mut dyn FnMut(usize, Result<Res, MtprotoError>) -> Option<Req>,
+    observe: impl Fn(&Req, &Res),
+) -> Result<Vec<Result<Res, MtprotoError>>, MtprotoError>
+where
+    Req: TlEncode + Boxed + Clone,
+    Res: BoxedDecode,
+{
     if requests.is_empty() {
         return Ok(Vec::new());
     }
     let replay_safe = replay_safe_method(Req::CONSTRUCTOR_ID);
     let _span = crate::perf::span("rpc:pipeline");
-    run_streaming_batch(api_id, requests, on_chunk, |make_bodies, complete| {
-        rpc::invoke_batch_raw_with_retry_streaming(snapshot, replay_safe, make_bodies, complete)
-            .map(|_| ())
-    })
+    run_streaming_batch(
+        api_id,
+        requests,
+        on_chunk,
+        observe,
+        |make_bodies, complete| {
+            rpc::invoke_batch_raw_with_retry_streaming(snapshot, replay_safe, make_bodies, complete)
+                .map(|_| ())
+        },
+    )
 }
 
 /// Consume each response with its original request, refilling at most one request per completion.
@@ -275,6 +315,7 @@ fn run_streaming_batch<Req, Res>(
     api_id: i32,
     requests: Vec<Req>,
     on_chunk: &mut dyn FnMut(usize, Result<Res, MtprotoError>) -> Option<Req>,
+    observe: impl Fn(&Req, &Res),
     run: impl FnOnce(
         &mut dyn FnMut(bool) -> Result<Vec<Vec<u8>>, MtprotoError>,
         &mut dyn FnMut(usize, Result<&[u8], &MtprotoError>) -> Option<Vec<u8>>,
@@ -308,17 +349,21 @@ where
             Ok(bodies)
         },
         &mut |index, raw_res| {
-            record_media_rpc_response(Req::CONSTRUCTOR_ID, raw_res.err());
             let mut indices = attempt_indices.borrow_mut();
             let logical_index = indices[index];
             let mut requests = requests.borrow_mut();
-            requests[logical_index] = None;
+            let request = requests[logical_index].take()?;
+            record_media_rpc_response(Req::CONSTRUCTOR_ID, raw_res.err());
             results.resize_with(requests.len(), || None);
             let decode = || match raw_res {
                 Ok(bytes) => decode_response::<Res>(bytes),
                 Err(err) => Err((*err).clone()),
             };
-            results[logical_index] = Some(decode());
+            let result = decode();
+            if let Ok(response) = &result {
+                observe(&request, response);
+            }
+            results[logical_index] = Some(result);
             if refill_error.is_some() {
                 return None;
             }

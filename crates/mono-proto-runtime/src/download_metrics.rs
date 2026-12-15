@@ -1,14 +1,15 @@
-//! Opt-in origin request capacity, shared by the lanes of one logical download.
+//! Opt-in origin download measurements shared by the lanes of one logical download.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Once};
+use std::time::Instant;
 
 use mono_proto::codec::{Decoder, Limits, TlDecode};
 use mono_proto::latest::api::{
-    InitConnectionRequest, InvokeWithLayerRequest, InvokeWithoutUpdatesRequest,
+    InitConnectionRequest, InvokeWithLayerRequest, InvokeWithoutUpdatesRequest, UploadFile,
     UploadGetFileRequest,
 };
 use parking_lot::Mutex;
@@ -39,6 +40,7 @@ impl Totals {
 pub struct Measurement {
     epoch: u64,
     totals: Mutex<Totals>,
+    first_payload: Option<(Instant, Once)>,
 }
 
 impl Drop for Measurement {
@@ -78,14 +80,45 @@ pub fn bind(measurement: Option<Arc<Measurement>>) -> Binding {
 
 /// Nested entry points retain the outer transfer, including its retry peak.
 pub fn scope() -> Binding {
+    bind_scope(false)
+}
+
+/// Enable first origin payload timing at the outer persisted-file entry.
+pub fn persisted_file_scope() -> Binding {
+    bind_scope(true)
+}
+
+fn bind_scope(persisted_file: bool) -> Binding {
     bind(current().or_else(|| {
         crate::perf::recording_epoch().map(|epoch| {
             Arc::new(Measurement {
                 epoch,
                 totals: Mutex::new(Totals::default()),
+                first_payload: persisted_file.then(|| (Instant::now(), Once::new())),
             })
         })
     }))
+}
+
+pub(crate) fn observe_origin_payload(request: &UploadGetFileRequest, response: &UploadFile) {
+    if let UploadFile::UploadFile(file) = response
+        && !file.bytes.is_empty()
+        && usize::try_from(request.limit).is_ok_and(|limit| file.bytes.len() <= limit)
+    {
+        CURRENT.with(|current| {
+            if let Some(measurement) = current.borrow().as_ref()
+                && let Some((started, recorded)) = &measurement.first_payload
+            {
+                recorded.call_once(|| {
+                    crate::perf::record_for_epoch(
+                        measurement.epoch,
+                        "media.origin.first_payload_us",
+                        started.elapsed().as_micros() as u64,
+                    );
+                });
+            }
+        });
+    }
 }
 
 impl Drop for Binding {

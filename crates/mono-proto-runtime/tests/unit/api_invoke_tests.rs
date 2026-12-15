@@ -106,6 +106,7 @@ fn streaming_media_rpc_counts_each_raw_completion_once() {
             }
             None
         },
+        |_, _| {},
         |make_bodies, complete| {
             assert_eq!(make_bodies(true)?.len(), 2);
             assert_eq!(complete(0, Err(&flood)), None);
@@ -151,6 +152,7 @@ fn streaming_retry_preserves_refilled_parts_and_logical_indices() {
             completed.push(index);
             (index == 0).then(|| part(2))
         },
+        |_, _| {},
         |make_bodies, complete| {
             assert_eq!(make_bodies(true)?, vec![initialized(0), encoded(1)]);
             assert_eq!(complete(0, Ok(&accepted)), Some(encoded(2)));
@@ -163,7 +165,154 @@ fn streaming_retry_preserves_refilled_parts_and_logical_indices() {
     .unwrap();
     assert_eq!(completed, vec![0, 2, 1]);
     assert_eq!(result.len(), 3);
-    assert!(result.iter().all(|item| matches!(item, Ok(Bool::BoolTrue(_)))));
+    assert!(
+        result
+            .iter()
+            .all(|item| matches!(item, Ok(Bool::BoolTrue(_))))
+    );
+}
+
+#[test]
+fn persisted_origin_first_payload_precedes_callback_and_survives_lane_retry() {
+    use crate::download_metrics::{
+        bind, current, observe_origin_payload, persisted_file_scope, scope,
+    };
+    use mono_proto::latest::api::*;
+
+    const ISOLATED: &str = "MONO_ORIGIN_FIRST_PAYLOAD_TEST_ISOLATED";
+    if std::env::var_os(ISOLATED).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "api_invoke::tests::persisted_origin_first_payload_precedes_callback_and_survives_lane_retry"])
+            .env(ISOLATED, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("running 1 test"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let request = UploadGetFileRequest {
+        flags: 0,
+        precise: None,
+        cdn_supported: None,
+        location: Box::new(InputFileLocation::InputDocumentFileLocation(
+            InputDocumentFileLocationConstructor {
+                id: 1,
+                access_hash: 2,
+                file_reference: vec![],
+                thumb_size: String::new(),
+            },
+        )),
+        offset: 0,
+        limit: 4,
+    };
+    let file = |bytes| UploadFileConstructor {
+        type_: Box::new(StorageFileType::StorageFileUnknown(
+            StorageFileUnknownConstructor {},
+        )),
+        mtime: 0,
+        bytes,
+    };
+    let payload = rpc::encode_boxed_bytes(&file(vec![1; 4])).unwrap();
+    let empty = rpc::encode_boxed_bytes(&file(vec![])).unwrap();
+    let oversized = rpc::encode_boxed_bytes(&file(vec![1; 5])).unwrap();
+    let trailing = [payload.as_slice(), &[0; 4]].concat();
+    let wrong_type = rpc::encode_boxed_bytes(&BoolTrueConstructor {}).unwrap();
+    let redirect = rpc::encode_boxed_bytes(&UploadFileCdnRedirectConstructor {
+        dc_id: 4,
+        file_token: vec![],
+        encryption_key: vec![],
+        encryption_iv: vec![],
+        file_hashes: Box::new(Vector::Vector(VectorConstructor {
+            field_0: 0,
+            field_1: vec![],
+        })),
+    })
+    .unwrap();
+    let flood = MtprotoError::Message("RPC 420: FLOOD_WAIT_17".into());
+    let count = || {
+        let snapshot: serde_json::Value =
+            serde_json::from_str(&crate::perf::snapshot_json(false)).unwrap();
+        snapshot["ops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|op| op["op"] == "media.origin.first_payload_us")
+            .map_or(0, |op| op["count"].as_u64().unwrap())
+    };
+    let observe_good = || {
+        observe_origin_payload(&request, &UploadFile::UploadFile(file(vec![1; 4])));
+    };
+
+    crate::perf::set_enabled(false);
+    {
+        let _scope = persisted_file_scope();
+        observe_good();
+    }
+    crate::perf::set_enabled(true);
+    {
+        let _scope = persisted_file_scope();
+        // A transfer served from disk ends without an RPC completion.
+    }
+    {
+        let _scope = scope();
+        observe_good();
+    }
+    {
+        let _scope = persisted_file_scope();
+        crate::perf::set_enabled(false);
+        crate::perf::set_enabled(true);
+        observe_good();
+    }
+    assert_eq!(count(), 0);
+
+    {
+        let _scope = persisted_file_scope();
+        let measurement = current();
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                let _binding = bind(measurement);
+                let _nested = scope();
+                let ignored = [
+                    Ok(redirect.as_slice()),
+                    Ok(empty.as_slice()),
+                    Ok(oversized.as_slice()),
+                    Ok(trailing.as_slice()),
+                    Ok(wrong_type.as_slice()),
+                    Err(&flood),
+                ];
+                run_streaming_batch(
+                    1,
+                    vec![request.clone(); ignored.len() + 2],
+                    &mut |index, _| {
+                        assert_eq!(count(), u64::from(index >= ignored.len()));
+                        None
+                    },
+                    observe_origin_payload,
+                    |make_bodies, complete| {
+                        assert_eq!(make_bodies(true)?.len(), ignored.len() + 2);
+                        for (index, response) in ignored.into_iter().enumerate() {
+                            assert_eq!(complete(index, response), None);
+                            // A duplicate for an already completed slot cannot qualify.
+                            assert_eq!(complete(index, Ok(&payload)), None);
+                        }
+                        assert_eq!(make_bodies(true)?.len(), 2);
+                        assert_eq!(complete(1, Ok(&payload)), None);
+                        assert_eq!(complete(0, Ok(&payload)), None);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            });
+        });
+        observe_good();
+        assert_eq!(count(), 1);
+    }
+    assert_eq!(count(), 1);
 }
 
 #[test]

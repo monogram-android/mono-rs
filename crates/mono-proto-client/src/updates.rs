@@ -209,6 +209,16 @@ impl RecoveryAges {
 
 struct ActiveUpdateRequest<'a>(&'a Client);
 
+impl<'a> ActiveUpdateRequest<'a> {
+    fn register(client: &'a Client, reserved: bool) -> Self {
+        *client.active_update_request.lock() = crate::client::ActiveUpdate {
+            request: request_control::current_id(),
+            protected: reserved,
+        };
+        Self(client)
+    }
+}
+
 struct ProtectedRecovery<'a>(&'a Client);
 
 impl<'a> ProtectedRecovery<'a> {
@@ -1053,9 +1063,7 @@ fn drain_updates_with_lazy(
             return Ok(UpdateDrainDto::default());
         }
     }
-    let active_request = request_control::current_id();
-    client.active_update_request.lock().request = active_request;
-    let _active_request = ActiveUpdateRequest(&client);
+    let _active_request = ActiveUpdateRequest::register(&client, reserved_candidate.is_some());
     let expire_channel_flood_waits = |d: &mut ClientData| {
         let now = monotonic_now();
         let before = d.channel_flood_until.len();

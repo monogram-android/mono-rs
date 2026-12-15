@@ -361,17 +361,58 @@ fn interactive_admission_cancels_active_background_update_request() {
         crate::construct::create_client(1, "test-api-hash".into(), path.to_string_lossy().into());
     let client = crate::registry::get_client(handle).expect("client");
     let request = mono_proto_runtime::request_control::create();
-    client.active_update_request.lock().request = request;
     let previous = mono_proto_runtime::request_control::bind(request);
+    let active = super::ActiveUpdateRequest::register(&client, false);
 
     let result = crate::access::with_interactive_client_mut(handle, |_| Ok(()));
 
     assert!(result.is_err());
     assert!(mono_proto_runtime::request_control::check().is_err());
+    drop(active);
     mono_proto_runtime::request_control::bind(previous);
     mono_proto_runtime::request_control::release(request);
     crate::registry::destroy_client(handle);
     let _ = fs::remove_file(path);
+}
+
+#[test]
+fn reserved_update_is_protected_at_registration_until_its_recovery_attempt() {
+    use mono_proto_runtime::request_control;
+
+    let handle = crate::construct::create_client(1, "hash".into(), String::new());
+    let client = crate::registry::get_client(handle).unwrap();
+    let request = request_control::create();
+    let previous = request_control::bind(request);
+
+    let active = super::ActiveUpdateRequest::register(&client, true);
+    crate::access::cancel_active_update(&client);
+    assert!(request_control::check().is_ok());
+    drop(active);
+    let registration = client.active_update_request.lock();
+    assert_eq!(registration.request, 0);
+    assert!(!registration.protected);
+    drop(registration);
+
+    let active = super::ActiveUpdateRequest::register(&client, true);
+    let protected = super::ProtectedRecovery::grant_inner(&client, true)
+        .unwrap()
+        .unwrap();
+    drop(protected);
+    crate::access::cancel_active_update(&client);
+    assert!(request_control::check().is_err());
+    drop(active);
+    request_control::bind(previous);
+    request_control::release(request);
+
+    let cancelled = request_control::create();
+    let previous = request_control::bind(cancelled);
+    let active = super::ActiveUpdateRequest::register(&client, true);
+    request_control::cancel(cancelled);
+    assert!(super::ProtectedRecovery::grant_inner(&client, true).is_err());
+    drop(active);
+    request_control::bind(previous);
+    request_control::release(cancelled);
+    crate::registry::destroy_client(handle);
 }
 
 #[test]

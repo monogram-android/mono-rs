@@ -134,18 +134,14 @@ where
 {
     let span = crate::perf::span_dyn(|| perf_op(Req::CONSTRUCTOR_ID));
     span.with(|| {
-        invoke_encoded(
-            snapshot,
-            replay_safe_method(Req::CONSTRUCTOR_ID),
-            |new_connection| {
-                if new_connection {
-                    rpc::encode_boxed_bytes(&wrap_init_connection(api_id, request.clone()))
-                        .map(|body| encode_updates_lane_body(&body))
-                } else {
-                    rpc::encode_boxed_bytes(&request).map(|body| encode_updates_lane_body(&body))
-                }
-            },
-        )
+        invoke_encoded(snapshot, Req::CONSTRUCTOR_ID, |new_connection| {
+            if new_connection {
+                rpc::encode_boxed_bytes(&wrap_init_connection(api_id, request.clone()))
+                    .map(|body| encode_updates_lane_body(&body))
+            } else {
+                rpc::encode_boxed_bytes(&request).map(|body| encode_updates_lane_body(&body))
+            }
+        })
     })
 }
 
@@ -162,20 +158,16 @@ where
 {
     let span = crate::perf::span_dyn(|| perf_op(Req::CONSTRUCTOR_ID));
     span.with(|| {
-        invoke_encoded(
-            snapshot,
-            replay_safe_method(Req::CONSTRUCTOR_ID),
-            |new_connection| {
-                if new_connection {
-                    rpc::encode_boxed_bytes(&wrap_init_connection_without_updates(
-                        api_id,
-                        request.clone(),
-                    ))
-                } else {
-                    rpc::encode_boxed_bytes(&wrap_without_updates(request.clone()))
-                }
-            },
-        )
+        invoke_encoded(snapshot, Req::CONSTRUCTOR_ID, |new_connection| {
+            if new_connection {
+                rpc::encode_boxed_bytes(&wrap_init_connection_without_updates(
+                    api_id,
+                    request.clone(),
+                ))
+            } else {
+                rpc::encode_boxed_bytes(&wrap_without_updates(request.clone()))
+            }
+        })
     })
 }
 
@@ -249,6 +241,7 @@ where
                 .collect()
         },
         &mut |index, response| {
+            record_media_rpc_response(Req::CONSTRUCTOR_ID, response.as_ref().err());
             let request = requests.borrow_mut()[index]
                 .take()
                 .expect("active batch request");
@@ -315,6 +308,7 @@ where
             Ok(bodies)
         },
         &mut |index, raw_res| {
+            record_media_rpc_response(Req::CONSTRUCTOR_ID, raw_res.err());
             let mut indices = attempt_indices.borrow_mut();
             let logical_index = indices[index];
             let mut requests = requests.borrow_mut();
@@ -424,15 +418,61 @@ fn replay_safe_method(id: u32) -> bool {
     )
 }
 
+// Only call at raw RPC completion sites. Local transfer cooldowns can synthesize the same error text.
+fn record_media_rpc_response(id: u32, error: Option<&MtprotoError>) {
+    if crate::perf::enabled()
+        && let Some(counter) = media_rpc_response_counter(id, error)
+    {
+        crate::perf::count(counter);
+    }
+}
+
+fn media_rpc_response_counter(id: u32, error: Option<&MtprotoError>) -> Option<&'static str> {
+    use mono_proto::latest::api::*;
+    if !matches!(
+        id,
+        UploadGetFileRequest::ID
+            | UploadGetCdnFileRequest::ID
+            | UploadReuploadCdnFileRequest::ID
+            | UploadSaveFilePartRequest::ID
+            | UploadSaveBigFilePartRequest::ID
+    ) {
+        return None;
+    }
+    let flood = match error {
+        None => false,
+        Some(MtprotoError::Message(message)) => {
+            let (code, reason) = message.strip_prefix("RPC ")?.split_once(": ")?;
+            code.parse::<i32>().ok()? == 420
+                && reason
+                    .strip_prefix("FLOOD_WAIT_")
+                    .or_else(|| reason.strip_prefix("FLOOD_PREMIUM_WAIT_"))
+                    .is_some_and(|seconds| {
+                        seconds.bytes().all(|byte| byte.is_ascii_digit())
+                            && seconds.parse::<u32>().is_ok()
+                    })
+        }
+        Some(_) => return None,
+    };
+    // One counter per response keeps the availability signal in the same snapshot as the event.
+    Some(if flood {
+        "media.rpc.flood_wait"
+    } else {
+        "media.rpc.other_response"
+    })
+}
+
 fn invoke_encoded<Res>(
     snapshot: &mut Snapshot,
-    replay_safe: bool,
+    id: u32,
     encode: impl FnMut(bool) -> Result<Vec<u8>, MtprotoError>,
 ) -> Result<Res, MtprotoError>
 where
     Res: BoxedDecode,
 {
-    match rpc::invoke_raw_with_retry_factory(snapshot, replay_safe, encode) {
+    let response = rpc::invoke_raw_with_retry_factory(snapshot, replay_safe_method(id), encode);
+    record_media_rpc_response(id, response.as_ref().err());
+    match response {
         Ok(body) => decode_response(&body),
         Err(err) => {
             if let Some(dc) = migrate_dc(&err) {

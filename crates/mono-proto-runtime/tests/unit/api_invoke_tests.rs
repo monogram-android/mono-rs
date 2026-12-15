@@ -2,6 +2,133 @@ use super::*;
 use mono_proto::latest::api::{Bool, BoolTrueConstructor, HelpGetConfigRequest};
 
 #[test]
+fn media_rpc_response_counters_are_limited_to_part_methods_and_server_errors() {
+    use mono_proto::latest::api::*;
+
+    for id in [
+        UploadGetFileRequest::ID,
+        UploadGetCdnFileRequest::ID,
+        UploadReuploadCdnFileRequest::ID,
+        UploadSaveFilePartRequest::ID,
+        UploadSaveBigFilePartRequest::ID,
+    ] {
+        assert_eq!(
+            media_rpc_response_counter(id, None),
+            Some("media.rpc.other_response")
+        );
+        for reason in ["FLOOD_WAIT_17", "FLOOD_PREMIUM_WAIT_60"] {
+            let error = MtprotoError::Message(format!("RPC 420: {reason}"));
+            assert_eq!(
+                media_rpc_response_counter(id, Some(&error)),
+                Some("media.rpc.flood_wait")
+            );
+        }
+    }
+
+    let flood = MtprotoError::Message("RPC 420: FLOOD_WAIT_17".into());
+    for id in [
+        UploadGetFileHashesRequest::ID,
+        UploadGetCdnFileHashesRequest::ID,
+        UploadGetWebFileRequest::ID,
+        HelpGetConfigRequest::ID,
+        0,
+    ] {
+        assert_eq!(media_rpc_response_counter(id, Some(&flood)), None);
+        assert_eq!(media_rpc_response_counter(id, None), None);
+    }
+
+    let id = UploadGetFileRequest::ID;
+    for message in [
+        "RPC 303: FILE_MIGRATE_2",
+        "RPC 400: FLOOD_WAIT_17",
+        "RPC 420: SLOWMODE_WAIT_17",
+        "RPC 420: OTHER_FLOOD_WAIT_17",
+        "RPC 420: FLOOD_WAIT_",
+        "RPC 420: FLOOD_WAIT_17 trailing",
+        "RPC 420: FLOOD_PREMIUM_WAIT_+17",
+        "RPC 420: FLOOD_WAIT_4294967296",
+    ] {
+        let error = MtprotoError::Message(message.into());
+        assert_eq!(
+            media_rpc_response_counter(id, Some(&error)),
+            Some("media.rpc.other_response")
+        );
+    }
+    for message in ["FLOOD_WAIT_17", "RPC timeout", "RPC x: FLOOD_WAIT_17"] {
+        let error = MtprotoError::Message(message.into());
+        assert_eq!(media_rpc_response_counter(id, Some(&error)), None);
+    }
+}
+
+#[test]
+fn streaming_media_rpc_counts_each_raw_completion_once() {
+    use mono_proto::latest::api::UploadSaveFilePartRequest;
+
+    // The recorder is process-wide and other runtime tests reset its snapshots.
+    const ISOLATED: &str = "MONO_MEDIA_RPC_COUNTER_TEST_ISOLATED";
+    if std::env::var_os(ISOLATED).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "api_invoke::tests::streaming_media_rpc_counts_each_raw_completion_once",
+                "--nocapture",
+            ])
+            .env(ISOLATED, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("running 1 test"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let part = |index| UploadSaveFilePartRequest {
+        file_id: 42,
+        file_part: index,
+        bytes: vec![0; 4],
+    };
+    let flood = MtprotoError::Message("RPC 420: FLOOD_PREMIUM_WAIT_60".into());
+    let accepted = rpc::encode_boxed_bytes(&BoolTrueConstructor {}).unwrap();
+    let mut callback_indices = Vec::new();
+    crate::perf::set_enabled(true);
+    let results = run_streaming_batch::<_, Bool>(
+        1,
+        vec![part(0), part(1)],
+        &mut |index, response| {
+            callback_indices.push(index);
+            if index == 0 {
+                assert!(matches!(response, Err(MtprotoError::Message(message)) if message == flood.to_string()));
+            } else {
+                assert!(matches!(response, Ok(Bool::BoolTrue(_))));
+            }
+            None
+        },
+        |make_bodies, complete| {
+            assert_eq!(make_bodies(true)?.len(), 2);
+            assert_eq!(complete(0, Err(&flood)), None);
+            assert_eq!(complete(1, Ok(&accepted)), None);
+            Ok(())
+        },
+    )
+    .unwrap();
+
+    let snapshot: serde_json::Value =
+        serde_json::from_str(&crate::perf::snapshot_json(true)).unwrap();
+    assert_eq!(
+        snapshot["counters"],
+        serde_json::json!([["media.rpc.flood_wait", 1], ["media.rpc.other_response", 1]])
+    );
+    assert_eq!(callback_indices, [0, 1]);
+    assert!(
+        matches!(&results[0], Err(MtprotoError::Message(message)) if *message == flood.to_string())
+    );
+    assert!(matches!(results[1], Ok(Bool::BoolTrue(_))));
+}
+
+#[test]
 fn streaming_retry_preserves_refilled_parts_and_logical_indices() {
     use mono_proto::latest::api::{BoolTrueConstructor, UploadSaveFilePartRequest};
 

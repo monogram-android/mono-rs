@@ -3,7 +3,7 @@
 //! https://core.telegram.org/api/invoking
 
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use parking_lot::{Condvar, Mutex};
@@ -135,6 +135,45 @@ impl GateQueue {
     }
 }
 
+/// Shared wake for one acquisition that can use any of several lane gates.
+pub struct LaneFamilyWait {
+    signal: Arc<GateQueue>,
+    _request_wake: Option<crate::request_control::GateWakeRegistration>,
+}
+
+impl LaneFamilyWait {
+    pub fn for_current_request() -> Self {
+        let signal = Arc::new(GateQueue::default());
+        let request_wake = crate::request_control::wake_gate_on_request_change(&signal);
+        Self {
+            signal,
+            _request_wake: request_wake,
+        }
+    }
+
+    /// Read before checking request state and probing the lanes.
+    pub fn generation(&self) -> u64 {
+        self.signal.state.lock().request_generation
+    }
+
+    pub fn wait(&self, generation: u64) {
+        // Aging can change admission order without a lane or request event.
+        self.wait_for(generation, Duration::from_millis(20));
+    }
+
+    fn wait_for(&self, generation: u64, timeout: Duration) -> bool {
+        !self
+            .signal
+            .wake
+            .wait_while_for(
+                &mut self.signal.state.lock(),
+                |state| state.request_generation == generation,
+                timeout,
+            )
+            .timed_out()
+    }
+}
+
 pub trait SchedulerClock: Send + Sync {
     fn now_ms(&self) -> u64;
 }
@@ -169,10 +208,24 @@ struct GateState {
     request_generation: u64,
 }
 
+impl GateState {
+    fn notify_families(&self) {
+        // Family probes never hold their signal lock while taking a lane lock.
+        for signal in self
+            .waiters
+            .iter()
+            .filter_map(|waiter| waiter.family.as_ref().and_then(Weak::upgrade))
+        {
+            signal.request_changed();
+        }
+    }
+}
+
 struct Waiter {
     ticket: u64,
     priority: u8,
     queued_at: u64,
+    family: Option<Weak<GateQueue>>,
 }
 
 impl Waiter {
@@ -229,7 +282,7 @@ impl<'a> LaneWaiter<'a> {
     }
 
     pub fn wait(&self) {
-        // Family callers sleep on one gate, but another lane may become available.
+        // Callers using a separate arbitration gate still poll the underlying lanes.
         self.gate
             .queue
             .wake
@@ -256,12 +309,12 @@ impl<'a> LaneWaiter<'a> {
 
 impl Drop for LaneWaiter<'_> {
     fn drop(&mut self) {
-        self.gate
-            .queue
-            .state
-            .lock()
-            .waiters
-            .retain(|waiter| waiter.ticket != self.ticket);
+        let mut state = self.gate.queue.state.lock();
+        let before = state.waiters.len();
+        state.waiters.retain(|waiter| waiter.ticket != self.ticket);
+        if !state.busy && state.waiters.len() != before {
+            state.notify_families();
+        }
         self.gate.queue.wake.notify_all();
     }
 }
@@ -293,11 +346,30 @@ impl LaneGate {
             && class.priority() < waiter.priority
         {
             waiter.priority = class.priority();
+            if !state.busy {
+                state.notify_families();
+            }
             self.queue.wake.notify_all();
         }
     }
 
     pub fn enqueue(&self, class: RequestClass) -> Result<LaneWaiter<'_>, MtprotoError> {
+        self.enqueue_with_signal(class, None)
+    }
+
+    pub fn enqueue_for_family(
+        &self,
+        class: RequestClass,
+        family: &LaneFamilyWait,
+    ) -> Result<LaneWaiter<'_>, MtprotoError> {
+        self.enqueue_with_signal(class, Some(Arc::downgrade(&family.signal)))
+    }
+
+    fn enqueue_with_signal(
+        &self,
+        class: RequestClass,
+        family: Option<Weak<GateQueue>>,
+    ) -> Result<LaneWaiter<'_>, MtprotoError> {
         let mut state = self.queue.state.lock();
         if state.waiters.len() >= MAX_LANE_WAITERS {
             return Err(MtprotoError::Message(
@@ -312,6 +384,7 @@ impl LaneGate {
             ticket,
             priority: class.priority(),
             queued_at: self.clock.now_ms(),
+            family,
         });
         self.queue.wake.notify_all();
         Ok(LaneWaiter { gate: self, ticket })
@@ -362,6 +435,7 @@ impl Drop for LaneGuard<'_> {
         {
             let mut state = self.gate.queue.state.lock();
             state.busy = false;
+            state.notify_families();
         }
         self.gate.queue.wake.notify_all();
     }

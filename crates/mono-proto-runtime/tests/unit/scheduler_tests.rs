@@ -32,6 +32,7 @@ fn background_aging_never_overtakes_writes() {
         ticket: 0,
         priority: 4,
         queued_at: 0,
+        family: None,
     };
     assert_eq!(waiter.order_at(0).0, 4);
     assert_eq!(waiter.order_at(5_000).0, 3);
@@ -40,6 +41,7 @@ fn background_aging_never_overtakes_writes() {
         ticket: 1,
         priority: 0,
         queued_at: 0,
+        family: None,
     };
     assert_eq!(write.order_at(60_000).0, 0);
 }
@@ -117,17 +119,48 @@ fn promotion_raises_a_queued_ticket_and_never_lowers_it() {
 fn a_freed_sibling_lane_is_taken_without_waiting_for_the_first_lane() {
     let first = LaneGate::new();
     let second = LaneGate::new();
-    let busy = first.acquire(RequestClass::InteractiveRead).unwrap();
+    let class = RequestClass::InteractiveRead;
+    let _first_lease = first.acquire(class).unwrap();
+    let second_lease = second.acquire(class).unwrap();
+    let family = LaneFamilyWait::for_current_request();
     let waiters = [
-        first.enqueue(RequestClass::InteractiveMedia).unwrap(),
-        second.enqueue(RequestClass::InteractiveMedia).unwrap(),
+        first.enqueue_for_family(class, &family).unwrap(),
+        second.enqueue_for_family(class, &family).unwrap(),
     ];
-    let acquired = waiters.iter().find_map(|waiter| waiter.try_acquire());
-    assert!(
-        acquired.is_some(),
-        "the free lane serves the request while another is busy"
+    let generation = family.generation();
+    assert!(waiters.iter().all(|waiter| waiter.try_acquire().is_none()));
+    std::thread::scope(|scope| {
+        scope.spawn(move || drop(second_lease));
+        assert!(
+            family.wait_for(generation, Duration::from_secs(2)),
+            "sibling release must signal the family without a timeout"
+        );
+    });
+    assert!(waiters[0].try_acquire().is_none());
+    assert!(waiters[1].try_acquire().is_some());
+}
+
+#[test]
+fn family_wake_observes_request_changes_before_sleep() {
+    use crate::request_control as control;
+
+    let request = control::create();
+    let previous = control::bind(request);
+    let family = LaneFamilyWait::for_current_request();
+    let generation = family.generation();
+    control::promote(request, RequestClass::InteractiveRead);
+    assert!(family.wait_for(generation, Duration::ZERO));
+    assert_eq!(
+        control::promoted_class(),
+        Some(RequestClass::InteractiveRead)
     );
-    drop(busy);
+
+    let generation = family.generation();
+    control::cancel(request);
+    assert!(family.wait_for(generation, Duration::ZERO));
+    assert!(control::check().is_err());
+    control::bind(previous);
+    control::release(request);
 }
 
 #[test]

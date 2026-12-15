@@ -367,16 +367,18 @@ pub fn acquire_lane_family<'a>(
         VisibleWaitGuard(false)
     };
     let wait = mono_proto_media::perf::span(span);
+    let family_wait = scheduler::LaneFamilyWait::for_current_request();
     let mut waiters = Vec::new();
     for index in order.clone() {
         let lane = lane_at(index);
-        waiters.push((lane, lane.gate.enqueue(class)?));
+        waiters.push((lane, lane.gate.enqueue_for_family(class, &family_wait)?));
     }
     if waiters.is_empty() {
         return Err(MtprotoError::Message("no authorized request lane".into()));
     }
     let mut counted = false;
     loop {
+        let generation = family_wait.generation();
         mono_proto_runtime::request_control::check()
             .map_err(|e| MtprotoError::Message(e.to_string()))?;
         if let Some(promoted) = mono_proto_runtime::request_control::promoted_class() {
@@ -398,6 +400,6 @@ pub fn acquire_lane_family<'a>(
             counted = true;
             mono_proto_media::perf::count(wait_counter);
         }
-        waiters[0].1.wait();
+        family_wait.wait(generation);
     }
 }

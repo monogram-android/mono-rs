@@ -91,27 +91,28 @@ pub fn promote(id: u64, class: crate::request_class::RequestClass) {
     wake_gates(id);
 }
 
-pub(crate) struct GateWakeRegistration<'a> {
+pub(crate) struct GateWakeRegistration {
     id: u64,
-    gate: &'a Arc<GateQueue>,
+    gate: Arc<GateQueue>,
 }
 
-pub(crate) fn wake_gate_on_request_change(
-    gate: &Arc<GateQueue>,
-) -> Option<GateWakeRegistration<'_>> {
+pub(crate) fn wake_gate_on_request_change(gate: &Arc<GateQueue>) -> Option<GateWakeRegistration> {
     let id = current_id();
     if id == 0 {
         return None;
     }
     GATE_WAKES.lock().entry(id).or_default().push(gate.clone());
-    Some(GateWakeRegistration { id, gate })
+    Some(GateWakeRegistration {
+        id,
+        gate: gate.clone(),
+    })
 }
 
-impl Drop for GateWakeRegistration<'_> {
+impl Drop for GateWakeRegistration {
     fn drop(&mut self) {
         let mut registrations = GATE_WAKES.lock();
         if let Some(gates) = registrations.get_mut(&self.id) {
-            if let Some(index) = gates.iter().position(|gate| Arc::ptr_eq(gate, self.gate)) {
+            if let Some(index) = gates.iter().position(|gate| Arc::ptr_eq(gate, &self.gate)) {
                 gates.swap_remove(index);
             }
             if gates.is_empty() {

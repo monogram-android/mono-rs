@@ -33,6 +33,27 @@ fn admission_age_tracks_only_continuously_eligible_open_gap() {
 }
 
 #[test]
+fn reservation_age_is_independent_of_recording_and_resets_when_ineligible() {
+    use std::time::{Duration, Instant};
+    let mut age = super::ChannelReservationAge::default();
+    let now = Instant::now();
+    assert_eq!(age.observe(Some((1, 7)), now), Some(Duration::ZERO));
+    assert_eq!(
+        age.observe(Some((1, 7)), now + Duration::from_secs(5)),
+        Some(Duration::from_secs(5))
+    );
+    assert_eq!(age.observe(None, now + Duration::from_secs(6)), None);
+    assert_eq!(
+        age.observe(Some((1, 7)), now + Duration::from_secs(7)),
+        Some(Duration::ZERO)
+    );
+    assert_eq!(
+        age.observe(Some((2, 7)), now + Duration::from_secs(8)),
+        Some(Duration::ZERO)
+    );
+}
+
+#[test]
 fn expired_global_gap_is_ready_without_consuming_buffered_packets() {
     use std::time::{Duration, Instant};
 

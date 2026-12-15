@@ -184,6 +184,7 @@ fn build_client(
                 lazy_retry_at: None,
                 recovery_ages: Default::default(),
                 channel_admission: Default::default(),
+                channel_reservation_age: Default::default(),
                 journal: Arc::new(journal),
             }),
             main_gate: scheduler::LaneGate::new(),

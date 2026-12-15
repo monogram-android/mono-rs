@@ -47,6 +47,25 @@ pub(crate) struct ChannelAdmissionAge {
     candidate: Option<(i64, i64, Instant)>,
 }
 
+#[derive(Default)]
+pub(crate) struct ChannelReservationAge {
+    candidate: Option<(i64, i64, Instant)>,
+}
+
+impl ChannelReservationAge {
+    fn observe(&mut self, candidate: Option<(i64, i64)>, now: Instant) -> Option<Duration> {
+        let Some((session, chat)) = candidate else {
+            self.candidate = None;
+            return None;
+        };
+        let entry = self.candidate.get_or_insert((session, chat, now));
+        if (entry.0, entry.1) != (session, chat) {
+            *entry = (session, chat, now);
+        }
+        Some(now.saturating_duration_since(entry.2))
+    }
+}
+
 impl ChannelAdmissionAge {
     fn observe(
         &mut self,
@@ -778,11 +797,11 @@ fn drain_updates_with(
     {
         let mut d = client.data.lock();
         let interactive = interactive_request_pending(&client);
+        let now = monotonic_now();
+        let eligible = due_open_channel_gap(&d, wall_now(), now);
+        d.channel_reservation_age.observe(eligible, now);
         let contention_sample = if let Some(epoch) = recording {
-            let now = monotonic_now();
-            let candidate = interactive
-                .then(|| due_open_channel_gap(&d, wall_now(), now))
-                .flatten();
+            let candidate = interactive.then_some(eligible).flatten();
             d.channel_admission
                 .observe(epoch, candidate, now)
                 .map(|age| (epoch, age))

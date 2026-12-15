@@ -186,7 +186,8 @@ pub fn get_dialogs_page_with_pins(
     if matches!(response, MessagesDialogs::MessagesDialogsNotModified(_)) {
         return Err(MtprotoError::Message("Unexpected unchanged dialog page".into()));
     }
-    let page = map_dialogs_page(response, peers, media_index, channel_pts)?;
+    let mut page = map_dialogs_page(response, peers, media_index, channel_pts)?;
+    finish_short_dialogs_slice(&mut page, limit.clamp(1, 100));
     finish_dialogs_page(
         page,
         DialogsCursorDto {
@@ -208,6 +209,13 @@ pub fn get_dialogs_page_with_pins(
             })
         },
     )
+}
+
+pub(super) fn finish_short_dialogs_slice(page: &mut DialogsPageDto, limit: i32) {
+    if page.is_slice && page.raw_count < limit {
+        page.is_slice = false;
+        page.next_cursor = None;
+    }
 }
 
 fn trace_dialog_head_rpc<T>(

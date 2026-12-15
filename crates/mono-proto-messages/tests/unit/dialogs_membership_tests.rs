@@ -463,6 +463,26 @@ fn dialogs_page_continues_from_raw_slice_but_not_full_response() {
 }
 
 #[test]
+fn short_raw_dialog_slice_is_terminal_even_without_a_cursor() {
+    let mut page = crate::DialogsPageDto {
+        chats: vec![],
+        raw_count: 0,
+        next_cursor: None,
+        is_slice: true,
+        archive_unread_chats: None,
+    };
+    get_dialogs::finish_short_dialogs_slice(&mut page, 40);
+    assert!(!page.is_slice);
+    assert_eq!(page.next_cursor, None);
+
+    page.is_slice = true;
+    page.raw_count = 40;
+    get_dialogs::finish_short_dialogs_slice(&mut page, 40);
+    assert!(page.is_slice);
+    assert_eq!(page.next_cursor, None);
+}
+
+#[test]
 fn first_dialogs_page_requires_pinned_dialogs_after_get_dialogs_succeeds() {
     let mut peers = HashMap::new();
     let mut media = crate::media::MediaIndex::default();

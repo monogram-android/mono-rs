@@ -3,6 +3,99 @@ use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[test]
+fn unknown_probe_rechecks_healthy_boundary_and_is_rate_limited() {
+    use mono_proto_runtime::{rpc, scheduler::RequestClass, tcp};
+    use std::net::TcpListener;
+    use std::sync::{atomic::AtomicBool, mpsc};
+    use std::time::{Duration, Instant};
+    let handle = crate::construct::create_client(1, "hash".into(), String::new());
+    let client = crate::registry::get_client(handle).unwrap();
+    {
+        let mut data = client.data.lock();
+        data.user_id = Some(42);
+        data.updates = Some(mono_proto_types::updates_state::UpdatesStateDto {
+            pts: 1,
+            qts: 0,
+            date: 1,
+            seq: 0,
+        });
+    }
+    super::start_updates(handle).unwrap();
+    client.interactive_waiters.store(1, Ordering::Release);
+    let now = Instant::now();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let conn = tcp::connect_obfuscated_timeout_obf(&address, 2, Some(2), None).unwrap();
+    let (_peer, _) = listener.accept().unwrap();
+    let gate = client
+        .main_gate
+        .try_acquire(RequestClass::InteractiveRead)
+        .unwrap();
+    let mut main = client.main.lock();
+    main.transport = Some(rpc::LiveTransport {
+        ping_sent: None,
+        updates_caught_up_at: Some(now),
+        updates: Vec::new(),
+        updates_bytes: 0,
+        dc_id: 2,
+        endpoint: address,
+        conn,
+        framing: Default::default(),
+        input: Default::default(),
+        recv_buf: Vec::new(),
+        last_io: now,
+    });
+    let poll = |at| {
+        super::drain_updates_with(
+            handle,
+            super::recovery_now,
+            || at,
+            |_, _| panic!("unexpected receive"),
+            |_, _| panic!("unexpected bootstrap"),
+            |_, _, _, _, _, _| panic!("unexpected difference"),
+            |_, _, _, _, _, _| panic!("unexpected channel"),
+        )
+    };
+    poll(now).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let notified = AtomicBool::new(false);
+        super::drain_updates_with(
+            handle,
+            super::recovery_now,
+            || {
+                if !notified.swap(true, Ordering::SeqCst) {
+                    tx.send(()).unwrap();
+                }
+                now + Duration::from_secs(6)
+            },
+            |_, _| panic!("unexpected receive"),
+            |_, _| panic!("unexpected bootstrap"),
+            |_, _, _, _, _, _| panic!("healthy boundary must not call difference"),
+            |_, _, _, _, _, _| panic!("unexpected channel"),
+        )
+    });
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    drop(main);
+    drop(gate);
+    assert!(worker.join().unwrap().unwrap().batches.is_empty());
+    let main = client.main.lock();
+    poll(now + Duration::from_secs(20)).unwrap();
+    poll(now + Duration::from_secs(30)).unwrap();
+    assert!(
+        client
+            .data
+            .lock()
+            .global_reservation_age
+            .candidate
+            .is_none()
+    );
+    drop(main);
+    client.interactive_waiters.store(0, Ordering::Release);
+    crate::registry::destroy_client(handle);
+}
+
+#[test]
 fn visible_dialog_prunes_other_watchers_but_keeps_gaps() {
     let handle = crate::construct::create_client(1, "hash".into(), String::new());
     let client = crate::registry::get_client(handle).unwrap();

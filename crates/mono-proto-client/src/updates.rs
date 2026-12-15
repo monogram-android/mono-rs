@@ -935,7 +935,13 @@ fn drain_updates_with_lazy(
         let lazy_age = d.lazy_reservation_age.observe(lazy_eligible, now);
         let global_eligible = if !global_admission_allowed(&d, now) {
             None
-        } else if global_due.unwrap_or(d.global_reservation_age.candidate.is_some()) {
+        } else if global_due.unwrap_or_else(|| {
+            d.global_reservation_age.candidate.is_some()
+                || d.global_probe_healthy_at.is_none_or(|(session, checked)| {
+                    session != d.home_session_id
+                        || now.saturating_duration_since(checked) >= Duration::from_secs(60)
+                })
+        }) {
             Some((d.home_session_id, 0))
         } else {
             None
@@ -1012,7 +1018,23 @@ fn drain_updates_with_lazy(
         pair
     };
     if let Some(((candidate, kind), ref identity)) = reserved_candidate {
-        let d = client.data.lock();
+        let mut d = client.data.lock();
+        if kind == ReservedRecovery::Global
+            && global_admission_allowed(&d, monotonic_now())
+            && candidate.0 == d.home_session_id
+            && (
+                d.user_id,
+                d.home_dc,
+                &d.home_auth_key,
+                d.journal.account_generation,
+            ) == (identity.0, identity.1, &identity.2, identity.3)
+            && !global_difference_due(&io, monotonic_now())
+        {
+            let now = monotonic_now();
+            d.global_reservation_age.observe(None, now);
+            d.global_probe_healthy_at = Some((d.home_session_id, now));
+            return Ok(UpdateDrainDto::default());
+        }
         if (match kind {
             ReservedRecovery::Lazy => due_lazy_candidate(&d, monotonic_now()),
             ReservedRecovery::Channel => due_open_channel_gap(&d, wall_now(), monotonic_now()),

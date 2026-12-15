@@ -574,6 +574,80 @@ fn expired_global_gap_recovers_during_live_message_delivery() {
 }
 
 #[test]
+fn unknown_global_due_gets_reserved_and_rechecked_after_lane_acquisition() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+    use std::time::{Duration, Instant};
+    let path = temp_session("unknown-global-turn");
+    let handle = create_client(1, "hash".into(), path.to_string_lossy().into());
+    let client = get_client(handle).unwrap();
+    client.main.lock().snapshot.auth_key = Some(vec![1; 256]);
+    {
+        let mut data = client.data.lock();
+        data.home_auth_key = Some(vec![1; 256]);
+        data.user_id = Some(42);
+        data.updates = cursor(100);
+    }
+    client
+        .policy
+        .main_session_allowance
+        .store(1, Ordering::Relaxed);
+    super::start_updates(handle).unwrap();
+    client.interactive_waiters.store(1, Ordering::Release);
+    let now = Instant::now();
+    let gate = client
+        .main_gate
+        .try_acquire(mono_proto_runtime::scheduler::RequestClass::InteractiveRead)
+        .unwrap();
+    let main = client.main.lock();
+    super::drain_updates_with(
+        handle,
+        super::recovery_now,
+        || now,
+        |_, _| panic!("unexpected receive"),
+        |_, _| panic!("unexpected bootstrap"),
+        |_, _, _, _, _, _| panic!("too early"),
+        |_, _, _, _, _, _| panic!("unexpected channel"),
+    )
+    .unwrap();
+    let (tx, rx) = mpsc::channel();
+    let other = client.clone();
+    let worker = std::thread::spawn(move || {
+        let notified = AtomicBool::new(false);
+        super::drain_updates_with(
+            handle,
+            super::recovery_now,
+            || {
+                if !notified.swap(true, Ordering::SeqCst) {
+                    tx.send(()).unwrap();
+                }
+                now + Duration::from_secs(6)
+            },
+            |_, _| panic!("unexpected receive"),
+            |_, _| panic!("unexpected bootstrap"),
+            |_, _, _, _, state, _| {
+                assert!(other.active_update_request.lock().protected);
+                assert_eq!(state.pts, 100);
+                state.pts = 101;
+                Ok((vec![message_event(24)], false))
+            },
+            |_, _, _, _, _, _| panic!("unexpected channel"),
+        )
+    });
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    drop(main);
+    drop(gate);
+    let result = worker.join().unwrap().unwrap();
+    assert_eq!(result.batches.len(), 1);
+    assert_eq!(result.batches[0].cursor_after.as_ref().unwrap().pts, 101);
+    client.interactive_waiters.store(0, Ordering::Release);
+    destroy_client(handle);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
 fn aged_global_turn_runs_one_page_under_contention_and_replays() {
     let path = temp_session("reserved-global-turn");
     let handle = create_client(1, "hash".into(), path.to_string_lossy().into());

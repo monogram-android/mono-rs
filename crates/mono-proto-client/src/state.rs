@@ -59,6 +59,7 @@ pub struct ClientData {
     pub(crate) channel_reservation_age: crate::updates::ChannelReservationAge,
     pub(crate) lazy_reservation_age: crate::updates::ChannelReservationAge,
     pub(crate) global_reservation_age: crate::updates::ChannelReservationAge,
+    pub(crate) global_probe_healthy_at: Option<(i64, Instant)>,
     pub journal: Arc<UpdateJournal>,
 }
 

@@ -29,7 +29,7 @@ pub(super) fn lock_exact_photo_lane<'a>(
             .map_err(|e| MtprotoError::Message(e.to_string()))?;
         validate()?;
         if waiter.is_next() {
-            let cap = client.policy.media_lanes().min(client.media.len());
+            let cap = client.policy.account_media_lanes().min(client.media.len());
             let open = client.media_open.load(Ordering::Acquire).min(cap);
             let mut busy = false;
             let mut cold = None;

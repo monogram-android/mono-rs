@@ -352,7 +352,7 @@ pub fn apply_transfer_config(config: &JsonValue) {
             "large_queue_active_operations_max",
             "large_queue_max_active_operations_count",
         ],
-        2,
+        crate::transfer_policy::PREMIUM_MEDIA_LANES as i32,
     );
     let policy = crate::transfer_policy::current();
     let upload_limits = (

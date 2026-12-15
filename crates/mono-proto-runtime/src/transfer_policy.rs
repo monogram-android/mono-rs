@@ -17,6 +17,7 @@ pub const DEFAULT_PIPELINE_PARTS: usize = 4;
 pub const MAX_PIPELINE_PARTS: usize = 8;
 pub const DEFAULT_MEDIA_LANES: usize = 2;
 pub const MAX_MEDIA_LANES: usize = 8;
+pub const PREMIUM_MEDIA_LANES: usize = 4;
 use crate::transfer_window::DEFAULT_CHUNK;
 
 use crate::upload_limits::{FILE_PART_FAST, FILE_PART_SMALL};
@@ -61,7 +62,7 @@ impl TransferPolicy {
             progress: RwLock::new(None),
             progress_by_destination: RwLock::new(BTreeMap::new()),
             floods: parking_lot::Mutex::new(crate::transfer_window::FloodScope::new()),
-            queue_limits: parking_lot::Mutex::new((5, 2)),
+            queue_limits: parking_lot::Mutex::new((5, PREMIUM_MEDIA_LANES)),
             downloads: parking_lot::Mutex::new(ActiveDownloads::default()),
             download_wake: parking_lot::Condvar::new(),
             upload_rtt: parking_lot::Mutex::new(None),
@@ -89,6 +90,15 @@ impl TransferPolicy {
             .clamp(1, MAX_MEDIA_LANES)
     }
 
+    pub fn account_media_lanes(&self) -> usize {
+        let tier_cap = if self.premium.load(Ordering::Relaxed) {
+            PREMIUM_MEDIA_LANES
+        } else {
+            DEFAULT_MEDIA_LANES
+        };
+        self.media_lanes().min(tier_cap)
+    }
+
     pub fn admit_download(
         self: &Arc<Self>,
         dc: i32,
@@ -112,22 +122,36 @@ impl TransferPolicy {
                 return Err(crate::MtprotoError::Message(error.to_string()));
             }
             let limits = *self.queue_limits.lock();
-            let limit = if large { limits.1.min(2) } else { limits.0 };
-            let count = active.counts.get(&(dc, large)).copied().unwrap_or(0);
-            let best = active
-                .waiters
-                .iter()
-                .filter(|waiter| waiter.dc == dc && waiter.large == large)
-                .min_by_key(|waiter| waiter.order_at(std::time::Instant::now()))
-                .map(|waiter| waiter.ticket);
-            let recovering = self.floods.lock().recovering_download(dc);
-            let dc_count: usize = active
-                .counts
-                .iter()
-                .filter(|((active_dc, _), _)| *active_dc == dc)
-                .map(|(_, count)| *count)
-                .sum();
-            if count < limit.max(1) && (!recovering || dc_count == 0) && best == Some(ticket) {
+            let lanes = self.account_media_lanes();
+            let limits = *self.queue_limits.lock();
+            let floods = self.floods.lock();
+            let in_flight: usize = active.counts.values().sum();
+            let now = std::time::Instant::now();
+            let best = if in_flight < lanes {
+                active
+                    .waiters
+                    .iter()
+                    .filter(|waiter| {
+                        let limit = if waiter.large { limits.1 } else { limits.0 };
+                        let count = active
+                            .counts
+                            .get(&(waiter.dc, waiter.large))
+                            .copied()
+                            .unwrap_or(0);
+                        count < limit.max(1)
+                            && (!floods.recovering_download(waiter.dc)
+                                || !active
+                                    .counts
+                                    .iter()
+                                    .any(|((dc, _), count)| *dc == waiter.dc && *count != 0))
+                    })
+                    .min_by_key(|waiter| waiter.order_at(now))
+                    .map(|waiter| waiter.ticket)
+            } else {
+                None
+            };
+            drop(floods);
+            if best == Some(ticket) {
                 *active.counts.entry((dc, large)).or_insert(0) += 1;
                 active.waiters.retain(|waiter| waiter.ticket != ticket);
                 return Ok(DownloadAdmission {

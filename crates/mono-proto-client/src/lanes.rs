@@ -123,7 +123,7 @@ pub fn lock_media_lane(client: &Client) -> Result<LaneLease<'_>, MtprotoError> {
     let class = scheduler::current_class();
     match scheduler::family(class) {
         scheduler::LaneFamily::Media => {
-            let cap = client.policy.media_lanes();
+            let cap = client.policy.account_media_lanes();
             let waiter = client.media_gate.enqueue(class)?;
             loop {
                 mono_proto_runtime::request_control::check()
@@ -320,7 +320,7 @@ pub fn try_lock_second_media_lane(client: &Client) -> Option<LaneLease<'_>> {
         return None;
     }
     let _admission = client.media_gate.try_acquire(class)?;
-    for index in scheduler::media_lane_order() {
+    for index in 0..client.policy.account_media_lanes() {
         if let Some(lease) = client
             .media
             .get(index)

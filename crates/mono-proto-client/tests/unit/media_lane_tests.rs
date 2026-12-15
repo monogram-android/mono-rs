@@ -14,9 +14,9 @@ fn compact_playing_ranges_never_lease_a_second_lane() {
         policy.assign_pipeline_parts(width);
         assert_eq!(media::download_in_flight(), width);
         for offset in (0..4).map(|part| part * i64::from(media::FAST_CHUNK)) {
-            assert!(!should_open_second_media_lane(1, Some(offset)));
+            assert!(!should_open_second_media_lane(&policy, 1, Some(offset)));
         }
-        assert_eq!(should_open_second_media_lane(1, None), width > 1);
+        assert_eq!(should_open_second_media_lane(&policy, 1, None), width > 1);
     }
 }
 
@@ -53,7 +53,11 @@ fn independent_ranges_share_bounded_lanes_and_cancel_while_waiting_for_admission
                         let _lane = lock_media_lane(client).unwrap();
                         let offset = part as i64 * i64::from(media::FAST_CHUNK);
                         assert_eq!(media::download_in_flight(), 1);
-                        assert!(!should_open_second_media_lane(1, Some(offset)));
+                        assert!(!should_open_second_media_lane(
+                            &client.policy,
+                            1,
+                            Some(offset)
+                        ));
                         started.send(part).unwrap();
                         let _ = hold.recv();
                     });

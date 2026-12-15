@@ -615,6 +615,61 @@ pub fn get_replies(
     })
 }
 
+pub fn get_newer_history_page(
+    handle: u64,
+    chat_id: i64,
+    limit: i32,
+    offset_id: i32,
+) -> Result<HistoryPageDto, MtprotoError> {
+    crate::updates::observe_history_dialog(handle, chat_id);
+    with_read_lane(handle, |state| {
+        mono_proto_runtime::rpc::with_rpc_timeout_secs(20, || {
+            call_with_migrate(state, |state| {
+                with_peer_refresh(state, chat_id, |state| {
+                    dialogs::get_newer_history_page(
+                        &mut state.snapshot,
+                        state.api_id,
+                        &mut state.peers,
+                        &mut state.media,
+                        chat_id,
+                        limit,
+                        offset_id,
+                        state.user_id,
+                    )
+                })
+            })
+        })
+    })
+}
+
+pub fn get_newer_replies_page(
+    handle: u64,
+    chat_id: i64,
+    msg_id: i32,
+    limit: i32,
+    offset_id: i32,
+) -> Result<HistoryPageDto, MtprotoError> {
+    with_client_mut(handle, |state| {
+        mono_proto_runtime::rpc::with_rpc_timeout_secs(20, || {
+            call_with_migrate(state, |state| {
+                with_peer_refresh(state, chat_id, |state| {
+                    dialogs::get_newer_replies_page(
+                        &mut state.snapshot,
+                        state.api_id,
+                        &mut state.peers,
+                        &mut state.media,
+                        chat_id,
+                        msg_id,
+                        limit,
+                        offset_id,
+                        state.user_id,
+                    )
+                })
+            })
+        })
+    })
+}
+
 pub fn get_forum_topics(
     handle: u64,
     chat_id: i64,

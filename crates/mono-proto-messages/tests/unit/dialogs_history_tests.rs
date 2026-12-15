@@ -2,7 +2,7 @@ use super::{get_history, refresh_message_media};
 use crate::{HashMap, HashMapExt};
 use mono_proto_session::{OsRandom, Snapshot};
 
-fn page_of_empty_messages(ids: &[i32]) -> super::HistoryPageDto {
+fn page_of_empty_messages(ids: &[i32], newer: bool) -> super::HistoryPageDto {
     use mono_proto::latest::api::*;
     fn vector<T>(items: Vec<T>) -> Box<Vector<T>> {
         Box::new(Vector::Vector(VectorConstructor {
@@ -26,25 +26,35 @@ fn page_of_empty_messages(ids: &[i32]) -> super::HistoryPageDto {
         chats: vector(vec![]),
         users: vector(vec![]),
     });
-    super::history::history_page_from_response(
+    super::history::page_from_response(
         response,
         &mut HashMap::new(),
         &mut Default::default(),
+        super::PageEvidence::History,
+        newer,
     )
     .unwrap()
 }
 
 #[test]
 fn filtered_history_page_keeps_raw_count_and_oldest_id() {
-    let page = page_of_empty_messages(&[11, 7, 10]);
+    let page = page_of_empty_messages(&[11, 7, 10], false);
     assert!(page.messages.is_empty());
     assert_eq!(page.raw_count, 3);
     assert_eq!(page.next_offset_id, Some(7));
 }
 
 #[test]
+fn filtered_newer_page_keeps_raw_count_and_newest_id() {
+    let page = page_of_empty_messages(&[11, 7, 10], true);
+    assert!(page.messages.is_empty());
+    assert_eq!(page.raw_count, 3);
+    assert_eq!(page.next_offset_id, Some(11));
+}
+
+#[test]
 fn empty_history_page_has_no_cursor() {
-    let page = page_of_empty_messages(&[]);
+    let page = page_of_empty_messages(&[], false);
     assert!(page.messages.is_empty());
     assert_eq!(page.raw_count, 0);
     assert_eq!(page.next_offset_id, None);

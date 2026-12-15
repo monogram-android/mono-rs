@@ -7,7 +7,7 @@ use mono_proto::latest::api::{
 };
 use mono_proto_session::Snapshot;
 
-use super::message_map::{dtos_from_messages, message_to_dto};
+use super::message_map::message_to_dto;
 use crate::api_invoke;
 use crate::media::MediaIndex;
 use crate::peers::{
@@ -61,6 +61,60 @@ pub fn get_history_page(
     add_offset: i32,
     user_id: Option<i64>,
 ) -> Result<HistoryPageDto, MtprotoError> {
+    load_history_page(
+        snapshot,
+        api_id,
+        peers,
+        media_index,
+        chat_id,
+        limit,
+        offset_id,
+        offset_date,
+        add_offset,
+        user_id,
+        false,
+    )
+}
+
+pub fn get_newer_history_page(
+    snapshot: &mut Snapshot,
+    api_id: i32,
+    peers: &mut HashMap<i64, CachedPeer>,
+    media_index: &mut MediaIndex,
+    chat_id: i64,
+    limit: i32,
+    offset_id: i32,
+    user_id: Option<i64>,
+) -> Result<HistoryPageDto, MtprotoError> {
+    let limit = limit.clamp(1, 100);
+    load_history_page(
+        snapshot,
+        api_id,
+        peers,
+        media_index,
+        chat_id,
+        limit,
+        offset_id,
+        0,
+        -limit,
+        user_id,
+        true,
+    )
+}
+
+fn load_history_page(
+    snapshot: &mut Snapshot,
+    api_id: i32,
+    peers: &mut HashMap<i64, CachedPeer>,
+    media_index: &mut MediaIndex,
+    chat_id: i64,
+    limit: i32,
+    offset_id: i32,
+    offset_date: i32,
+    add_offset: i32,
+    user_id: Option<i64>,
+    newer: bool,
+) -> Result<HistoryPageDto, MtprotoError> {
     let cached = peers::require_usable_peer(peers, chat_id)?;
     let request = MessagesGetHistoryRequest {
         peer: Box::new(input_peer_from_cached(cached)),
@@ -74,7 +128,17 @@ pub fn get_history_page(
     };
     let response: MessagesMessages = api_invoke::invoke_api(snapshot, api_id, request)?;
     let partial = super::rich_rpc::partial_messages(&response);
-    let mut page = history_page_from_response(response, peers, media_index)?;
+    let mut page = if newer {
+        page_from_response(
+            response,
+            peers,
+            media_index,
+            super::PageEvidence::History,
+            true,
+        )?
+    } else {
+        history_page_from_response(response, peers, media_index)?
+    };
     super::rich_rpc::fill_rich_text(
         snapshot,
         api_id,
@@ -91,6 +155,22 @@ pub(super) fn history_page_from_response(
     peers: &mut HashMap<i64, CachedPeer>,
     media_index: &mut MediaIndex,
 ) -> Result<HistoryPageDto, MtprotoError> {
+    page_from_response(
+        response,
+        peers,
+        media_index,
+        super::PageEvidence::History,
+        false,
+    )
+}
+
+pub(super) fn page_from_response(
+    response: MessagesMessages,
+    peers: &mut HashMap<i64, CachedPeer>,
+    media_index: &mut MediaIndex,
+    evidence: super::PageEvidence,
+    newer: bool,
+) -> Result<HistoryPageDto, MtprotoError> {
     let mut raw_count = 0;
     let mut next_offset_id: Option<i32> = None;
     for row in message_rows(&response) {
@@ -100,12 +180,11 @@ pub(super) fn history_page_from_response(
             Message::MessageService(m) => m.id,
             Message::MessageEmpty(m) => m.id,
         };
-        next_offset_id = Some(next_offset_id.map_or(id, |oldest| oldest.min(id)));
+        next_offset_id =
+            Some(next_offset_id.map_or(id, |edge| if newer { edge.max(id) } else { edge.min(id) }));
     }
     Ok(HistoryPageDto {
-        messages: super::message_map::map_page(
-            response, peers, media_index, super::PageEvidence::History,
-        )?.0,
+        messages: super::message_map::map_page(response, peers, media_index, evidence)?.0,
         raw_count,
         next_offset_id,
     })
@@ -135,6 +214,62 @@ pub fn get_replies(
     add_offset: i32,
     user_id: Option<i64>,
 ) -> Result<Vec<MessageDto>, MtprotoError> {
+    Ok(load_replies_page(
+        snapshot,
+        api_id,
+        peers,
+        media_index,
+        chat_id,
+        msg_id,
+        limit,
+        offset_id,
+        add_offset,
+        user_id,
+        false,
+    )?
+    .messages)
+}
+
+pub fn get_newer_replies_page(
+    snapshot: &mut Snapshot,
+    api_id: i32,
+    peers: &mut HashMap<i64, CachedPeer>,
+    media_index: &mut MediaIndex,
+    chat_id: i64,
+    msg_id: i32,
+    limit: i32,
+    offset_id: i32,
+    user_id: Option<i64>,
+) -> Result<HistoryPageDto, MtprotoError> {
+    let limit = limit.clamp(1, 100);
+    load_replies_page(
+        snapshot,
+        api_id,
+        peers,
+        media_index,
+        chat_id,
+        msg_id,
+        limit,
+        offset_id,
+        -limit,
+        user_id,
+        true,
+    )
+}
+
+fn load_replies_page(
+    snapshot: &mut Snapshot,
+    api_id: i32,
+    peers: &mut HashMap<i64, CachedPeer>,
+    media_index: &mut MediaIndex,
+    chat_id: i64,
+    msg_id: i32,
+    limit: i32,
+    offset_id: i32,
+    add_offset: i32,
+    user_id: Option<i64>,
+    newer: bool,
+) -> Result<HistoryPageDto, MtprotoError> {
     let cached = peers::require_usable_peer(peers, chat_id)?;
     let request = MessagesGetRepliesRequest {
         peer: Box::new(input_peer_from_cached(cached)),
@@ -149,11 +284,22 @@ pub fn get_replies(
     };
     let response: MessagesMessages = api_invoke::invoke_api(snapshot, api_id, request)?;
     let partial = super::rich_rpc::partial_messages(&response);
-    let mut dtos = dtos_from_messages(response, peers, media_index)?;
+    let mut page = page_from_response(
+        response,
+        peers,
+        media_index,
+        super::PageEvidence::Search,
+        newer,
+    )?;
     super::rich_rpc::fill_rich_text(
-        snapshot, api_id, peers, user_id, &partial, &mut dtos,
+        snapshot,
+        api_id,
+        peers,
+        user_id,
+        &partial,
+        &mut page.messages,
     );
-    Ok(dtos)
+    Ok(page)
 }
 
 /// https://core.telegram.org/method/messages.getForumTopics
@@ -477,7 +623,10 @@ fn document_poster_from_response(
         || message.id != message_id
         || message.chat_id != chat_id
         || message.edit_revision().unwrap_or(message.date) != expected.message_revision
-        || !matches!(message.media_kind.as_deref(), Some("video" | "gif" | "video_note"))
+        || !matches!(
+            message.media_kind.as_deref(),
+            Some("video" | "gif" | "video_note")
+        )
         || message.noforwards
         || message.safe_to_retain != Some(true)
         || message.media_preview_restricted != Some(false)

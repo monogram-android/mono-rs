@@ -574,6 +574,177 @@ fn expired_global_gap_recovers_during_live_message_delivery() {
 }
 
 #[test]
+fn live_difference_batches_replay_until_the_scheduled_ack_save() {
+    use mono_proto_runtime::{rpc, tcp};
+    use mono_proto_storage::session_store::FileSessionStore;
+    use std::net::TcpListener;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    let path = temp_session("live-difference-ack-reopen");
+    let open_client = || create_client(1, "hash".into(), path.to_string_lossy().into());
+    let handle = open_client();
+    let client = get_client(handle).unwrap();
+    let dc_id = {
+        let mut data = client.data.lock();
+        data.home_auth_key = Some(vec![1; 256]);
+        data.user_id = Some(42);
+        data.updates = cursor(100);
+        data.home_dc
+    };
+    let now = Instant::now();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = listener.local_addr().unwrap().to_string();
+    let conn = tcp::connect_obfuscated_timeout_obf(&endpoint, 2, Some(2), None).unwrap();
+    {
+        let mut io = client.main.lock();
+        io.transport = Some(rpc::LiveTransport {
+            ping_sent: None,
+            updates_caught_up_at: Some(now),
+            updates: Vec::new(),
+            updates_bytes: 0,
+            dc_id,
+            endpoint,
+            conn,
+            framing: Default::default(),
+            input: Default::default(),
+            recv_buf: Vec::new(),
+            last_io: now,
+        });
+        io.pending_push.append(vec![message_push(12, 108)]);
+        assert!(
+            !io.pending_push
+                .resolve(now - Duration::from_secs(1), |_| Ok::<_, ()>(false))
+                .unwrap()
+        );
+    }
+    client
+        .policy
+        .main_session_allowance
+        .store(1, Ordering::Relaxed);
+    super::start_updates(handle).unwrap();
+
+    let message_ids = |events: &[UpdateEventDto]| {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                UpdateEventDto::NewMessage { message } => Some(message.id),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let saved_cursor = |pts| {
+        Some(UpdatesStateDto {
+            pts,
+            qts: 0,
+            date: 101,
+            seq: 1,
+        })
+    };
+    let mut live_packets = [message_push(11, 101), message_push(13, 109)].into_iter();
+    let store = FileSessionStore::new(&path);
+    let mut batches = Vec::new();
+    for (needs_difference, page, pts_after, ids) in [
+        (false, Some((101, 105, 20, true)), 105, &[11, 20][..]),
+        (true, Some((105, 108, 12, false)), 108, &[12][..]),
+        (false, None, 109, &[13][..]),
+    ] {
+        let mut page = page;
+        let drained = super::drain_updates_with(
+            handle,
+            super::recovery_now,
+            Instant::now,
+            |_, catch_up_pending| {
+                assert_eq!(catch_up_pending, needs_difference);
+                if catch_up_pending {
+                    // Live traffic stays queued while the next difference page is fetched.
+                    assert_eq!(live_packets.len(), 1);
+                    return Ok(None);
+                }
+                Ok(Some(vec![super::UpdatePacket {
+                    body: live_packets.next().expect("queued live packet"),
+                    origin: fixture_origin(true),
+                }]))
+            },
+            |_, _| panic!("unexpected bootstrap"),
+            |_, _, _, _, state, _| {
+                let (before, after, id, has_more) = page.take().expect("unexpected difference");
+                assert_eq!(state.pts, before);
+                state.pts = after;
+                Ok((vec![new_message(-3, id)], has_more))
+            },
+            |_, _, _, _, _, _| panic!("unexpected channel difference"),
+        )
+        .unwrap();
+        assert!(page.is_none(), "expected difference page to run");
+        assert!(!drained.replay_required);
+        let [batch] = drained.batches.as_slice() else {
+            panic!("expected one durable batch at pts {pts_after}");
+        };
+        assert_eq!(batch.cursor_after, saved_cursor(pts_after));
+        assert_eq!(message_ids(&batch.events), ids);
+        batches.push((batch.account_generation, batch.batch_id));
+
+        let saved = store
+            .load_with_migration(|_| panic!("in-test session must need no migration"))
+            .unwrap()
+            .expect("drain must save the session before returning");
+        assert_eq!(saved.updates, saved_cursor(pts_after));
+        assert_eq!(saved.journal.account_generation, batch.account_generation);
+        assert_eq!(saved.journal.batches.len(), batches.len());
+        let saved_batch = saved.journal.batches.back().unwrap();
+        assert_eq!(saved_batch.batch_id, batch.batch_id);
+        assert_eq!(saved_batch.cursor_after, batch.cursor_after);
+        assert_eq!(message_ids(&saved_batch.events), ids);
+    }
+    assert_eq!(live_packets.len(), 0);
+
+    let (generation, acknowledged) = batches[0];
+    let previous_epoch = client.data.lock().persisted_epoch;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    acknowledge_update_batch(handle, generation, acknowledged).unwrap();
+    let ack_epoch = client.data.lock().persist_epoch;
+    assert_eq!(ack_epoch, previous_epoch + 1);
+    while client.persist_running.load(Ordering::Acquire) {
+        assert!(
+            Instant::now() < deadline,
+            "scheduled ack save did not finish within five seconds"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!client.persist_exhausted.load(Ordering::Acquire));
+    assert!(!client.persist_queued.load(Ordering::Acquire));
+    assert_eq!(client.data.lock().persisted_epoch, ack_epoch);
+
+    // Bypass shutdown's flush so the reopen observes only the scheduled ack save.
+    crate::registry::CLIENTS.lock().remove(&handle);
+    client.connections.close();
+    drop(client);
+    let reopened = open_client();
+    let drained = super::drain_updates(reopened).unwrap();
+    assert!(drained.replay_required);
+    assert!(drained.batches.is_empty());
+    assert_eq!(
+        get_client(reopened).unwrap().data.lock().updates,
+        saved_cursor(109)
+    );
+    let pending = pending_update_batches(reopened).unwrap();
+    let [final_page, resumed_push] = pending.as_slice() else {
+        panic!("expected only the unacknowledged difference page and live batch");
+    };
+    for (batch, id, pts, ids) in [
+        (final_page, batches[1], 108, &[12][..]),
+        (resumed_push, batches[2], 109, &[13][..]),
+    ] {
+        assert_eq!((batch.account_generation, batch.batch_id), id);
+        assert_eq!(batch.cursor_after, saved_cursor(pts));
+        assert_eq!(message_ids(&batch.events), ids);
+    }
+    destroy_client(reopened);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
 fn unknown_global_due_gets_reserved_and_rechecked_after_lane_acquisition() {
     use std::sync::{
         atomic::{AtomicBool, Ordering},

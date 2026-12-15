@@ -199,7 +199,7 @@ pub fn register_device(
     } else {
         0
     };
-    let _: Bool = api_invoke::invoke_api(
+    let response: Bool = api_invoke::invoke_api(
         snapshot,
         api_id,
         AccountRegisterDeviceRequest {
@@ -212,7 +212,7 @@ pub fn register_device(
             other_uids: long_vector(other_uids),
         },
     )?;
-    Ok(())
+    confirm_notify_change(response)
 }
 
 pub fn unregister_device(

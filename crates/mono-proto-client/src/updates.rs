@@ -59,6 +59,48 @@ pub(crate) struct ChannelReservationAge {
     candidate: Option<(i64, i64, Instant)>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReservedRecovery {
+    Channel,
+    Lazy,
+    Global,
+}
+
+fn oldest_recovery(
+    interactive: bool,
+    candidates: [(Option<(i64, i64)>, Option<Duration>, ReservedRecovery); 3],
+) -> Option<((i64, i64), ReservedRecovery)> {
+    candidates
+        .into_iter()
+        .filter_map(|(candidate, age, kind)| {
+            let age = age?;
+            (interactive && age >= Duration::from_secs(5)).then_some((candidate?, kind, age))
+        })
+        .max_by_key(|(_, _, age)| *age)
+        .map(|(candidate, kind, _)| (candidate, kind))
+}
+
+fn global_difference_due(io: &SessionIo, now: Instant) -> bool {
+    io.pending_push.recovery_due(now)
+        || io
+            .transport
+            .as_ref()
+            .and_then(|transport| transport.updates_caught_up_at)
+            .is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(60))
+}
+
+fn global_admission_allowed(data: &ClientData, now: Instant) -> bool {
+    data.user_id.is_some()
+        && data.updates_started
+        && !data.session_dead
+        && data.updates.is_some()
+        && data.journal.admission_open()
+        && !data.journal.has_undelivered()
+        && data
+            .difference_flood_wait
+            .is_none_or(|(start, wait)| now.saturating_duration_since(start) >= wait)
+}
+
 impl ChannelReservationAge {
     fn observe(&mut self, candidate: Option<(i64, i64)>, now: Instant) -> Option<Duration> {
         let Some((session, chat)) = candidate else {
@@ -456,6 +498,9 @@ pub fn set_visible_update_dialog(handle: u64, peer: Option<i64>) {
         data.last_history_chat_id = peer
             .filter(|&id| channel_id_from_chat_id(id).is_some())
             .unwrap_or_default();
+        let selected = data.last_history_chat_id;
+        data.channel_recovery
+            .retain(|entry| !entry.watching || entry.chat_id == selected);
     }
 }
 
@@ -876,6 +921,10 @@ fn drain_updates_with_lazy(
 ) -> Result<UpdateDrainDto, MtprotoError> {
     let client = get_client(handle)?;
     let recording = mono_proto_media::perf::recording_epoch();
+    let global_due = client
+        .main
+        .try_lock()
+        .map(|io| global_difference_due(&io, monotonic_now()));
     let reserved_candidate = {
         let mut d = client.data.lock();
         let interactive = interactive_request_pending(&client);
@@ -884,20 +933,26 @@ fn drain_updates_with_lazy(
         let age = d.channel_reservation_age.observe(eligible, now);
         let lazy_eligible = due_lazy_candidate(&d, now);
         let lazy_age = d.lazy_reservation_age.observe(lazy_eligible, now);
-        let reserved = eligible
-            .filter(|_| {
-                interactive
-                    && age.is_some_and(|age| age >= Duration::from_secs(5))
-                    && d.updates.is_some()
-            })
-            .map(|candidate| (candidate, false))
-            .or_else(|| {
-                lazy_eligible
-                    .filter(|_| {
-                        interactive && lazy_age.is_some_and(|age| age >= Duration::from_secs(5))
-                    })
-                    .map(|candidate| (candidate, true))
-            });
+        let global_eligible = if !global_admission_allowed(&d, now) {
+            None
+        } else if global_due.unwrap_or(d.global_reservation_age.candidate.is_some()) {
+            Some((d.home_session_id, 0))
+        } else {
+            None
+        };
+        let global_age = d.global_reservation_age.observe(global_eligible, now);
+        let reserved = oldest_recovery(
+            interactive,
+            [
+                (
+                    eligible.filter(|_| d.updates.is_some()),
+                    age,
+                    ReservedRecovery::Channel,
+                ),
+                (lazy_eligible, lazy_age, ReservedRecovery::Lazy),
+                (global_eligible, global_age, ReservedRecovery::Global),
+            ],
+        );
         let identity = (
             d.user_id,
             d.home_dc,
@@ -956,12 +1011,14 @@ fn drain_updates_with_lazy(
         };
         pair
     };
-    if let Some(((candidate, lazy), ref identity)) = reserved_candidate {
+    if let Some(((candidate, kind), ref identity)) = reserved_candidate {
         let d = client.data.lock();
-        if (if lazy {
-            due_lazy_candidate(&d, monotonic_now())
-        } else {
-            due_open_channel_gap(&d, wall_now(), monotonic_now())
+        if (match kind {
+            ReservedRecovery::Lazy => due_lazy_candidate(&d, monotonic_now()),
+            ReservedRecovery::Channel => due_open_channel_gap(&d, wall_now(), monotonic_now()),
+            ReservedRecovery::Global => (global_admission_allowed(&d, monotonic_now())
+                && global_difference_due(&io, monotonic_now()))
+            .then_some((d.home_session_id, 0)),
         }) != Some(candidate)
             || d.updates.is_none()
             || (
@@ -1114,7 +1171,10 @@ fn drain_updates_with_lazy(
                 receive_pushes(&mut io.snapshot, needs_difference)
             })?
         };
-        needs_difference = reserved_candidate.is_none() && pushes.is_none();
+        let global_reserved = reserved_candidate
+            .as_ref()
+            .is_some_and(|((_, kind), _)| *kind == ReservedRecovery::Global);
+        needs_difference = global_reserved || (reserved_candidate.is_none() && pushes.is_none());
         if needs_difference && recording.is_some() {
             client
                 .data
@@ -1271,26 +1331,55 @@ fn drain_updates_with_lazy(
             // Let a waiting interactive RPC take the home lane between
             // update recovery requests. Keep the cursor unchanged so the
             // next drain resumes recovery safely.
-            if interactive_request_pending(&client) {
+            if !global_reserved && interactive_request_pending(&client) {
                 mono_proto_media::perf::count("updates.defer_difference");
                 needs_difference = false;
             }
         }
         if needs_difference {
+            if let Some(((candidate, ReservedRecovery::Global), ref identity)) = reserved_candidate
+            {
+                let d = client.data.lock();
+                if !global_admission_allowed(&d, monotonic_now())
+                    || candidate.0 != d.home_session_id
+                    || (
+                        d.user_id,
+                        d.home_dc,
+                        &d.home_auth_key,
+                        d.journal.account_generation,
+                    ) != (identity.0, identity.1, &identity.2, identity.3)
+                {
+                    return Err(expired_session_lease());
+                }
+            }
             sync.start(client.data.lock().is_syncing, &mut events);
             let _span = mono_proto_media::perf::span("updates.difference");
-            let (page, has_more) = trace_update_stage("account difference", || {
-                mono_proto_runtime::rpc::with_rpc_timeout_secs(8, || {
-                    drain_difference(
-                        &mut io.snapshot,
-                        api_id,
-                        &mut peers,
-                        &mut media,
-                        &mut live,
-                        &mut pending_channels,
-                    )
+            let (page, has_more) = {
+                let _protected = if global_reserved {
+                    ProtectedRecovery::grant_inner(&client, true)?
+                } else {
+                    None
+                };
+                if global_reserved {
+                    client
+                        .data
+                        .lock()
+                        .global_reservation_age
+                        .observe(None, monotonic_now());
+                }
+                trace_update_stage("account difference", || {
+                    mono_proto_runtime::rpc::with_rpc_timeout_secs(8, || {
+                        drain_difference(
+                            &mut io.snapshot,
+                            api_id,
+                            &mut peers,
+                            &mut media,
+                            &mut live,
+                            &mut pending_channels,
+                        )
+                    })
                 })
-            })
+            }
             .inspect_err(|error| record_flood_wait(&mut io, error))?;
             // The difference is authoritative for the cursor. Discard
             // packets retained behind the gap before using the new state.
@@ -1339,7 +1428,7 @@ fn drain_updates_with_lazy(
         for _ in 0..1 {
             if reserved_candidate
                 .as_ref()
-                .is_some_and(|((_, lazy), _)| *lazy)
+                .is_some_and(|((_, kind), _)| *kind != ReservedRecovery::Channel)
                 || (reserved_candidate.is_none() && interactive_request_pending(&client))
                 || Instant::now() >= recovery_budget
             {
@@ -1538,7 +1627,7 @@ fn drain_updates_with_lazy(
         );
         let lazy_reserved = reserved_candidate
             .as_ref()
-            .is_some_and(|((_, lazy), _)| *lazy);
+            .is_some_and(|((_, kind), _)| *kind == ReservedRecovery::Lazy);
         let lazy_batch = if (reserved_candidate.is_none() || lazy_reserved)
             && lazy_retry_due(lazy_retry_at, monotonic_now())
             && (lazy_reserved || !interactive_request_pending(&client))
@@ -1553,7 +1642,7 @@ fn drain_updates_with_lazy(
             Vec::new()
         };
         if !lazy_batch.is_empty() {
-            if let Some(((candidate, true), ref identity)) = reserved_candidate {
+            if let Some(((candidate, ReservedRecovery::Lazy), ref identity)) = reserved_candidate {
                 let d = client.data.lock();
                 if due_lazy_candidate(&d, monotonic_now()) != Some(candidate)
                     || (

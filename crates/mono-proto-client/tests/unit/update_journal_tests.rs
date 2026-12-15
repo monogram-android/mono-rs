@@ -574,6 +574,76 @@ fn expired_global_gap_recovers_during_live_message_delivery() {
 }
 
 #[test]
+fn aged_global_turn_runs_one_page_under_contention_and_replays() {
+    let path = temp_session("reserved-global-turn");
+    let handle = create_client(1, "hash".into(), path.to_string_lossy().into());
+    let client = get_client(handle).unwrap();
+    client.main.lock().snapshot.auth_key = Some(vec![1; 256]);
+    let now = std::time::Instant::now();
+    {
+        let mut data = client.data.lock();
+        data.home_auth_key = Some(vec![1; 256]);
+        data.user_id = Some(42);
+        data.updates = cursor(100);
+    }
+    client
+        .policy
+        .main_session_allowance
+        .store(1, super::Ordering::Relaxed);
+    super::start_updates(handle).unwrap();
+    client
+        .interactive_waiters
+        .store(1, super::Ordering::Release);
+    let poll = |at| {
+        super::drain_updates_with(
+            handle,
+            super::recovery_now,
+            || at,
+            |_, _| panic!("unexpected receive"),
+            |_, _| panic!("unexpected bootstrap"),
+            |_, _, _, _, _, _| panic!("unexpected global difference"),
+            |_, _, _, _, _, _| panic!("unexpected channel difference"),
+        )
+        .unwrap();
+    };
+    poll(now);
+    client.data.lock().difference_flood_wait = Some((now, std::time::Duration::from_secs(10)));
+    poll(now + std::time::Duration::from_secs(6));
+    client.data.lock().difference_flood_wait = None;
+    poll(now + std::time::Duration::from_secs(7));
+    let mut calls = 0;
+    let result = super::drain_updates_with(
+        handle,
+        super::recovery_now,
+        || now + std::time::Duration::from_secs(13),
+        |_, _| panic!("unexpected receive"),
+        |_, _| panic!("unexpected bootstrap"),
+        |_, _, _, _, state, _| {
+            calls += 1;
+            assert!(client.active_update_request.lock().protected);
+            assert_eq!(state.pts, 100);
+            state.pts = 101;
+            Ok((vec![message_event(23)], true))
+        },
+        |_, _, _, _, _, _| panic!("unexpected channel difference"),
+    )
+    .unwrap();
+    assert_eq!(calls, 1);
+    assert_eq!(result.batches.len(), 1);
+    assert_eq!(result.batches[0].cursor_after.as_ref().unwrap().pts, 101);
+    client
+        .interactive_waiters
+        .store(0, super::Ordering::Release);
+    crate::registry::CLIENTS.lock().remove(&handle);
+    let restarted = create_client(1, "hash".into(), path.to_string_lossy().into());
+    let batches = pending_update_batches(restarted).unwrap();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].cursor_after.as_ref().unwrap().pts, 101);
+    destroy_client(restarted);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
 fn aged_lazy_turn_runs_under_contention_and_keeps_durable_gap() {
     use mono_proto_types::peers::{CachedPeer, PeerKind};
     let path = temp_session("reserved-lazy-turn");
@@ -604,10 +674,8 @@ fn aged_lazy_turn_runs_under_contention_and_keeps_durable_gap() {
             },
         );
         let session = data.home_session_id;
-        data.lazy_reservation_age.observe(
-            Some((session, 0)),
-            now - std::time::Duration::from_secs(6),
-        );
+        data.lazy_reservation_age
+            .observe(Some((session, 0)), now - std::time::Duration::from_secs(6));
     }
     client
         .policy
@@ -655,12 +723,14 @@ fn aged_lazy_turn_runs_under_contention_and_keeps_durable_gap() {
     destroy_client(handle);
     let restarted = create_client(1, "hash".into(), path.to_string_lossy().into());
     let restored = get_client(restarted).unwrap();
-    assert!(restored
-        .data
-        .lock()
-        .channel_recovery
-        .iter()
-        .any(|entry| entry.chat_id == chat && !entry.watching));
+    assert!(
+        restored
+            .data
+            .lock()
+            .channel_recovery
+            .iter()
+            .any(|entry| entry.chat_id == chat && !entry.watching)
+    );
     destroy_client(restarted);
     let _ = std::fs::remove_file(path);
 }

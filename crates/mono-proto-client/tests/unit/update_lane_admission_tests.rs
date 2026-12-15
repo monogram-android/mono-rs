@@ -3,6 +3,65 @@ use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[test]
+fn visible_dialog_prunes_other_watchers_but_keeps_gaps() {
+    let handle = crate::construct::create_client(1, "hash".into(), String::new());
+    let client = crate::registry::get_client(handle).unwrap();
+    let selected = super::chat_id_for_channel(1);
+    let other = super::chat_id_for_channel(2);
+    {
+        let mut data = client.data.lock();
+        for (chat_id, watching) in [(selected, true), (other, true), (other, false)] {
+            data.channel_recovery.push_back(super::ChannelRecovery {
+                chat_id,
+                due_at: 0,
+                watching,
+            });
+        }
+    }
+    super::set_visible_update_dialog(handle, Some(selected));
+    {
+        let data = client.data.lock();
+        assert_eq!(data.channel_recovery.len(), 2);
+        assert!(
+            data.channel_recovery
+                .iter()
+                .any(|entry| entry.chat_id == selected && entry.watching)
+        );
+        assert!(
+            data.channel_recovery
+                .iter()
+                .any(|entry| entry.chat_id == other && !entry.watching)
+        );
+    }
+    super::set_visible_update_dialog(handle, None);
+    assert!(
+        client
+            .data
+            .lock()
+            .channel_recovery
+            .iter()
+            .all(|entry| !entry.watching)
+    );
+    crate::registry::destroy_client(handle);
+}
+
+#[test]
+fn oldest_eligible_recovery_wins_under_contention() {
+    use super::ReservedRecovery::{Channel, Global, Lazy};
+    use std::time::Duration;
+    let candidates = [
+        (Some((1, 7)), Some(Duration::from_secs(6)), Channel),
+        (Some((1, 0)), Some(Duration::from_secs(8)), Lazy),
+        (Some((1, 0)), Some(Duration::from_secs(7)), Global),
+    ];
+    assert!(matches!(
+        super::oldest_recovery(true, candidates),
+        Some((_, Lazy))
+    ));
+    assert!(super::oldest_recovery(false, candidates).is_none());
+}
+
+#[test]
 fn admission_age_tracks_only_continuously_eligible_open_gap() {
     use std::time::{Duration, Instant};
 
@@ -233,7 +292,9 @@ fn protected_recovery_and_interactive_cancellation_are_serialized() {
     let previous = request_control::bind(request);
     client.active_update_request.lock().request = request;
 
-    let protected = super::ProtectedRecovery::grant_inner(&client, false).unwrap().unwrap();
+    let protected = super::ProtectedRecovery::grant_inner(&client, false)
+        .unwrap()
+        .unwrap();
     let (sent, received) = mpsc::channel();
     let other = Arc::clone(&client);
     let thread = std::thread::spawn(move || {
@@ -258,7 +319,11 @@ fn pending_interactive_request_prevents_protection() {
     let handle = crate::construct::create_client(1, "hash".into(), String::new());
     let client = crate::registry::get_client(handle).unwrap();
     client.interactive_waiters.store(1, Ordering::Release);
-    assert!(super::ProtectedRecovery::grant_inner(&client, false).unwrap().is_none());
+    assert!(
+        super::ProtectedRecovery::grant_inner(&client, false)
+            .unwrap()
+            .is_none()
+    );
     crate::registry::destroy_client(handle);
 }
 

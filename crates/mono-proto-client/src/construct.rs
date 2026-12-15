@@ -186,6 +186,7 @@ fn build_client(
                 channel_admission: Default::default(),
                 channel_reservation_age: Default::default(),
                 lazy_reservation_age: Default::default(),
+                global_reservation_age: Default::default(),
                 journal: Arc::new(journal),
             }),
             main_gate: scheduler::LaneGate::new(),

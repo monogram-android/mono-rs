@@ -229,7 +229,6 @@ pub fn download_media_range_on_lane_dc(
     loop {
         let _span = mono_proto_media::perf::span("media_file");
         let mut io = lock_media_lane(client)?;
-        let mut first_chunk_span = Some(mono_proto_media::perf::span("media_first_chunk"));
         prepare_download_lane(handle, client, &mut io, home, target_dc)?;
         if target_dc == home.dc_id && io.snapshot.auth_key.as_ref() == home.auth_key.as_ref() {
             drop(io);
@@ -325,10 +324,6 @@ pub fn download_media_range_on_lane_dc(
                         mono_proto::latest::api::UploadFile,
                         MtprotoError,
                     >| {
-                        if matches!(&result, Ok(mono_proto::latest::api::UploadFile::UploadFile(file)) if !file.bytes.is_empty())
-                        {
-                            first_chunk_span.take();
-                        }
                         let refill = on_chunk(index, result);
                         if preparation
                             .as_ref()

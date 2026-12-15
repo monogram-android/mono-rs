@@ -639,6 +639,23 @@ pub fn download_message_media_range_checked(
     expected_cache_key: Option<&str>,
 ) -> Result<String, MtprotoError> {
     let client = get_client(handle)?;
+    let _first_chunk = mono_proto_media::perf::recording_epoch().and_then(|epoch| {
+        let started = std::time::Instant::now();
+        let observed = std::sync::atomic::AtomicBool::new(false);
+        client.policy.observe_progress(
+            dest_path.clone(),
+            std::sync::Arc::new(move |_, downloaded, total| {
+                // Resume notifications carry the existing size before any new bytes arrive.
+                if total == 0 && downloaded > 0 && !observed.swap(true, Ordering::Relaxed) {
+                    mono_proto_media::perf::record_for_epoch(
+                        epoch,
+                        "media_first_written_part",
+                        started.elapsed().as_micros() as u64,
+                    );
+                }
+            }),
+        )
+    });
     let _policy = mono_proto_runtime::transfer_policy::bind(std::sync::Arc::clone(&client.policy));
     schedule_transfer_config(handle);
     let profile = match kind {

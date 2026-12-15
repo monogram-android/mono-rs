@@ -911,15 +911,11 @@ fn drain_updates_with(
                 }
             }
         }
-        let defer_recovery = events
-            .iter()
-            .any(|event| !matches!(event, UpdateEventDto::SyncState { .. }));
         if needs_difference {
             // Let a waiting interactive RPC take the home lane between
             // update recovery requests. Keep the cursor unchanged so the
-            // next drain resumes recovery safely. Deliver already-applied
-            // pushes this poll instead of holding the lane for getDifference.
-            if interactive_request_pending(&client) || defer_recovery {
+            // next drain resumes recovery safely.
+            if interactive_request_pending(&client) {
                 mono_proto_media::perf::count("updates.defer_difference");
                 needs_difference = false;
             }

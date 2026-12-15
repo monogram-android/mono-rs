@@ -474,6 +474,69 @@ fn admitted_push_evidence_identifies_the_real_persisted_batch_but_not_redelivery
 }
 
 #[test]
+fn expired_global_gap_recovers_during_live_message_delivery() {
+    let path = temp_session("global-recovery-during-delivery");
+    let handle = create_client(1, "hash".into(), path.to_string_lossy().into());
+    let client = get_client(handle).unwrap();
+    {
+        let mut io = client.main.lock();
+        io.snapshot.auth_key = Some(vec![1; 256]);
+        io.pending_push.append(vec![message_push(12, 108)]);
+        assert!(
+            !io.pending_push
+                .resolve(
+                    std::time::Instant::now() - std::time::Duration::from_secs(1),
+                    |_| Ok::<_, ()>(false),
+                )
+                .unwrap()
+        );
+    }
+    {
+        let mut data = client.data.lock();
+        data.home_auth_key = Some(vec![1; 256]);
+        data.user_id = Some(42);
+        data.updates = cursor(100);
+    }
+    client
+        .policy
+        .main_session_allowance
+        .store(1, super::Ordering::Relaxed);
+    super::start_updates(handle).unwrap();
+    let mut called = false;
+    let drain = super::drain_updates_with(
+        handle,
+        super::recovery_now,
+        std::time::Instant::now,
+        |_, _| {
+            Ok(Some(vec![super::UpdatePacket {
+                body: message_push(11, 101),
+                origin: super::UpdatePacketOrigin::RpcResponse,
+            }]))
+        },
+        |_, _| panic!("unexpected bootstrap"),
+        |_, _, _, _, state, _| {
+            called = true;
+            assert_eq!(state.pts, 101);
+            state.pts = 108;
+            Ok((Vec::new(), false))
+        },
+        |_, _, _, _, _, _| panic!("unexpected channel difference"),
+    )
+    .unwrap();
+    assert!(called);
+    let [batch] = drain.batches.as_slice() else {
+        panic!("expected one batch")
+    };
+    assert!(batch.events.iter().any(|event| matches!(event,
+        UpdateEventDto::NewMessage { message } if message.id == 11
+    )));
+    assert_eq!(batch.cursor_after.as_ref().unwrap().pts, 108);
+    acknowledge_update_batch(handle, batch.account_generation, batch.batch_id).unwrap();
+    destroy_client(handle);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
 fn due_channel_recovery_runs_despite_live_message_delivery() {
     let path = temp_session("channel-recovery-during-delivery");
     let handle = create_client(1, "hash".into(), path.to_string_lossy().into());

@@ -180,6 +180,13 @@ pub enum UpdateEventDto {
     Ignored {
         kind: String,
     },
+    FolderChanged {
+        id: i32,
+        folder: Option<crate::dto::FolderDto>,
+    },
+    FolderOrderChanged {
+        order: Vec<i32>,
+    },
 }
 
 /// Durable metadata update carried in `UpdateEventDto::Ignored`.

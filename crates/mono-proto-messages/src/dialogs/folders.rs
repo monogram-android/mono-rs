@@ -96,80 +96,93 @@ pub fn get_folders_for_user(
     self_id: Option<i64>,
 ) -> Result<Vec<FolderDto>, MtprotoError> {
     let filters = load_filters(snapshot, api_id)?;
+    Ok(vector_boxed_items(&filters)
+        .filter_map(|filter| folder_from_filter(filter, self_id))
+        .collect())
+}
+
+pub fn folder_from_filter(filter: &DialogFilter, self_id: Option<i64>) -> Option<FolderDto> {
+    // A live update has no self-user context; do not silently drop InputPeerSelf.
+    let inputs = match filter {
+        DialogFilter::DialogFilter(f) => vec![&f.pinned_peers, &f.include_peers, &f.exclude_peers],
+        DialogFilter::DialogFilterChatlist(f) => vec![&f.pinned_peers, &f.include_peers],
+        _ => Vec::new(),
+    };
+    if self_id.is_none()
+        && inputs.iter().any(|items| {
+            vector_boxed_items(items).any(|peer| matches!(peer, InputPeer::InputPeerSelf(_)))
+        })
+    {
+        return None;
+    }
     let ids = |items| {
         vector_boxed_items(items)
             .filter_map(|peer| filter_peer_id(peer, self_id))
             .collect::<Vec<_>>()
     };
-    let mut out = Vec::new();
-    for filter in vector_boxed_items(&filters) {
-        match filter {
-            DialogFilter::DialogFilter(f) => {
-                let pinned_chat_ids = ids(&f.pinned_peers);
-                let include = ids(&f.include_peers);
-                let exclude_chat_ids = ids(&f.exclude_peers);
-                out.push(FolderDto {
-                    id: f.id,
-                    shared: false,
-                    title: folder_title(&f.title),
-                    chat_ids: merge_folder_chat_ids(&pinned_chat_ids, &include),
-                    exclude_chat_ids,
-                    include_contacts: flag(&f.contacts),
-                    include_non_contacts: flag(&f.non_contacts),
-                    include_groups: flag(&f.groups),
-                    include_channels: flag(&f.broadcasts),
-                    include_bots: flag(&f.bots),
-                    exclude_muted: flag(&f.exclude_muted),
-                    exclude_read: flag(&f.exclude_read),
-                    exclude_archived: flag(&f.exclude_archived),
-                    emoticon: f.emoticon.clone().unwrap_or_default(),
-                    pinned_chat_ids,
-                });
-            }
-            DialogFilter::DialogFilterDefault(_) => {
-                out.push(FolderDto {
-                    id: 0,
-                    shared: false,
-                    title: "All chats".into(),
-                    chat_ids: Vec::new(),
-                    exclude_chat_ids: Vec::new(),
-                    include_contacts: true,
-                    include_non_contacts: true,
-                    include_groups: true,
-                    include_channels: true,
-                    include_bots: true,
-                    exclude_muted: false,
-                    exclude_read: false,
-                    exclude_archived: true,
-                    emoticon: String::new(),
-                    pinned_chat_ids: Vec::new(),
-                });
-            }
-            DialogFilter::DialogFilterChatlist(f) => {
-                let pinned_chat_ids = ids(&f.pinned_peers);
-                let include = ids(&f.include_peers);
-                out.push(FolderDto {
-                    id: f.id,
-                    shared: true,
-                    title: folder_title(&f.title),
-                    chat_ids: merge_folder_chat_ids(&pinned_chat_ids, &include),
-                    exclude_chat_ids: Vec::new(),
-                    include_contacts: false,
-                    include_non_contacts: false,
-                    include_groups: false,
-                    include_channels: false,
-                    include_bots: false,
-                    exclude_muted: false,
-                    exclude_read: false,
-                    exclude_archived: false,
-                    emoticon: f.emoticon.clone().unwrap_or_default(),
-                    pinned_chat_ids,
-                });
-            }
-            _ => {}
+    match filter {
+        DialogFilter::DialogFilter(f) => {
+            let pinned_chat_ids = ids(&f.pinned_peers);
+            let include = ids(&f.include_peers);
+            let exclude_chat_ids = ids(&f.exclude_peers);
+            Some(FolderDto {
+                id: f.id,
+                shared: false,
+                title: folder_title(&f.title),
+                chat_ids: merge_folder_chat_ids(&pinned_chat_ids, &include),
+                exclude_chat_ids,
+                include_contacts: flag(&f.contacts),
+                include_non_contacts: flag(&f.non_contacts),
+                include_groups: flag(&f.groups),
+                include_channels: flag(&f.broadcasts),
+                include_bots: flag(&f.bots),
+                exclude_muted: flag(&f.exclude_muted),
+                exclude_read: flag(&f.exclude_read),
+                exclude_archived: flag(&f.exclude_archived),
+                emoticon: f.emoticon.clone().unwrap_or_default(),
+                pinned_chat_ids,
+            })
         }
+        DialogFilter::DialogFilterDefault(_) => Some(FolderDto {
+            id: 0,
+            shared: false,
+            title: "All chats".into(),
+            chat_ids: Vec::new(),
+            exclude_chat_ids: Vec::new(),
+            include_contacts: true,
+            include_non_contacts: true,
+            include_groups: true,
+            include_channels: true,
+            include_bots: true,
+            exclude_muted: false,
+            exclude_read: false,
+            exclude_archived: true,
+            emoticon: String::new(),
+            pinned_chat_ids: Vec::new(),
+        }),
+        DialogFilter::DialogFilterChatlist(f) => {
+            let pinned_chat_ids = ids(&f.pinned_peers);
+            let include = ids(&f.include_peers);
+            Some(FolderDto {
+                id: f.id,
+                shared: true,
+                title: folder_title(&f.title),
+                chat_ids: merge_folder_chat_ids(&pinned_chat_ids, &include),
+                exclude_chat_ids: Vec::new(),
+                include_contacts: false,
+                include_non_contacts: false,
+                include_groups: false,
+                include_channels: false,
+                include_bots: false,
+                exclude_muted: false,
+                exclude_read: false,
+                exclude_archived: false,
+                emoticon: f.emoticon.clone().unwrap_or_default(),
+                pinned_chat_ids,
+            })
+        }
+        _ => None,
     }
-    Ok(out)
 }
 
 pub fn merge_folder_chat_ids(pinned: &[i64], include: &[i64]) -> Vec<i64> {

@@ -389,7 +389,6 @@ fn collect_other_updates_with_users<'a>(
     pending_channels: &mut Vec<i64>,
     events: &mut Vec<UpdateEventDto>,
 ) {
-    let mut folders_changed = false;
     for update in updates {
         match update {
             Update::UpdateNewScheduledMessage(update) => {
@@ -490,9 +489,29 @@ fn collect_other_updates_with_users<'a>(
             Update::UpdateChannelTooLong(u) => {
                 pending_channels.push(chat_id_for_channel(u.channel_id));
             }
-            Update::UpdateDialogFilter(_)
-            | Update::UpdateDialogFilterOrder(_)
-            | Update::UpdateDialogFilters(_) => folders_changed = true,
+            Update::UpdateDialogFilter(update) => {
+                let folder = update
+                    .filter
+                    .as_deref()
+                    .and_then(|filter| crate::dialogs::folder_from_filter(filter, None));
+                if update.id <= 0
+                    || folder.as_ref().is_some_and(|folder| folder.id != update.id)
+                    || (update.filter.is_some() && folder.is_none())
+                {
+                    events.push(UpdateEventDto::FoldersChanged);
+                } else {
+                    events.push(UpdateEventDto::FolderChanged {
+                        id: update.id,
+                        folder,
+                    });
+                }
+            }
+            Update::UpdateDialogFilterOrder(update) => {
+                events.push(UpdateEventDto::FolderOrderChanged {
+                    order: vector_items(&update.order).to_vec(),
+                });
+            }
+            Update::UpdateDialogFilters(_) => events.push(UpdateEventDto::FoldersChanged),
             Update::UpdateFolderPeers(u) => {
                 for folder_peer in vector_boxed_items(&u.folder_peers) {
                     let FolderPeer::FolderPeer(peer) = folder_peer;
@@ -764,9 +783,6 @@ fn collect_other_updates_with_users<'a>(
                 events.push(UpdateEventDto::Ignored { kind });
             }
         }
-    }
-    if folders_changed {
-        events.push(UpdateEventDto::FoldersChanged);
     }
 }
 

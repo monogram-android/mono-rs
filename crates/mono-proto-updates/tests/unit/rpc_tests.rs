@@ -715,3 +715,93 @@ fn dialog_unread_mark_ignores_saved_subdialogs_and_invalid_peers() {
             && second == &format!("dialog_unread_mark:{expected}:0")
     ));
 }
+
+#[test]
+fn folder_payloads_preserve_delta_order_and_unknown_invalidation() {
+    use mono_proto::latest::api::{
+        DialogFilter, DialogFilterChatlistConstructor, TextWithEntities,
+        TextWithEntitiesConstructor, UpdateDialogFilterConstructor,
+        UpdateDialogFilterOrderConstructor, UpdateDialogFiltersConstructor,
+    };
+    let vector = |items| {
+        Box::new(Vector::Vector(VectorConstructor {
+            field_0: 0,
+            field_1: items,
+        }))
+    };
+    let filter = DialogFilter::DialogFilterChatlist(DialogFilterChatlistConstructor {
+        flags: 0,
+        has_my_invites: None,
+        title_noanimate: None,
+        id: 7,
+        title: Box::new(TextWithEntities::TextWithEntities(
+            TextWithEntitiesConstructor {
+                text: "Updated".into(),
+                entities: vector(Vec::new()),
+            },
+        )),
+        emoticon: Some("folder".into()),
+        color: None,
+        pinned_peers: Box::new(Vector::Vector(VectorConstructor {
+            field_0: 0,
+            field_1: Vec::new(),
+        })),
+        include_peers: Box::new(Vector::Vector(VectorConstructor {
+            field_0: 0,
+            field_1: Vec::new(),
+        })),
+    });
+    let updates = vec![
+        Update::UpdateDialogFilter(UpdateDialogFilterConstructor {
+            flags: 1,
+            id: 7,
+            filter: Some(Box::new(filter.clone())),
+        }),
+        Update::UpdateDialogFilterOrder(UpdateDialogFilterOrderConstructor {
+            order: Box::new(Vector::Vector(VectorConstructor {
+                field_0: 2,
+                field_1: vec![0, 7],
+            })),
+        }),
+        Update::UpdateDialogFilter(UpdateDialogFilterConstructor {
+            flags: 0,
+            id: 7,
+            filter: None,
+        }),
+        Update::UpdateDialogFilters(UpdateDialogFiltersConstructor {}),
+        Update::UpdateDialogFilter(UpdateDialogFilterConstructor {
+            flags: 1,
+            id: 8,
+            filter: Some(Box::new(filter)),
+        }),
+    ];
+    let mut events = Vec::new();
+    collect_other_updates(
+        updates.iter(),
+        &mut MediaIndex::default(),
+        &mut Vec::new(),
+        &mut events,
+    );
+    assert!(
+        matches!(&events[0], UpdateEventDto::FolderChanged { id: 7, folder: Some(folder) }
+        if folder.title == "Updated" && folder.shared)
+    );
+    assert!(matches!(&events[1], UpdateEventDto::FolderOrderChanged { order } if order == &[0, 7]));
+    assert!(matches!(
+        &events[2],
+        UpdateEventDto::FolderChanged {
+            id: 7,
+            folder: None
+        }
+    ));
+    assert!(matches!(
+        &events[3..],
+        [
+            UpdateEventDto::FoldersChanged,
+            UpdateEventDto::FoldersChanged
+        ]
+    ));
+    let json = serde_json::to_vec(&events).unwrap();
+    let restored: Vec<UpdateEventDto> = serde_json::from_slice(&json).unwrap();
+    assert_eq!(serde_json::to_vec(&restored).unwrap(), json);
+}

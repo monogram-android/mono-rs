@@ -25,7 +25,7 @@ pub struct PinnedDialogsDto {
     pub archive_unread_chats: Option<i32>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct FolderDto {
     pub id: i32,
     pub shared: bool,

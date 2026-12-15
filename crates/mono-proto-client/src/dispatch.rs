@@ -1263,7 +1263,7 @@ pub fn save_items(
     api_id: i32,
     items: &[crate::UploadItemDto],
 ) -> Result<Vec<UploadStaging>, MtprotoError> {
-    save_items_staged(client, items, None, |snapshot, staging, check| {
+    save_items_staged(client, items, None, None, |snapshot, staging, check| {
         mono_proto_messages::upload_rpc::save_streaming(snapshot, api_id, staging, check)
     })
 }
@@ -1290,7 +1290,7 @@ fn save_items_with_owner(
         &mono_proto_messages::upload_rpc::UploadBatch,
     ) -> Result<(), MtprotoError>,
 ) -> Result<Vec<UploadStaging>, MtprotoError> {
-    save_items_staged(client, items, expected_owner, |snapshot, staging, check| {
+    save_items_staged(client, items, expected_owner, None, |snapshot, staging, check| {
         let width = staging.in_flight();
         upload_batches(staging, width, |batch| {
             check()?;
@@ -1303,14 +1303,15 @@ fn save_items_staged(
     client: &Arc<Client>,
     items: &[crate::UploadItemDto],
     expected_owner: Option<UploadOwner>,
-    mut accept: impl FnMut(
+    parallel_api_id: Option<i32>,
+    accept: impl FnMut(
         &mut mono_proto_session::Snapshot,
         &mut UploadStaging,
         &mut dyn FnMut() -> Result<(), MtprotoError>,
     ) -> Result<(), MtprotoError>,
 ) -> Result<Vec<UploadStaging>, MtprotoError> {
     let _policy = mono_proto_runtime::transfer_policy::bind(Arc::clone(&client.policy));
-    let (home, pfs, owner, upload_owner) = {
+    let (home, pfs, upload_owner) = {
         let _gate = client.main_gate.acquire(scheduler::current_class())?;
         let mut main = lock_request_lane(&client.main, "lane_wait.upload_home")?;
         if let Some(owner) = expected_owner {
@@ -1331,7 +1332,6 @@ fn save_items_staged(
         (
             main.snapshot.clone(),
             main.temp_expires_at != 0 || main.perm_key.is_some(),
-            data.home_session_id,
             upload_owner,
         )
     };
@@ -1339,6 +1339,76 @@ fn save_items_staged(
         home.dc_id,
         crate::media_support::TransferClass::Upload,
     )?;
+    if let Some(api_id) = parallel_api_id.filter(|_| pfs && items.len() > 1) {
+        use mono_proto_runtime::{request_control, rpc};
+
+        let request = request_control::current_id();
+        let timeout = rpc::rpc_timeout_secs();
+        let class = scheduler::current_class();
+        let run = |items: &[crate::UploadItemDto], stopped: &dyn Fn() -> bool| {
+            let _policy = mono_proto_runtime::transfer_policy::bind(Arc::clone(&client.policy));
+            request_control::with_shared_binding(request, || {
+                rpc::with_rpc_timeout_secs(timeout, || {
+                    scheduler::with_class(class, || save_items_on_lane(client, items, &home, true, upload_owner, |snapshot, staging, check| {
+                        staging.limit_in_flight(mono_proto_messages::upload_rpc::MAX_PARTS_IN_FLIGHT / 2);
+                        mono_proto_messages::upload_rpc::save_streaming(snapshot, api_id, staging, || {
+                            check()?;
+                            if stopped() {
+                                return Err(MtprotoError::Message("album staging stopped".into()));
+                            }
+                            Ok(())
+                        })
+                    }))
+                })
+            })
+        };
+        return stage_album_pair(items, run);
+    }
+    save_items_on_lane(client, items, &home, pfs, upload_owner, accept)
+}
+
+fn stage_album_pair<T: Sync, U: Send>(
+    items: &[T],
+    stage: impl Fn(&[T], &dyn Fn() -> bool) -> Result<Vec<U>, MtprotoError> + Sync,
+) -> Result<Vec<U>, MtprotoError> {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    let failure = AtomicU8::new(0);
+    let (first, second) = items.split_at(items.len().div_ceil(2));
+    let run = |items: &[T], lane| {
+        let result = stage(items, &|| failure.load(Ordering::Acquire) != 0);
+        if result.is_err() {
+            let _ = failure.compare_exchange(0, lane, Ordering::AcqRel, Ordering::Acquire);
+        }
+        result
+    };
+    std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new().spawn_scoped(scope, || run(second, 2))
+            .map_err(|error| MtprotoError::Message(format!("album staging worker: {error}")))?;
+        let first = run(first, 1);
+        let second = worker.join().map_err(|_| MtprotoError::Message("album staging worker panicked".into()))?;
+        if failure.load(Ordering::Acquire) == 2 {
+            return second;
+        }
+        let mut staged = first?;
+        staged.extend(second?);
+        Ok(staged)
+    })
+}
+
+fn save_items_on_lane(
+    client: &Arc<Client>,
+    items: &[crate::UploadItemDto],
+    home: &mono_proto_session::Snapshot,
+    pfs: bool,
+    upload_owner: UploadOwner,
+    mut accept: impl FnMut(
+        &mut mono_proto_session::Snapshot,
+        &mut UploadStaging,
+        &mut dyn FnMut() -> Result<(), MtprotoError>,
+    ) -> Result<(), MtprotoError>,
+) -> Result<Vec<UploadStaging>, MtprotoError> {
+    let owner = upload_owner.session_id;
     let mut io = crate::lanes::lock_upload_lane(client, pfs)?;
     check_upload_owner(client, upload_owner)?;
     crate::bind_temp::ensure_main_temp(client, &mut io, pfs)?;
@@ -1348,7 +1418,7 @@ fn save_items_staged(
     }
     if io.temp_expires_at == 0
         && io.perm_key.is_none()
-        && sync_upload_snapshot(&mut io.snapshot, &home)
+        && sync_upload_snapshot(&mut io.snapshot, home)
     {
         io.transport = None;
     }
@@ -1893,7 +1963,7 @@ fn send_uploads_with_options(
             mono_proto_messages::upload_rpc::save_batch(snapshot, api_id, batch)
         })?
     } else {
-        save_items_staged(&client, &items, Some(owner), |snapshot, staging, check| {
+        save_items_staged(&client, &items, Some(owner), album.then_some(api_id), |snapshot, staging, check| {
             mono_proto_messages::upload_rpc::save_streaming(snapshot, api_id, staging, check)
         })?
     };

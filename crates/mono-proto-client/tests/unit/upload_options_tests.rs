@@ -2,6 +2,41 @@ use super::*;
 use crate::{construct::create_client, registry::destroy_client};
 
 #[test]
+fn album_staging_overlaps_and_preserves_input_order() {
+    let (done, wait) = std::sync::mpsc::sync_channel(0);
+    let wait = std::sync::Mutex::new(wait);
+    let result = stage_album_pair(&[0, 1, 2], |items, _| {
+        if items[0] == 0 {
+            wait.lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap();
+        } else {
+            done.send(()).unwrap();
+        }
+        Ok(items.to_vec())
+    })
+    .unwrap();
+    assert_eq!(result, [0, 1, 2]);
+}
+
+#[test]
+fn album_staging_preserves_the_first_failure() {
+    let result = stage_album_pair(&[0, 1], |items, stopped| {
+        if items[0] == 1 {
+            return Err(MtprotoError::Message("original".into()));
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !stopped() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        Err::<Vec<i32>, _>(MtprotoError::Message("sibling stopped".into()))
+    });
+    assert!(matches!(result, Err(MtprotoError::Message(ref reason)) if reason == "original"));
+}
+
+#[test]
 fn upload_owner_changes_stop_before_the_next_chunk_or_file_access() {
     let path = std::env::temp_dir().join(format!(
         "monogram-upload-owner-{}.session",

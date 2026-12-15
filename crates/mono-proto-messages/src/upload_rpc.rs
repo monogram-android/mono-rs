@@ -500,6 +500,10 @@ impl UploadStaging {
         self.in_flight.max(1)
     }
 
+    pub fn limit_in_flight(&mut self, limit: usize) {
+        self.in_flight = self.in_flight().min(limit.max(1));
+    }
+
     pub fn next_batch(&mut self, width: usize) -> Option<Result<UploadBatch, MtprotoError>> {
         if self.is_complete() {
             return None;

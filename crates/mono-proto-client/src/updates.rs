@@ -705,6 +705,7 @@ pub fn acknowledge_update_batch(
         (removed, d.home_session_id)
     };
     if removed {
+        mono_proto_media::perf::count("updates.journal.acknowledged");
         schedule_persist(&client, session_id);
     }
     Ok(())
@@ -1951,7 +1952,8 @@ fn drain_updates_with_lazy(
     }
     let Some(batch) = journal_batch else {
         if received_channel_wait {
-            persist_journal_sync(&client, session_id)?;
+            mono_proto_media::perf::span("updates.flood_wait.persist")
+                .with(|| persist_journal_sync(&client, session_id))?;
         } else if persist_needed {
             mono_proto_media::perf::count("updates.persist");
             schedule_persist(&client, session_id);
@@ -1962,8 +1964,10 @@ fn drain_updates_with_lazy(
         });
     };
     mono_proto_media::perf::count("updates.persist");
-    trace_update_stage("persist update journal", || {
-        persist_journal_sync(&client, session_id)
+    mono_proto_media::perf::span("updates.journal.persist").with(|| {
+        trace_update_stage("persist update journal", || {
+            persist_journal_sync(&client, session_id)
+        })
     })?;
     let (admitted_push_messages, admitted_push_timing) = {
         let mut d = client.data.lock();

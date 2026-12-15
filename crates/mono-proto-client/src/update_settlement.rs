@@ -2,6 +2,7 @@ use crate::access::interactive_request_pending;
 use crate::lanes::SessionIo;
 use crate::registry::CLIENTS;
 use crate::state::ClientData;
+use mono_proto_transport::Connection;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -12,6 +13,25 @@ use std::time::{Duration, Instant};
 /// state only, so the caller must still handle foreground, push and network wakes.
 pub fn background_update_settled_age_ms(handle: u64) -> Option<u64> {
     with_idle_updates(handle, |data, io| settled_age(data, io, Instant::now()))
+}
+
+/// Retires the parked home transport if the account is still settled, returning
+/// the age of its completed difference in milliseconds. Callers must serialize
+/// suspension with application wakes and requests.
+///
+/// The handle, authentication and committed cursors stay available. The next
+/// eligible drain sees no transport boundary and recovers via getDifference.
+pub fn suspend_settled_background_updates(handle: u64) -> Option<u64> {
+    with_idle_updates(handle, |data, io| {
+        let age = settled_age(data, io, Instant::now())?;
+        if !io.snapshot.pending_acknowledgements.is_empty() {
+            return None;
+        }
+        let mut transport = io.transport.take()?;
+        // Shutdown reaches borrowed readiness descriptors as well as our socket.
+        let _ = transport.conn.close();
+        Some(age)
+    })
 }
 
 /// Makes a full difference due on the next eligible drain. A deferred or

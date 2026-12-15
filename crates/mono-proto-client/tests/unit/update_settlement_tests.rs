@@ -1,6 +1,6 @@
 use super::{
     background_update_settled_age_ms, completed_difference_age,
-    request_background_update_difference,
+    request_background_update_difference, suspend_settled_background_updates,
 };
 use crate::construct::create_client;
 use crate::registry::{CLIENTS, destroy_client, get_client};
@@ -9,6 +9,7 @@ use mono_proto_runtime::{rpc, tcp};
 use mono_proto_storage::client_session::ChannelRecovery;
 use mono_proto_types::peers::chat_id_for_channel;
 use mono_proto_types::updates_state::UpdatesStateDto;
+use std::io::Read;
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -134,9 +135,11 @@ fn probes_return_promptly_under_registry_lane_and_data_contention() {
     let fixture = Fixture::new();
     let handle = fixture.0;
     let client = &fixture.1;
+    let _peer = fixture.attach_transport(Instant::now());
     let assert_unavailable = || {
         assert_eq!(background_update_settled_age_ms(handle), None);
         assert!(!request_background_update_difference(handle));
+        assert_eq!(suspend_settled_background_updates(handle), None);
     };
     {
         let _registry = CLIENTS.lock();
@@ -156,7 +159,7 @@ fn probes_return_promptly_under_registry_lane_and_data_contention() {
     client.interactive_waiters.store(1, Ordering::Release);
     assert_unavailable();
     client.interactive_waiters.store(0, Ordering::Release);
-    assert_eq!(background_update_settled_age_ms(handle), None);
+    wait_for_probe(|| background_update_settled_age_ms(handle).is_some());
     wait_for_probe(|| request_background_update_difference(handle));
 }
 
@@ -174,6 +177,79 @@ fn settlement_accepts_a_fresh_bound_temporary_home_session() {
     wait_for_probe(|| background_update_settled_age_ms(fixture.0).is_some());
     fixture.1.main.lock().temp_expires_at = 1;
     assert_eq!(background_update_settled_age_ms(fixture.0), None);
+}
+
+#[test]
+fn suspension_closes_home_socket_and_wake_requires_difference_from_saved_cursor() {
+    let fixture = Fixture::new();
+    let handle = fixture.0;
+    let client = &fixture.1;
+    let mut old_peer = fixture.attach_transport(Instant::now());
+    old_peer
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let old_socket = client
+        .main
+        .lock()
+        .transport
+        .as_ref()
+        .unwrap()
+        .conn
+        .update_readiness_socket()
+        .unwrap();
+    let old_snapshot = client.main.lock().snapshot.clone();
+    let old_cursor = {
+        let mut data = client.data.lock();
+        data.channel_pts.insert(chat_id_for_channel(7), 23);
+        data.updates.clone().unwrap()
+    };
+
+    client
+        .main
+        .lock()
+        .snapshot
+        .pending_acknowledgements
+        .insert(4);
+    assert_eq!(suspend_settled_background_updates(handle), None);
+    assert!(client.main.lock().transport.is_some());
+    client.main.lock().snapshot.pending_acknowledgements.clear();
+
+    wait_for_probe(|| suspend_settled_background_updates(handle).is_some());
+    assert!(client.main.lock().transport.is_none());
+    assert_eq!(client.main.lock().snapshot, old_snapshot);
+    assert!(Arc::ptr_eq(&get_client(handle).unwrap(), client));
+    {
+        let data = client.data.lock();
+        assert!(data.updates_started);
+        assert_eq!(data.home_auth_key, old_snapshot.auth_key);
+        assert_eq!(data.updates.as_ref(), Some(&old_cursor));
+        assert_eq!(data.channel_pts.get(&chat_id_for_channel(7)), Some(&23));
+    }
+    let mut handshake = Vec::new();
+    old_peer.read_to_end(&mut handshake).unwrap();
+    drop(old_socket);
+    assert_eq!(background_update_settled_age_ms(handle), None);
+
+    let mut requested_difference = false;
+    drain_updates_with(
+        handle,
+        mono_proto_updates::recovery::recovery_now,
+        Instant::now,
+        |_, needs_difference| {
+            assert!(needs_difference);
+            Ok(None)
+        },
+        |_, _| panic!("suspension must retain the existing cursor"),
+        |snapshot, _, _, _, cursor, _| {
+            assert_eq!(*snapshot, old_snapshot);
+            assert_eq!(*cursor, old_cursor);
+            requested_difference = true;
+            Ok((Vec::new(), false))
+        },
+        |_, _, _, _, _, _| panic!("unexpected channel difference"),
+    )
+    .unwrap();
+    assert!(requested_difference);
 }
 
 #[test]

@@ -575,6 +575,51 @@ fn message_entities_follow_the_selected_text_representation() {
 }
 
 #[test]
+fn optional_rich_top_up_measures_one_unavailable_candidate_without_losing_preview() {
+    use mono_proto_runtime::perf;
+    use mono_proto_session::{OsRandom, Snapshot};
+    use std::collections::HashSet;
+
+    // Other tests in this binary can share the native recorder.
+    const ISOLATED: &str = "MONO_RICH_TOP_UP_TEST_ISOLATED";
+    if std::env::var_os(ISOLATED).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "dialogs::header_tests::optional_rich_top_up_measures_one_unavailable_candidate_without_losing_preview",
+            ])
+            .env(ISOLATED, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("running 1 test"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let dto = message_to_dto(&mixed_representation_message(), &mut Default::default()).unwrap();
+    let original_text = dto.text.clone();
+    let keys = HashSet::from([(dto.chat_id, dto.id)]);
+    let mut rows = [dto.clone(), dto];
+    let mut snapshot = Snapshot::new(1, &mut OsRandom).unwrap();
+    let peers = HashMap::new();
+    perf::set_enabled(true);
+    super::rich_rpc::fill_rich_text(&mut snapshot, 1, &peers, None, &HashSet::new(), &mut rows);
+    let before: serde_json::Value = serde_json::from_str(&perf::snapshot_json(true)).unwrap();
+    assert!(before["ops"].as_array().unwrap().is_empty());
+    super::rich_rpc::fill_rich_text(&mut snapshot, 1, &peers, None, &keys, &mut rows);
+    let after: serde_json::Value = serde_json::from_str(&perf::snapshot_json(true)).unwrap();
+    let ops = after["ops"].as_array().unwrap();
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0]["op"], "history.rich_top_up.unavailable");
+    assert_eq!(ops[0]["count"], 1);
+    assert!(rows.iter().all(|row| row.text == original_text));
+}
+
+#[test]
 fn rich_message_completion_checks_identity_and_preserves_math_entities() {
     use mono_proto::codec::{Limits, from_bytes, to_bytes};
     use mono_proto::latest::api::{

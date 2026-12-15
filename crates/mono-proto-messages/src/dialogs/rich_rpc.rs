@@ -4,6 +4,7 @@ use mono_proto::latest::api::{
 };
 use mono_proto_session::Snapshot;
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 use super::{history::message_rows, message_map::format_rich_message};
 use crate::peers::{self, CachedPeer, peer_chat_id};
@@ -38,10 +39,19 @@ pub(crate) fn fill_rich_text(
     }) else {
         return;
     };
-    let fetched = mono_proto_runtime::rpc_timeout::with_reuse_budget(
-        std::time::Duration::from_millis(700),
-        || fetch_rich_text(snapshot, api_id, peers, user_id, dto),
-    );
+    let perf = mono_proto_runtime::perf::recording_epoch().map(|epoch| (epoch, Instant::now()));
+    let fetched =
+        mono_proto_runtime::rpc_timeout::with_reuse_budget(Duration::from_millis(700), || {
+            fetch_rich_text(snapshot, api_id, peers, user_id, dto)
+        });
+    if let Some((epoch, start)) = perf {
+        let op = match &fetched {
+            Ok(Some(_)) => "history.rich_top_up.completed",
+            Ok(None) => "history.rich_top_up.no_complete_body",
+            Err(_) => "history.rich_top_up.unavailable",
+        };
+        mono_proto_runtime::perf::record_for_epoch(epoch, op, start.elapsed().as_micros() as u64);
+    }
     if let Ok(Some(formatted)) = fetched {
         dto.is_rich = Some(true);
         dto.text = Some(formatted.text);

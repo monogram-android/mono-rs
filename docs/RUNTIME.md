@@ -164,6 +164,18 @@ first newly received qualifying payload. The existing perf epoch must be active
 at entry and at recording. This measures application-level payload latency,
 including result decoding.
 
+### Optional rich-message top-up
+
+With native perf recording enabled, an eligible optional rich top-up emits one
+local duration: `history.rich_top_up.completed`, `history.rich_top_up.no_complete_body`,
+or `history.rich_top_up.unavailable`. This measures the budgeted fetch and
+response verification, not outer history latency or rendered UI time. A page
+without an eligible candidate emits no sample. An unavailable attempt can end
+before any send (for example, when no live transport is reusable), so its count
+does not establish network usage. `rpc:getRichMessage` is the typed invocation
+span and also includes explicit reads for the rich editor. Compare matching,
+isolated history requests; neither measurement alone establishes wire sends.
+
 ### Observed global update-gap timing
 
 With opt-in native performance recording, `updates.global_gap.*` measures from a

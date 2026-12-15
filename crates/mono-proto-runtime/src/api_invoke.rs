@@ -403,6 +403,7 @@ fn perf_op(id: u32) -> String {
         MessagesGetWebPagePreviewRequest::ID => "getWebPagePreview",
         MessagesGetDialogFiltersRequest::ID => "getDialogFilters",
         MessagesGetHistoryRequest::ID => "getHistory",
+        MessagesGetRichMessageRequest::ID => "getRichMessage",
         MessagesGetMessagesRequest::ID => "getMessages",
         MessagesGetRepliesRequest::ID => "getReplies",
         MessagesGetForumTopicsRequest::ID => "getForumTopics",

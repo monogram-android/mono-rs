@@ -2,6 +2,17 @@ use super::*;
 use mono_proto::latest::api::{Bool, BoolTrueConstructor, HelpGetConfigRequest};
 
 #[test]
+fn rich_history_rpc_has_a_distinct_performance_label() {
+    use mono_proto::latest::api::{MessagesGetHistoryRequest, MessagesGetRichMessageRequest};
+
+    assert_eq!(perf_op(MessagesGetHistoryRequest::ID), "rpc:getHistory");
+    assert_eq!(
+        perf_op(MessagesGetRichMessageRequest::ID),
+        "rpc:getRichMessage"
+    );
+}
+
+#[test]
 fn media_rpc_response_counters_are_limited_to_part_methods_and_server_errors() {
     use mono_proto::latest::api::*;
 

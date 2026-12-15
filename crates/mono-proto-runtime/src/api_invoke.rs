@@ -419,7 +419,7 @@ fn replay_safe_method(id: u32) -> bool {
 }
 
 // Only call at raw RPC completion sites. Local transfer cooldowns can synthesize the same error text.
-fn record_media_rpc_response(id: u32, error: Option<&MtprotoError>) {
+pub(crate) fn record_media_rpc_response(id: u32, error: Option<&MtprotoError>) {
     if crate::perf::enabled()
         && let Some(counter) = media_rpc_response_counter(id, error)
     {
@@ -427,16 +427,20 @@ fn record_media_rpc_response(id: u32, error: Option<&MtprotoError>) {
     }
 }
 
-fn media_rpc_response_counter(id: u32, error: Option<&MtprotoError>) -> Option<&'static str> {
+pub(crate) fn is_media_part_rpc(id: u32) -> bool {
     use mono_proto::latest::api::*;
-    if !matches!(
+    matches!(
         id,
         UploadGetFileRequest::ID
             | UploadGetCdnFileRequest::ID
             | UploadReuploadCdnFileRequest::ID
             | UploadSaveFilePartRequest::ID
             | UploadSaveBigFilePartRequest::ID
-    ) {
+    )
+}
+
+fn media_rpc_response_counter(id: u32, error: Option<&MtprotoError>) -> Option<&'static str> {
+    if !is_media_part_rpc(id) {
         return None;
     }
     let flood = match error {
@@ -470,8 +474,9 @@ fn invoke_encoded<Res>(
 where
     Res: BoxedDecode,
 {
-    let response = rpc::invoke_raw_with_retry_factory(snapshot, replay_safe_method(id), encode);
-    record_media_rpc_response(id, response.as_ref().err());
+    let media_rpc = (crate::perf::enabled() && is_media_part_rpc(id)).then_some(id);
+    let response =
+        rpc::invoke_api_raw_with_retry_factory(snapshot, replay_safe_method(id), encode, media_rpc);
     match response {
         Ok(body) => decode_response(&body),
         Err(err) => {

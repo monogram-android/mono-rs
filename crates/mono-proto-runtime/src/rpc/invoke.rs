@@ -198,7 +198,19 @@ pub fn invoke_raw_with_retry(
 pub fn invoke_raw_with_retry_factory<F>(
     snapshot: &mut Snapshot,
     replay_safe: bool,
+    request_body: F,
+) -> Result<Vec<u8>, MtprotoError>
+where
+    F: FnMut(bool) -> Result<Vec<u8>, MtprotoError>,
+{
+    invoke_api_raw_with_retry_factory(snapshot, replay_safe, request_body, None)
+}
+
+pub(crate) fn invoke_api_raw_with_retry_factory<F>(
+    snapshot: &mut Snapshot,
+    replay_safe: bool,
     mut request_body: F,
+    media_rpc: Option<u32>,
 ) -> Result<Vec<u8>, MtprotoError>
 where
     F: FnMut(bool) -> Result<Vec<u8>, MtprotoError>,
@@ -324,6 +336,7 @@ where
             hard_cap,
             reused,
             &mut send_started,
+            media_rpc,
         );
         match result {
             Ok(value) => {
@@ -1243,7 +1256,7 @@ pub fn flush_pending_acks(
     result
 }
 
-pub fn invoke_until_result<P: mono_proto_engine::RetryPolicy>(
+fn invoke_until_result<P: mono_proto_engine::RetryPolicy>(
     engine: &mut Engine<P>,
     transport: &mut LiveTransport,
     request_body: Vec<u8>,
@@ -1253,6 +1266,7 @@ pub fn invoke_until_result<P: mono_proto_engine::RetryPolicy>(
     hard_cap: std::time::Instant,
     reused: bool,
     send_started: &mut bool,
+    media_rpc: Option<u32>,
 ) -> Result<Vec<u8>, MtprotoError> {
     LAST_INBOUND_CTOR.with(|c| c.set(0));
     let mut sent_for_clock = std::collections::BTreeMap::new();
@@ -1424,8 +1438,13 @@ pub fn invoke_until_result<P: mono_proto_engine::RetryPolicy>(
         )? {
             match event {
                 InboundEvent::RpcResult { req_msg_id, body } => {
+                    let media_error = media_rpc.map(|id| (id, map_rpc_error(&body)));
                     match engine.receive_result(req_msg_id, body, inbound.message.message_id) {
-                        Ok(()) => {}
+                        Ok(()) => {
+                            if let Some((id, error)) = media_error {
+                                crate::api_invoke::record_media_rpc_response(id, error.as_ref());
+                            }
+                        }
                         Err(mono_proto_engine::Error::UnknownRequest(_)) => {}
                         Err(e) => {
                             return Err(MtprotoError::Message(e.to_string()));

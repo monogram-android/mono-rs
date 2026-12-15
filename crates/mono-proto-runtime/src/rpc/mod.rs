@@ -21,6 +21,7 @@ pub use inbound::{
 };
 pub use inbound::{gzip_if_smaller, ungzip_if_needed};
 pub(crate) use invoke::invoke_batch_raw_consuming;
+pub(crate) use invoke::invoke_api_raw_with_retry_factory;
 pub use invoke::invoke_raw;
 pub use live::queue_rpc_updates;
 pub use live::{LiveTransport, drop_live_transport, set_update_catch_up, with_live_transport};

@@ -226,12 +226,15 @@ struct Waiter {
     priority: u8,
     queued_at: u64,
     family: Option<Weak<GateQueue>>,
+    recovery: bool,
 }
 
 impl Waiter {
     fn order_at(&self, now: u64) -> (u8, u64) {
         let promotion = (now.saturating_sub(self.queued_at) / AGING_INTERVAL_MS).min(4) as u8;
-        let priority = if self.priority > 2 {
+        let priority = if self.recovery {
+            self.priority.saturating_sub(promotion)
+        } else if self.priority > 2 {
             self.priority.saturating_sub(promotion).max(1)
         } else {
             self.priority
@@ -354,7 +357,7 @@ impl LaneGate {
     }
 
     pub fn enqueue(&self, class: RequestClass) -> Result<LaneWaiter<'_>, MtprotoError> {
-        self.enqueue_with_signal(class, None)
+        self.enqueue_with_signal(class, None, false)
     }
 
     pub fn enqueue_for_family(
@@ -362,13 +365,14 @@ impl LaneGate {
         class: RequestClass,
         family: &LaneFamilyWait,
     ) -> Result<LaneWaiter<'_>, MtprotoError> {
-        self.enqueue_with_signal(class, Some(Arc::downgrade(&family.signal)))
+        self.enqueue_with_signal(class, Some(Arc::downgrade(&family.signal)), false)
     }
 
     fn enqueue_with_signal(
         &self,
         class: RequestClass,
         family: Option<Weak<GateQueue>>,
+        recovery: bool,
     ) -> Result<LaneWaiter<'_>, MtprotoError> {
         let mut state = self.queue.state.lock();
         if state.waiters.len() >= MAX_LANE_WAITERS {
@@ -385,6 +389,7 @@ impl LaneGate {
             priority: class.priority(),
             queued_at: self.clock.now_ms(),
             family,
+            recovery,
         });
         self.queue.wake.notify_all();
         Ok(LaneWaiter { gate: self, ticket })
@@ -415,14 +420,33 @@ impl LaneGate {
     /// Blocks until this request's class holds the lane.
     pub fn acquire(&self, class: RequestClass) -> Result<LaneGuard<'_>, MtprotoError> {
         let waiter = self.enqueue(class)?;
+        self.wait_for_admission(waiter, true)
+    }
+
+    /// One cancellable recovery turn. It starts at background priority and ages
+    /// to write priority after 15 seconds, retaining its original FIFO ticket.
+    pub fn acquire_recovery(&self) -> Result<LaneGuard<'_>, MtprotoError> {
+        let waiter = self.enqueue_with_signal(RequestClass::BackgroundRead, None, true)?;
+        self.wait_for_admission(waiter, false)
+    }
+
+    fn wait_for_admission<'a>(
+        &'a self,
+        waiter: LaneWaiter<'a>,
+        allow_promotion: bool,
+    ) -> Result<LaneGuard<'a>, MtprotoError> {
         let _request_wake = crate::request_control::wake_gate_on_request_change(&self.queue);
         loop {
             let request_generation = self.queue.state.lock().request_generation;
             crate::request_control::check().map_err(|e| MtprotoError::Message(e.to_string()))?;
-            if let Some(promoted) = crate::request_control::promoted_class() {
+            if let Some(promoted) =
+                crate::request_control::promoted_class().filter(|_| allow_promotion)
+            {
                 waiter.promote(promoted);
             }
             if let Some(guard) = waiter.try_acquire() {
+                crate::request_control::check()
+                    .map_err(|e| MtprotoError::Message(e.to_string()))?;
                 return Ok(guard);
             }
             waiter.wait_single_lane(request_generation);

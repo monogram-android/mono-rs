@@ -33,6 +33,7 @@ fn background_aging_never_overtakes_writes() {
         priority: 4,
         queued_at: 0,
         family: None,
+        recovery: false,
     };
     assert_eq!(waiter.order_at(0).0, 4);
     assert_eq!(waiter.order_at(5_000).0, 3);
@@ -42,6 +43,7 @@ fn background_aging_never_overtakes_writes() {
         priority: 0,
         queued_at: 0,
         family: None,
+        recovery: false,
     };
     assert_eq!(write.order_at(60_000).0, 0);
 }
@@ -94,6 +96,77 @@ fn aging_stops_below_interactive_write_priority() {
     let write = gate.enqueue(RequestClass::InteractiveWrite).unwrap();
     assert!(background.try_acquire().is_none());
     assert!(write.try_acquire().is_some());
+}
+
+#[test]
+fn recovery_reservation_ages_to_write_priority_and_keeps_fifo_order() {
+    let clock = Arc::new(ManualClock(std::sync::atomic::AtomicU64::new(0)));
+    let gate = LaneGate::with_clock(clock.clone());
+    let recovery = gate
+        .enqueue_with_signal(RequestClass::BackgroundRead, None, true)
+        .unwrap();
+    let earlier_write = gate.enqueue(RequestClass::InteractiveWrite).unwrap();
+    clock.advance(14_999);
+    assert!(recovery.try_acquire().is_none());
+    drop(earlier_write.try_acquire().unwrap());
+    let second = gate
+        .enqueue_with_signal(RequestClass::BackgroundRead, None, true)
+        .unwrap();
+    clock.advance(1);
+    let later_write = gate.enqueue(RequestClass::InteractiveWrite).unwrap();
+    assert!(later_write.try_acquire().is_none());
+    drop(recovery.try_acquire().unwrap());
+    assert!(second.try_acquire().is_none());
+    drop(later_write.try_acquire().unwrap());
+    clock.advance(14_999);
+    assert!(second.try_acquire().is_some());
+}
+
+#[test]
+fn cancelled_recovery_reservation_releases_its_gate_ticket() {
+    let gate = LaneGate::new();
+    let held = gate.acquire(RequestClass::InteractiveWrite).unwrap();
+    let request = crate::request_control::create();
+    let previous = crate::request_control::bind(request);
+    crate::request_control::cancel(request);
+    assert!(gate.acquire_recovery().is_err());
+    assert_eq!(gate.waiter_count(), 0);
+    crate::request_control::bind(previous);
+    crate::request_control::release(request);
+    drop(held);
+    assert!(gate.try_acquire(RequestClass::InteractiveWrite).is_some());
+}
+
+#[test]
+fn cancelling_a_queued_recovery_wakes_and_removes_it() {
+    use crate::request_control as control;
+    use std::time::Duration;
+
+    let gate = Arc::new(LaneGate::new());
+    let held = gate.acquire(RequestClass::InteractiveWrite).unwrap();
+    let request = control::create();
+    let (ready, queued) = mpsc::channel();
+    let (done, result) = mpsc::channel();
+    let other = Arc::clone(&gate);
+    let thread = std::thread::spawn(move || {
+        let previous = control::bind(request);
+        ready.send(()).unwrap();
+        let cancelled = other.acquire_recovery().is_err();
+        control::bind(previous);
+        done.send(cancelled).unwrap();
+    });
+    queued.recv_timeout(Duration::from_secs(2)).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while gate.waiter_count() == 0 && std::time::Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert_eq!(gate.waiter_count(), 1);
+    control::cancel(request);
+    assert!(result.recv_timeout(Duration::from_secs(2)).unwrap());
+    thread.join().unwrap();
+    assert_eq!(gate.waiter_count(), 0);
+    control::release(request);
+    drop(held);
 }
 
 #[test]

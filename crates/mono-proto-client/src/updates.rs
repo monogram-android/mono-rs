@@ -20,8 +20,8 @@ use crate::client::Client;
 use crate::lanes::{SessionIo, schedule_file_cleanup};
 use crate::merge::{merge_changed_entries, prefer_newer_cursor};
 use crate::persist::{
-    expired_session_lease, persist_journal_sync, persist_updates_data, schedule_persist,
-    session_lease_valid,
+    expired_session_lease, persist_flood_wait_sync, persist_journal_sync,
+    persist_update_journal_sync, persist_updates_data, schedule_persist, session_lease_valid,
 };
 use crate::registry::get_client;
 use crate::session::{
@@ -1800,7 +1800,7 @@ fn drain_updates_with_lazy(
             drop(io);
             drop(gate);
             if received_channel_wait {
-                persist_journal_sync(&client, session_id)?;
+                persist_flood_wait_sync(&client, session_id)?;
             }
             if temporary {
                 return Err(temporary_key_retry_error());
@@ -1953,7 +1953,7 @@ fn drain_updates_with_lazy(
     let Some(batch) = journal_batch else {
         if received_channel_wait {
             mono_proto_media::perf::span("updates.flood_wait.persist")
-                .with(|| persist_journal_sync(&client, session_id))?;
+                .with(|| persist_flood_wait_sync(&client, session_id))?;
         } else if persist_needed {
             mono_proto_media::perf::count("updates.persist");
             schedule_persist(&client, session_id);
@@ -1966,7 +1966,7 @@ fn drain_updates_with_lazy(
     mono_proto_media::perf::count("updates.persist");
     mono_proto_media::perf::span("updates.journal.persist").with(|| {
         trace_update_stage("persist update journal", || {
-            persist_journal_sync(&client, session_id)
+            persist_update_journal_sync(&client, session_id)
         })
     })?;
     let (admitted_push_messages, admitted_push_timing) = {

@@ -9,6 +9,25 @@ pub struct FileSessionStore {
     path: PathBuf,
 }
 
+#[derive(Clone, Copy)]
+pub enum SessionSaveOrigin {
+    JournalSync,
+    Worker,
+    FloodWait,
+}
+
+macro_rules! attributed_span {
+    ($origin:expr, $stage:literal) => {
+        $origin.map(|origin| {
+            crate::perf::span(match origin {
+                SessionSaveOrigin::JournalSync => concat!("session_save.journal_sync.", $stage),
+                SessionSaveOrigin::Worker => concat!("session_save.worker.", $stage),
+                SessionSaveOrigin::FloodWait => concat!("session_save.flood_wait.", $stage),
+            })
+        })
+    };
+}
+
 impl FileSessionStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into() }
@@ -80,12 +99,21 @@ impl FileSessionStore {
     }
 
     pub fn save_open(&self, session: &ClientSession) -> Result<(), SessionError> {
+        self.save_open_with_origin(session, None)
+    }
+
+    pub fn save_open_with_origin(
+        &self,
+        session: &ClientSession,
+        origin: Option<SessionSaveOrigin>,
+    ) -> Result<(), SessionError> {
         session.snapshot.validate()?;
         if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(|e| SessionError::Persistence(e.to_string()))?;
         }
         let plaintext = {
             let _span = crate::perf::span("session_save.encode");
+            let _attributed = attributed_span!(origin, "encode");
             zeroize::Zeroizing::new(
                 serde_json::to_vec(session)
                     .map_err(|_| SessionError::Persistence("session encoding failed".into()))?,
@@ -94,6 +122,7 @@ impl FileSessionStore {
         let bytes = match crate::session_crypto::key_for(&self.path) {
             Some(key) => {
                 let _span = crate::perf::span("session_save.encrypt");
+                let _attributed = attributed_span!(origin, "encrypt");
                 zeroize::Zeroizing::new(crate::session_crypto::encrypt(&plaintext, &key)?)
             }
             None => plaintext,
@@ -118,10 +147,12 @@ impl FileSessionStore {
         let result = (|| {
             {
                 let _span = crate::perf::span("session_save.write");
+                let _attributed = attributed_span!(origin, "write");
                 file.write_all(&bytes)?;
             }
             {
                 let _span = crate::perf::span("session_save.fsync");
+                let _attributed = attributed_span!(origin, "fsync");
                 file.sync_all()?;
             }
             drop(file);
@@ -134,6 +165,7 @@ impl FileSessionStore {
                     .filter(|p| !p.as_os_str().is_empty())
                     .unwrap_or_else(|| std::path::Path::new("."));
                 let _span = crate::perf::span("session_save.directory_sync");
+                let _attributed = attributed_span!(origin, "directory_sync");
                 fs::File::open(parent)?.sync_all()?;
             }
             Ok::<_, std::io::Error>(())

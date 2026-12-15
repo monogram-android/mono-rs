@@ -9,8 +9,12 @@ use std::sync::{Arc, LazyLock};
 use parking_lot::Mutex;
 
 use crate::session_store::FileSessionStore;
+use mono_proto_media::perf;
 use mono_proto_media::persistence::media_and_order_from_index;
 use mono_proto_storage::client_session::ClientSession;
+use mono_proto_storage::session_store::{
+    FileSessionStore as StorageSessionStore, SessionSaveOrigin,
+};
 use mono_proto_types::MtprotoError;
 
 use crate::client::Client;
@@ -136,12 +140,53 @@ pub fn expired_session_lease() -> MtprotoError {
 }
 
 pub fn persist_updates_data(client: &Client, session_id: i64) -> Result<bool, MtprotoError> {
+    persist_updates_data_inner(client, session_id, None)
+}
+
+macro_rules! persist_metric {
+    ($origin:expr, $stage:literal, $record:path) => {
+        $origin.map(|origin| {
+            $record(match origin {
+                SessionSaveOrigin::JournalSync => concat!("persist.journal_sync.", $stage),
+                SessionSaveOrigin::Worker => concat!("persist.worker.", $stage),
+                SessionSaveOrigin::FloodWait => concat!("persist.flood_wait.", $stage),
+            })
+        })
+    };
+}
+
+fn persist_updates_data_attributed(
+    client: &Client,
+    session_id: i64,
+    origin: Option<SessionSaveOrigin>,
+) -> Result<bool, MtprotoError> {
+    let attempt = persist_metric!(origin, "attempt", perf::span);
+    let result = persist_updates_data_inner(client, session_id, origin);
+    drop(attempt);
+    match &result {
+        Ok(true) => persist_metric!(origin, "saved", perf::count),
+        Ok(false) => persist_metric!(origin, "superseded", perf::count),
+        Err(_) => persist_metric!(origin, "failed", perf::count),
+    };
+    result
+}
+
+fn persist_updates_data_inner(
+    client: &Client,
+    session_id: i64,
+    origin: Option<SessionSaveOrigin>,
+) -> Result<bool, MtprotoError> {
     // Copy under the home lane, then release it before the disk write. Chat
     // opens, media, and channel info share that lane and were waiting out the
     // whole save.
     let (path, session, journal, epoch, generation) = {
+        let main_wait = persist_metric!(origin, "main_wait", perf::span);
         let main = client.main.lock();
+        drop(main_wait);
+        let data_wait = persist_metric!(origin, "data_wait", perf::span);
         let mut d = client.data.lock();
+        drop(data_wait);
+        let _snapshot = persist_metric!(origin, "snapshot", perf::span);
         if d.home_session_id != session_id {
             return Err(expired_session_lease());
         }
@@ -190,11 +235,18 @@ pub fn persist_updates_data(client: &Client, session_id: i64) -> Result<bool, Mt
         (path, session, journal, epoch, generation)
     };
     let mut session = session;
-    session.journal = (*journal).clone();
-    let clock = persist_generation(&path);
-    let _write = PERSIST_WRITE.lock();
     {
+        let _clone = persist_metric!(origin, "journal_clone", perf::span);
+        session.journal = (*journal).clone();
+    }
+    let clock = persist_generation(&path);
+    let write_wait = persist_metric!(origin, "write_wait", perf::span);
+    let _write = PERSIST_WRITE.lock();
+    drop(write_wait);
+    {
+        let data_wait = persist_metric!(origin, "recheck_data_wait", perf::span);
         let d = client.data.lock();
+        drop(data_wait);
         if d.home_session_id != session_id {
             return Err(expired_session_lease());
         }
@@ -218,14 +270,21 @@ pub fn persist_updates_data(client: &Client, session_id: i64) -> Result<bool, Mt
     {
         return Ok(false);
     }
-    let store = FileSessionStore::new(&path);
-    client
-        .connections
-        .while_persisting(|| store.save_open(&session))
+    let store = StorageSessionStore::new(&path);
+    let mut connection_wait = persist_metric!(origin, "connection_wait", perf::span);
+    let saved = client.connections.while_persisting(|| {
+        drop(connection_wait.take());
+        let _save = persist_metric!(origin, "save", perf::span);
+        store.save_open_with_origin(&session, origin)
+    });
+    drop(connection_wait);
+    saved
         .map_err(|e| MtprotoError::Message(e.to_string()))?
         .map_err(|e| MtprotoError::Message(e.to_string()))?;
     bump_persist_clock(&clock);
+    let data_wait = persist_metric!(origin, "finish_data_wait", perf::span);
     let mut d = client.data.lock();
+    drop(data_wait);
     if d.home_session_id == session_id && d.persisted_epoch < epoch {
         d.persisted_epoch = epoch;
     }
@@ -236,9 +295,25 @@ pub fn persist_updates_data(client: &Client, session_id: i64) -> Result<bool, Mt
 pub static FORCE_STALE_SAVES: AtomicU32 = AtomicU32::new(0);
 
 pub fn persist_journal_sync(client: &Client, session_id: i64) -> Result<(), MtprotoError> {
+    persist_journal_with_origin(client, session_id, None)
+}
+
+pub fn persist_update_journal_sync(client: &Client, session_id: i64) -> Result<(), MtprotoError> {
+    persist_journal_with_origin(client, session_id, Some(SessionSaveOrigin::JournalSync))
+}
+
+pub fn persist_flood_wait_sync(client: &Client, session_id: i64) -> Result<(), MtprotoError> {
+    persist_journal_with_origin(client, session_id, Some(SessionSaveOrigin::FloodWait))
+}
+
+fn persist_journal_with_origin(
+    client: &Client,
+    session_id: i64,
+    origin: Option<SessionSaveOrigin>,
+) -> Result<(), MtprotoError> {
     let mut last = None;
     for attempt in 0..JOURNAL_PERSIST_ATTEMPTS {
-        match persist_updates_data(client, session_id) {
+        match persist_updates_data_attributed(client, session_id, origin) {
             Ok(true) => {
                 client.persist_exhausted.store(false, Ordering::Release);
                 return Ok(());
@@ -287,7 +362,11 @@ pub fn schedule_persist(client: &Arc<Client>, session_id: i64) {
                 };
                 if !skip {
                     let span = mono_proto_media::perf::span("persist_session");
-                    let result = persist_updates_data(&client, session_id);
+                    let result = persist_updates_data_attributed(
+                        &client,
+                        session_id,
+                        Some(SessionSaveOrigin::Worker),
+                    );
                     drop(span);
                     if result.as_ref().ok() == Some(&true) {
                         client.persist_exhausted.store(false, Ordering::Release);

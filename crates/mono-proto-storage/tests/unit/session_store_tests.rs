@@ -123,6 +123,43 @@ fn invalid_snapshot_does_not_replace_valid_session() {
 }
 
 #[test]
+fn encrypted_saves_emit_both_origin_and_process_wide_stage_names() {
+    let dir = TestDir::new();
+    let store = dir.store();
+    let session = seed(&store);
+    let _key = crate::session_crypto::register(&store.path, &[9; 32]).unwrap();
+
+    crate::perf::set_enabled(true);
+    for origin in [
+        SessionSaveOrigin::JournalSync,
+        SessionSaveOrigin::Worker,
+        SessionSaveOrigin::FloodWait,
+    ] {
+        store.save_open_with_origin(&session, Some(origin)).unwrap();
+    }
+    crate::perf::set_enabled(false);
+    let stats: serde_json::Value = serde_json::from_str(&crate::perf::snapshot_json(true)).unwrap();
+    let ops = stats["ops"].as_array().unwrap();
+    let stages = ["encode", "encrypt", "write", "fsync"];
+    #[cfg(unix)]
+    let stages = stages.into_iter().chain(["directory_sync"]);
+    for stage in stages {
+        let count = |prefix: &str| {
+            let name = format!("{prefix}.{stage}");
+            ops.iter()
+                .find(|op| op["op"] == name)
+                .unwrap_or_else(|| panic!("missing {name}"))["count"]
+                .as_u64()
+                .unwrap()
+        };
+        assert_eq!(count("session_save.journal_sync"), 1);
+        assert_eq!(count("session_save.worker"), 1);
+        assert_eq!(count("session_save.flood_wait"), 1);
+        assert!(count("session_save") >= 3);
+    }
+}
+
+#[test]
 fn encryption_migrates_legacy_session_without_losing_identity() {
     let dir = TestDir::new();
     let store = dir.store();

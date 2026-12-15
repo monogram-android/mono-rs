@@ -187,11 +187,21 @@ pub fn close_idle_file_transports(client: &Client, now: std::time::Instant) -> b
     pending
 }
 
+#[cfg(test)]
 pub fn lock_upload_lane(
     client: &Client,
     pfs: bool,
 ) -> Result<parking_lot::MutexGuard<'_, SessionIo>, MtprotoError> {
+    lock_upload_lane_checked(client, pfs, || Ok(()))
+}
+
+pub fn lock_upload_lane_checked(
+    client: &Client,
+    pfs: bool,
+    check: impl Fn() -> Result<(), MtprotoError>,
+) -> Result<parking_lot::MutexGuard<'_, SessionIo>, MtprotoError> {
     loop {
+        check()?;
         mono_proto_runtime::request_control::check()
             .map_err(|e| MtprotoError::Message(e.to_string()))?;
         client

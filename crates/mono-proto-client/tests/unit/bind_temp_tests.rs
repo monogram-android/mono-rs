@@ -115,6 +115,18 @@ fn upload_wait_uses_released_lane_and_observes_cancellation_and_shutdown() {
     thread.join().unwrap();
     held[2] = Some(client.upload[2].io.lock());
 
+    let checks = std::cell::Cell::new(0);
+    let stopped = crate::lanes::lock_upload_lane_checked(&client, true, || {
+        checks.set(checks.get() + 1);
+        if checks.get() == 2 {
+            Err(crate::MtprotoError::Message("album staging stopped".into()))
+        } else {
+            Ok(())
+        }
+    });
+    assert!(matches!(&stopped, Err(crate::MtprotoError::Message(reason)) if reason == "album staging stopped"));
+    drop(stopped);
+
     let id = mono_proto_runtime::request_control::create();
     let (tx, rx) = mpsc::channel();
     let worker = client.clone();

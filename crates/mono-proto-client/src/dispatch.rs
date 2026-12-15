@@ -1349,22 +1349,18 @@ fn save_items_staged(
             let _policy = mono_proto_runtime::transfer_policy::bind(Arc::clone(&client.policy));
             request_control::with_shared_binding(request, || {
                 rpc::with_rpc_timeout_secs(timeout, || {
-                    scheduler::with_class(class, || save_items_on_lane(client, items, &home, true, upload_owner, |snapshot, staging, check| {
-                        staging.limit_in_flight(mono_proto_messages::upload_rpc::MAX_PARTS_IN_FLIGHT / 2);
-                        mono_proto_messages::upload_rpc::save_streaming(snapshot, api_id, staging, || {
-                            check()?;
-                            if stopped() {
-                                return Err(MtprotoError::Message("album staging stopped".into()));
-                            }
-                            Ok(())
+                    scheduler::with_class(class, || {
+                        save_items_on_lane(client, items, &home, true, upload_owner, stopped, |snapshot, staging, check| {
+                            staging.limit_in_flight(mono_proto_messages::upload_rpc::MAX_PARTS_IN_FLIGHT / 2);
+                            mono_proto_messages::upload_rpc::save_streaming(snapshot, api_id, staging, check)
                         })
-                    }))
+                    })
                 })
             })
         };
         return stage_album_pair(items, run);
     }
-    save_items_on_lane(client, items, &home, pfs, upload_owner, accept)
+    save_items_on_lane(client, items, &home, pfs, upload_owner, &|| false, accept)
 }
 
 fn stage_album_pair<T: Sync, U: Send>(
@@ -1402,6 +1398,7 @@ fn save_items_on_lane(
     home: &mono_proto_session::Snapshot,
     pfs: bool,
     upload_owner: UploadOwner,
+    stopped: &dyn Fn() -> bool,
     mut accept: impl FnMut(
         &mut mono_proto_session::Snapshot,
         &mut UploadStaging,
@@ -1409,10 +1406,16 @@ fn save_items_on_lane(
     ) -> Result<(), MtprotoError>,
 ) -> Result<Vec<UploadStaging>, MtprotoError> {
     let owner = upload_owner.session_id;
-    let mut io = crate::lanes::lock_upload_lane(client, pfs)?;
-    check_upload_owner(client, upload_owner)?;
+    let check = || {
+        if stopped() {
+            return Err(MtprotoError::Message("album staging stopped".into()));
+        }
+        check_upload_owner(client, upload_owner)
+    };
+    let mut io = crate::lanes::lock_upload_lane_checked(client, pfs, check)?;
+    check()?;
     crate::bind_temp::ensure_main_temp(client, &mut io, pfs)?;
-    check_upload_owner(client, upload_owner)?;
+    check()?;
     if pfs && (io.temp_expires_at == 0 || io.perm_key.is_none()) {
         return Err(expired_session_lease());
     }
@@ -1432,6 +1435,7 @@ fn save_items_on_lane(
                 .lock()
                 .is_some_and(|(dc, at, _)| dc == home.dc_id && at.elapsed().as_secs() < 60);
             for item in items {
+                check()?;
                 let rtt = client
                     .policy
                     .upload_rtt
@@ -1443,7 +1447,7 @@ fn save_items_on_lane(
                 let dc_id = io.snapshot.dc_id;
                 let measure = !measured && staging.has_large_part();
                 let result = accept(&mut io.snapshot, &mut staging, &mut || {
-                    check_upload_owner(client, upload_owner)?;
+                    check()?;
                     crate::media_support::check_transfer_flood(
                         dc_id,
                         crate::media_support::TransferClass::Upload,

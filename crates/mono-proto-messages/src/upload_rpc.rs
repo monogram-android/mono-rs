@@ -528,42 +528,104 @@ impl UploadStaging {
     }
 }
 
+pub trait UploadProgress {
+    fn refresh_due(&self) -> bool;
+    fn report(&mut self, snapshot: &mut Snapshot, offset: i32, parts_total: i32);
+}
+
 pub fn save_streaming(
     snapshot: &mut Snapshot,
     api_id: i32,
     staging: &mut UploadStaging,
-    mut check_owner: impl FnMut() -> Result<(), MtprotoError>,
+    check_owner: impl FnMut() -> Result<(), MtprotoError>,
 ) -> Result<(), MtprotoError> {
-    let mut check = || {
+    save_streaming_with_progress(snapshot, api_id, staging, check_owner, None)
+}
+
+pub fn save_streaming_with_progress(
+    snapshot: &mut Snapshot,
+    api_id: i32,
+    staging: &mut UploadStaging,
+    mut check_owner: impl FnMut() -> Result<(), MtprotoError>,
+    progress: Option<&mut dyn UploadProgress>,
+) -> Result<(), MtprotoError> {
+    let check = || {
         check_owner()?;
         crate::request_control::check()
             .map_err(|_| MtprotoError::Message("request cancelled".into()))
     };
+    save_streaming_windows(
+        snapshot,
+        staging,
+        check,
+        progress,
+        |snapshot, staging, initial, check, refill| {
+            let file_id = initial.file_id;
+            if initial.big {
+                let parts_total = initial.parts_total;
+                save_streaming_parts(
+                    snapshot,
+                    api_id,
+                    staging,
+                    initial,
+                    check,
+                    refill,
+                    |file_part, bytes| UploadSaveBigFilePartRequest {
+                        file_id,
+                        file_part,
+                        file_total_parts: parts_total,
+                        bytes,
+                    },
+                )
+            } else {
+                save_streaming_parts(
+                    snapshot,
+                    api_id,
+                    staging,
+                    initial,
+                    check,
+                    refill,
+                    |file_part, bytes| UploadSaveFilePartRequest {
+                        file_id,
+                        file_part,
+                        bytes,
+                    },
+                )
+            }
+        },
+    )
+}
+
+fn save_streaming_windows(
+    snapshot: &mut Snapshot,
+    staging: &mut UploadStaging,
+    mut check: impl FnMut() -> Result<(), MtprotoError>,
+    mut progress: Option<&mut dyn UploadProgress>,
+    mut save_window: impl FnMut(
+        &mut Snapshot,
+        &mut UploadStaging,
+        UploadBatch,
+        &mut dyn FnMut() -> Result<(), MtprotoError>,
+        &dyn Fn() -> bool,
+    ) -> Result<(), MtprotoError>,
+) -> Result<(), MtprotoError> {
     check()?;
-    let Some(initial) = staging.next_batch(staging.in_flight()) else {
-        return Ok(());
-    };
-    let initial = initial?;
-    let file_id = initial.file_id;
-    if initial.big {
-        let parts_total = initial.parts_total;
-        save_streaming_parts(snapshot, api_id, staging, initial, check, |file_part, bytes| {
-            UploadSaveBigFilePartRequest {
-                file_id,
-                file_part,
-                file_total_parts: parts_total,
-                bytes,
-            }
-        })
-    } else {
-        save_streaming_parts(snapshot, api_id, staging, initial, check, |file_part, bytes| {
-            UploadSaveFilePartRequest {
-                file_id,
-                file_part,
-                bytes,
-            }
-        })
+    while let Some(initial) = staging.next_batch(staging.in_flight()) {
+        let initial = initial?;
+        if let Some(progress) = progress.as_deref_mut() {
+            progress.report(snapshot, initial.offset, initial.parts_total);
+            check()?;
+        }
+        // The upload receive loop owns the socket until every outstanding reply is consumed.
+        // Once a refresh is due, stop refilling and report at the next drained boundary.
+        save_window(snapshot, staging, initial, &mut check, &|| {
+            !progress.as_deref().is_some_and(UploadProgress::refresh_due)
+        })?;
+        if !staging.is_complete() {
+            check()?;
+        }
     }
+    Ok(())
 }
 
 fn save_streaming_parts<Req>(
@@ -572,6 +634,7 @@ fn save_streaming_parts<Req>(
     staging: &mut UploadStaging,
     initial: UploadBatch,
     mut check: impl FnMut() -> Result<(), MtprotoError>,
+    refill: impl Fn() -> bool,
     make: impl Fn(i32, Vec<u8>) -> Req,
 ) -> Result<(), MtprotoError>
 where
@@ -590,7 +653,7 @@ where
             if failure.is_some() {
                 return None;
             }
-            match refill_upload_part(staging, &mut check, response) {
+            match refill_upload_part(staging, &mut check, &refill, response) {
                 Ok(Some((index, bytes))) => Some(make(index, bytes)),
                 Ok(None) => None,
                 Err(error) => {
@@ -610,14 +673,21 @@ where
 fn refill_upload_part(
     staging: &mut UploadStaging,
     check: impl FnOnce() -> Result<(), MtprotoError>,
+    refill: impl FnOnce() -> bool,
     response: Result<Bool, MtprotoError>,
 ) -> Result<Option<(i32, Vec<u8>)>, MtprotoError> {
     if !matches!(response?, Bool::BoolTrue(_)) {
         return Err(MtprotoError::Message("upload part rejected".into()));
     }
     check()?;
+    if !refill() {
+        return Ok(None);
+    }
     Ok(staging.next_batch(1).transpose()?.map(|part| {
-        (part.offset, part.bytes.into_iter().next().expect("one staged part"))
+        (
+            part.offset,
+            part.bytes.into_iter().next().expect("one staged part"),
+        )
     }))
 }
 

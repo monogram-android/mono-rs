@@ -121,7 +121,6 @@ impl TransferPolicy {
                 self.download_wake.notify_all();
                 return Err(crate::MtprotoError::Message(error.to_string()));
             }
-            let limits = *self.queue_limits.lock();
             let lanes = self.account_media_lanes();
             let limits = *self.queue_limits.lock();
             let floods = self.floods.lock();

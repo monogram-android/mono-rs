@@ -64,13 +64,196 @@ fn refill_reads_exactly_one_part_after_acceptance_and_owner_check() {
     let mut staging = open_staging(&item(&path, "document")).unwrap();
     assert_eq!(staging.next_batch(2).unwrap().unwrap().bytes.len(), 2);
     let accepted = || Ok(Bool::BoolTrue(BoolTrueConstructor {}));
-    assert!(refill_upload_part(&mut staging, || panic!("rejected part"), Ok(Bool::BoolFalse(BoolFalseConstructor {}))).is_err());
-    assert!(refill_upload_part(&mut staging, || Err(MtprotoError::Message("stale owner".into())), accepted()).is_err());
-    let (index, bytes) = refill_upload_part(&mut staging, || Ok(()), accepted()).unwrap().unwrap();
+    assert!(
+        refill_upload_part(
+            &mut staging,
+            || panic!("rejected part"),
+            || true,
+            Ok(Bool::BoolFalse(BoolFalseConstructor {}))
+        )
+        .is_err()
+    );
+    assert!(
+        refill_upload_part(
+            &mut staging,
+            || Err(MtprotoError::Message("stale owner".into())),
+            || true,
+            accepted()
+        )
+        .is_err()
+    );
+    let (index, bytes) = refill_upload_part(&mut staging, || Ok(()), || true, accepted())
+        .unwrap()
+        .unwrap();
     assert_eq!((index, bytes), (2, vec![7; 3]));
-    assert!(refill_upload_part(&mut staging, || Ok(()), accepted()).unwrap().is_none());
+    assert!(
+        refill_upload_part(&mut staging, || Ok(()), || true, accepted())
+            .unwrap()
+            .is_none()
+    );
     drop(staging);
     let _ = std::fs::remove_file(&path);
+}
+
+struct TestUploadProgress<'a> {
+    due: &'a std::cell::Cell<bool>,
+    reports: Vec<(i32, i32)>,
+}
+
+impl UploadProgress for TestUploadProgress<'_> {
+    fn refresh_due(&self) -> bool {
+        self.due.get()
+    }
+
+    fn report(&mut self, _: &mut Snapshot, offset: i32, parts_total: i32) {
+        assert!(self.due.replace(false));
+        self.reports.push((offset, parts_total));
+    }
+}
+
+#[test]
+fn activity_refresh_drains_before_reporting_and_resumes_bounded_refill() {
+    use mono_proto::latest::api::BoolTrueConstructor;
+    use std::{cell::Cell, collections::VecDeque};
+
+    let _policy = stock_policy();
+    let path = temp_file("activity", FILE_PART_FAST * 6 + 3);
+    let mut staging = open_staging(&item(&path, "document")).unwrap();
+    staging.limit_in_flight(2);
+    let mut snapshot = Snapshot::new(2, &mut mono_proto_session::OsRandom).unwrap();
+    let due = Cell::new(true);
+    let mut progress = TestUploadProgress {
+        due: &due,
+        reports: Vec::new(),
+    };
+    let mut accepted = Vec::new();
+    let mut windows = Vec::new();
+    save_streaming_windows(
+        &mut snapshot,
+        &mut staging,
+        || Ok(()),
+        Some(&mut progress),
+        |_, staging, initial, mut check, refill| {
+            let first = initial.offset;
+            windows.push(first);
+            let mut pending: VecDeque<_> = (first..)
+                .zip(initial.bytes)
+                .map(|(index, _)| index)
+                .collect();
+            // Complete the second part first to prove refill is independent of response order.
+            let mut response = pending.pop_back();
+            while let Some(index) = response {
+                accepted.push(index);
+                if index == 0 {
+                    due.set(true);
+                }
+                if let Some((next, _)) = refill_upload_part(
+                    staging,
+                    &mut check,
+                    refill,
+                    Ok(Bool::BoolTrue(BoolTrueConstructor {})),
+                )? {
+                    pending.push_back(next);
+                }
+                assert!(pending.len() <= 2);
+                response = pending.pop_front();
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(windows, [0, 3]);
+    assert_eq!(accepted, [1, 0, 2, 4, 3, 5, 6]);
+    assert_eq!(progress.reports, [(0, 7), (3, 7)]);
+    assert!(staging.is_complete());
+    drop(staging);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn activity_refresh_does_not_mask_a_rejection_while_draining() {
+    use mono_proto::latest::api::{BoolFalseConstructor, BoolTrueConstructor};
+    use std::cell::Cell;
+
+    let _policy = stock_policy();
+    let path = temp_file("activity-rejected", FILE_PART_FAST * 3);
+    let mut staging = open_staging(&item(&path, "document")).unwrap();
+    staging.limit_in_flight(2);
+    let mut snapshot = Snapshot::new(2, &mut mono_proto_session::OsRandom).unwrap();
+    let due = Cell::new(true);
+    let mut progress = TestUploadProgress {
+        due: &due,
+        reports: Vec::new(),
+    };
+    let result = save_streaming_windows(
+        &mut snapshot,
+        &mut staging,
+        || Ok(()),
+        Some(&mut progress),
+        |_, staging, initial, mut check, refill| {
+            assert_eq!(initial.offset, 0);
+            due.set(true);
+            assert!(
+                refill_upload_part(
+                    staging,
+                    &mut check,
+                    refill,
+                    Ok(Bool::BoolTrue(BoolTrueConstructor {})),
+                )?
+                .is_none()
+            );
+            refill_upload_part(
+                staging,
+                check,
+                refill,
+                Ok(Bool::BoolFalse(BoolFalseConstructor {})),
+            )
+            .map(|_| ())
+        },
+    );
+    assert_eq!(result.unwrap_err().to_string(), "upload part rejected");
+    assert_eq!(progress.reports, [(0, 3)]);
+    assert_eq!(staging.next, 2);
+    drop(staging);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn cancellation_during_activity_report_prevents_upload_requests() {
+    struct CancellingReport(u64);
+
+    impl UploadProgress for CancellingReport {
+        fn refresh_due(&self) -> bool {
+            true
+        }
+
+        fn report(&mut self, _: &mut Snapshot, offset: i32, _: i32) {
+            assert_eq!(offset, 0);
+            crate::request_control::cancel(self.0);
+        }
+    }
+
+    let _policy = stock_policy();
+    let path = temp_file("activity-cancelled", FILE_PART_FAST);
+    let mut staging = open_staging(&item(&path, "document")).unwrap();
+    let mut snapshot = Snapshot::new(2, &mut mono_proto_session::OsRandom).unwrap();
+    let id = crate::request_control::create();
+    let result = crate::request_control::with_shared_binding(id, || {
+        save_streaming_windows(
+            &mut snapshot,
+            &mut staging,
+            || {
+                crate::request_control::check()
+                    .map_err(|_| MtprotoError::Message("request cancelled".into()))
+            },
+            Some(&mut CancellingReport(id)),
+            |_, _, _, _, _| panic!("cancelled upload must not send"),
+        )
+    });
+    crate::request_control::release(id);
+    assert_eq!(result.unwrap_err().to_string(), "request cancelled");
+    drop(staging);
+    let _ = std::fs::remove_file(path);
 }
 
 #[test]

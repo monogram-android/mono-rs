@@ -1771,11 +1771,24 @@ pub fn send_recorded_voice_with_activity(
 ) -> Result<MessageDto, MtprotoError> {
     let client = get_client(handle)?;
     let api_id = client.data.lock().api_id;
-    let mut activity = UploadActivity::new(&client, chat_id, top_msg_id, &item.kind, announce);
-    let staging = save_items_with(&client, api_id, std::slice::from_ref(&item), |snapshot, batch| {
-        activity.report(snapshot, api_id, batch);
-        mono_proto_messages::upload_rpc::save_batch(snapshot, api_id, batch)
-    })?;
+    let mut activity =
+        UploadActivity::new(&client, api_id, chat_id, top_msg_id, &item.kind, announce);
+    let items = std::slice::from_ref(&item);
+    let staging = if activity.action.is_some() {
+        save_items_staged(&client, items, None, None, |snapshot, staging, check| {
+            mono_proto_messages::upload_rpc::save_streaming_with_progress(
+                snapshot,
+                api_id,
+                staging,
+                check,
+                Some(&mut activity),
+            )
+        })?
+    } else {
+        save_items_with(&client, api_id, items, |snapshot, batch| {
+            mono_proto_messages::upload_rpc::save_batch(snapshot, api_id, batch)
+        })?
+    };
     send_uploaded_metadata(handle, chat_id, &staging, |state, staging| {
         match mono_proto_messages::upload_rpc::send_uploaded_with_waveform(
             &mut state.snapshot,
@@ -1960,16 +1973,40 @@ fn send_uploads_with_options(
             data.api_id,
         )
     };
-    let mut activity = UploadActivity::new(&client, chat_id, top_msg_id, &items[0].kind, announce);
-    let staging = if activity.action.is_some() {
-        save_items_with_owner(&client, api_id, &items, Some(owner), |snapshot, batch| {
-            activity.report(snapshot, api_id, batch);
-            mono_proto_messages::upload_rpc::save_batch(snapshot, api_id, batch)
-        })?
+    let mut activity = UploadActivity::new(
+        &client,
+        api_id,
+        chat_id,
+        top_msg_id,
+        &items[0].kind,
+        announce,
+    );
+    let staging = if !album && activity.action.is_some() {
+        save_items_staged(
+            &client,
+            &items,
+            Some(owner),
+            None,
+            |snapshot, staging, check| {
+                mono_proto_messages::upload_rpc::save_streaming_with_progress(
+                    snapshot,
+                    api_id,
+                    staging,
+                    check,
+                    Some(&mut activity),
+                )
+            },
+        )?
     } else {
-        save_items_staged(&client, &items, Some(owner), album.then_some(api_id), |snapshot, staging, check| {
-            mono_proto_messages::upload_rpc::save_streaming(snapshot, api_id, staging, check)
-        })?
+        save_items_staged(
+            &client,
+            &items,
+            Some(owner),
+            album.then_some(api_id),
+            |snapshot, staging, check| {
+                mono_proto_messages::upload_rpc::save_streaming(snapshot, api_id, staging, check)
+            },
+        )?
     };
     let (results, session_id) = with_interactive_client_mut(handle, |state| {
         check_upload_owner(&client, owner)?;
@@ -2637,6 +2674,7 @@ pub fn set_typing(handle: u64, chat_id: i64, typing: bool) -> Result<(), Mtproto
 pub use mono_proto_messages::messages::read::ChatActivity;
 
 struct UploadActivity {
+    api_id: i32,
     peer: i64,
     topic: i32,
     peers: mono_proto_types::collections::HashMap<i64, mono_proto_types::peers::CachedPeer>,
@@ -2645,7 +2683,14 @@ struct UploadActivity {
 }
 
 impl UploadActivity {
-    fn new(client: &Client, peer: i64, topic: i32, kind: &str, announce: bool) -> Self {
+    fn new(
+        client: &Client,
+        api_id: i32,
+        peer: i64,
+        topic: i32,
+        kind: &str,
+        announce: bool,
+    ) -> Self {
         let action: Option<fn(i32) -> ChatActivity> = if announce {
             match kind {
                 "photo" => Some(ChatActivity::UploadPhoto),
@@ -2658,10 +2703,13 @@ impl UploadActivity {
             None
         };
         let mut peers = mono_proto_types::collections::HashMap::default();
-        if action.is_some() && let Some(cached) = client.data.lock().peers.get(&peer) {
+        if action.is_some()
+            && let Some(cached) = client.data.lock().peers.get(&peer)
+        {
             peers.insert(peer, cached.clone());
         }
         Self {
+            api_id,
             peer,
             topic,
             peers,
@@ -2669,25 +2717,39 @@ impl UploadActivity {
             last_sent: None,
         }
     }
+}
+
+impl mono_proto_messages::upload_rpc::UploadProgress for UploadActivity {
+    fn refresh_due(&self) -> bool {
+        self.action.is_some()
+            && self
+                .last_sent
+                .is_none_or(|sent| sent.elapsed().as_secs() >= 4)
+    }
 
     fn report(
         &mut self,
         snapshot: &mut mono_proto_session::Snapshot,
-        api_id: i32,
-        batch: &mono_proto_messages::upload_rpc::UploadBatch,
+        offset: i32,
+        parts_total: i32,
     ) {
+        if !self.refresh_due() {
+            return;
+        }
         let Some(action) = self.action else {
             return;
         };
-        if self.last_sent.is_some_and(|sent| sent.elapsed().as_secs() < 4) {
-            return;
-        }
         self.last_sent = Some(std::time::Instant::now());
-        let progress = (i64::from(batch.offset) * 100 / i64::from(batch.parts_total.max(1))) as i32;
+        let progress = (i64::from(offset) * 100 / i64::from(parts_total.max(1))) as i32;
         let result = mono_proto_runtime::rpc::with_rpc_timeout_secs(1, || {
             mono_proto_runtime::api_invoke::with_invoke_without_updates(|| {
                 crate::message_ops::set_chat_activity(
-                    snapshot, api_id, &self.peers, self.peer, self.topic, action(progress),
+                    snapshot,
+                    self.api_id,
+                    &self.peers,
+                    self.peer,
+                    self.topic,
+                    action(progress),
                 )
             })
         });

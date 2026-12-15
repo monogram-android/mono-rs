@@ -233,7 +233,7 @@ fn protected_recovery_and_interactive_cancellation_are_serialized() {
     let previous = request_control::bind(request);
     client.active_update_request.lock().request = request;
 
-    let protected = super::ProtectedRecovery::grant(&client).unwrap().unwrap();
+    let protected = super::ProtectedRecovery::grant_inner(&client, false).unwrap().unwrap();
     let (sent, received) = mpsc::channel();
     let other = Arc::clone(&client);
     let thread = std::thread::spawn(move || {
@@ -246,7 +246,7 @@ fn protected_recovery_and_interactive_cancellation_are_serialized() {
     request_control::cancel(request);
     assert!(request_control::check().is_err());
     drop(protected);
-    assert!(super::ProtectedRecovery::grant(&client).is_err());
+    assert!(super::ProtectedRecovery::grant_inner(&client, false).is_err());
 
     request_control::bind(previous);
     request_control::release(request);
@@ -258,7 +258,7 @@ fn pending_interactive_request_prevents_protection() {
     let handle = crate::construct::create_client(1, "hash".into(), String::new());
     let client = crate::registry::get_client(handle).unwrap();
     client.interactive_waiters.store(1, Ordering::Release);
-    assert!(super::ProtectedRecovery::grant(&client).unwrap().is_none());
+    assert!(super::ProtectedRecovery::grant_inner(&client, false).unwrap().is_none());
     crate::registry::destroy_client(handle);
 }
 
@@ -280,7 +280,7 @@ fn preemption_winning_the_lock_prevents_a_recovery_grant() {
     });
     received.recv().unwrap();
     thread.join().unwrap();
-    assert!(super::ProtectedRecovery::grant(&client).is_err());
+    assert!(super::ProtectedRecovery::grant_inner(&client, false).is_err());
     request_control::bind(previous);
     request_control::release(request);
     crate::registry::destroy_client(handle);

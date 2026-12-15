@@ -574,6 +574,77 @@ fn expired_global_gap_recovers_during_live_message_delivery() {
 }
 
 #[test]
+fn aged_open_channel_recovery_runs_one_reserved_turn_with_interactive_waiter() {
+    let path = temp_session("reserved-channel-turn");
+    let handle = create_client(1, "hash".into(), path.to_string_lossy().into());
+    let client = get_client(handle).unwrap();
+    let chat = mono_proto_types::peers::chat_id_for_channel(7);
+    client.main.lock().snapshot.auth_key = Some(vec![1; 256]);
+    let now = std::time::Instant::now();
+    {
+        let mut data = client.data.lock();
+        data.home_auth_key = Some(vec![1; 256]);
+        data.user_id = Some(42);
+        data.updates = cursor(100);
+        data.channel_pts.insert(chat, 50);
+        data.last_history_chat_id = chat;
+        data.channel_recovery.push_back(super::ChannelRecovery {
+            chat_id: chat,
+            due_at: 0,
+            watching: false,
+        });
+        let session = data.home_session_id;
+        data.channel_reservation_age.observe(
+            Some((session, chat)),
+            now - std::time::Duration::from_secs(6),
+        );
+    }
+    client
+        .policy
+        .main_session_allowance
+        .store(1, super::Ordering::Relaxed);
+    super::start_updates(handle).unwrap();
+    client
+        .interactive_waiters
+        .store(1, super::Ordering::Release);
+    let mut calls = 0;
+    let drain = super::drain_updates_with(
+        handle,
+        super::recovery_now,
+        || now,
+        |_, _| panic!("reserved turn must not receive"),
+        |_, _| panic!("unexpected bootstrap"),
+        |_, _, _, _, _, _| panic!("unexpected global difference"),
+        |_, _, _, _, requested, pts| {
+            calls += 1;
+            assert_eq!((requested, pts), (chat, 50));
+            assert!(client.active_update_request.lock().protected);
+            Ok(super::updates_rpc::ChannelDifferencePage {
+                events: vec![new_message(chat, 11)],
+                pts: 51,
+                final_page: true,
+                timeout: None,
+                pending_channels: Vec::new(),
+            })
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 1);
+    let [batch] = drain.batches.as_slice() else {
+        panic!("expected durable batch")
+    };
+    assert_eq!(batch.channel_pts_after[0].pts, 51);
+    assert_eq!(batch.cursor_after.as_ref().unwrap().pts, 100);
+    assert!(!client.active_update_request.lock().protected);
+    acknowledge_update_batch(handle, batch.account_generation, batch.batch_id).unwrap();
+    client
+        .interactive_waiters
+        .store(0, super::Ordering::Release);
+    destroy_client(handle);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
 fn due_channel_recovery_runs_despite_live_message_delivery() {
     let path = temp_session("channel-recovery-during-delivery");
     let handle = create_client(1, "hash".into(), path.to_string_lossy().into());

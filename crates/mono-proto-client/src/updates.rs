@@ -10,7 +10,10 @@ mod update_lane_admission_tests;
 
 #[path = "update_settlement.rs"]
 mod settlement;
-pub use settlement::{background_update_settled_age_ms, request_background_update_difference};
+pub use settlement::{
+    background_update_settled_age_ms, request_background_update_difference,
+    suspend_settled_background_updates,
+};
 
 use crate::access::{interactive_request_pending, with_client_transport, with_read_lane};
 use crate::client::Client;
@@ -167,10 +170,10 @@ struct ActiveUpdateRequest<'a>(&'a Client);
 struct ProtectedRecovery<'a>(&'a Client);
 
 impl<'a> ProtectedRecovery<'a> {
-    fn grant(client: &'a Client) -> Result<Option<Self>, MtprotoError> {
+    fn grant_inner(client: &'a Client, reserved: bool) -> Result<Option<Self>, MtprotoError> {
         let mut active = client.active_update_request.lock();
         request_control::check().map_err(|error| MtprotoError::Message(error.to_string()))?;
-        if interactive_request_pending(client) {
+        if !reserved && interactive_request_pending(client) {
             return Ok(None);
         }
         active.protected = true;
@@ -798,12 +801,23 @@ fn drain_updates_with(
 ) -> Result<UpdateDrainDto, MtprotoError> {
     let client = get_client(handle)?;
     let recording = mono_proto_media::perf::recording_epoch();
-    {
+    let reserved_candidate = {
         let mut d = client.data.lock();
         let interactive = interactive_request_pending(&client);
         let now = monotonic_now();
         let eligible = due_open_channel_gap(&d, wall_now(), now);
-        d.channel_reservation_age.observe(eligible, now);
+        let age = d.channel_reservation_age.observe(eligible, now);
+        let reserved = eligible.filter(|_| {
+            interactive
+                && age.is_some_and(|age| age >= Duration::from_secs(5))
+                && d.updates.is_some()
+        });
+        let identity = (
+            d.user_id,
+            d.home_dc,
+            d.home_auth_key.clone(),
+            d.journal.account_generation,
+        );
         let contention_sample = if let Some(epoch) = recording {
             let candidate = interactive.then_some(eligible).flatten();
             d.channel_admission
@@ -812,7 +826,7 @@ fn drain_updates_with(
         } else {
             None
         };
-        if interactive {
+        if interactive && reserved.is_none() {
             drop(d);
             if let Some((epoch, age)) = contention_sample {
                 mono_proto_media::perf::record_for_epoch(
@@ -835,7 +849,8 @@ fn drain_updates_with(
             mono_proto_media::perf::count("journal.admission_closed");
             return Ok(UpdateDrainDto::default());
         }
-    }
+        reserved.map(|candidate| (candidate, identity))
+    };
     if client
         .persist_exhausted
         .load(std::sync::atomic::Ordering::Acquire)
@@ -843,9 +858,32 @@ fn drain_updates_with(
         let session_id = client.data.lock().home_session_id;
         schedule_persist(&client, session_id);
     }
-    let Some((gate, mut io)) = lock_updates_lane(&client)? else {
-        return Ok(UpdateDrainDto::default());
+    let (gate, mut io) = if reserved_candidate.is_some() {
+        let gate = client.main_gate.acquire_recovery()?;
+        let Some(io) = client.main.try_lock() else {
+            return Ok(UpdateDrainDto::default());
+        };
+        (gate, io)
+    } else {
+        let Some(pair) = lock_updates_lane(&client)? else {
+            return Ok(UpdateDrainDto::default());
+        };
+        pair
     };
+    if let Some((candidate, ref identity)) = reserved_candidate {
+        let d = client.data.lock();
+        if due_open_channel_gap(&d, wall_now(), monotonic_now()) != Some(candidate)
+            || d.updates.is_none()
+            || (
+                d.user_id,
+                d.home_dc,
+                &d.home_auth_key,
+                d.journal.account_generation,
+            ) != (identity.0, identity.1, &identity.2, identity.3)
+        {
+            return Ok(UpdateDrainDto::default());
+        }
+    }
     let active_request = request_control::current_id();
     client.active_update_request.lock().request = active_request;
     let _active_request = ActiveUpdateRequest(&client);
@@ -969,7 +1007,7 @@ fn drain_updates_with(
         // Receive stays on the idle budget; recovery RPCs use their own 8s scope
         // so a waiting interactive caller can take the lane between pages.
         trace_update_stage("ensure home auth", || ensure_auth_key_on(&mut io.snapshot))?;
-        if needs_difference {
+        if needs_difference && reserved_candidate.is_none() {
             mono_proto_runtime::rpc::set_update_catch_up(io.snapshot.dc_id, None);
         }
         let cursor = match previous.clone() {
@@ -979,10 +1017,14 @@ fn drain_updates_with(
             })
             .inspect_err(|error| record_flood_wait(&mut io, error))?,
         };
-        let pushes = trace_update_stage("socket receive", || {
-            receive_pushes(&mut io.snapshot, needs_difference)
-        })?;
-        needs_difference = pushes.is_none();
+        let pushes = if reserved_candidate.is_some() {
+            Some(Vec::new())
+        } else {
+            trace_update_stage("socket receive", || {
+                receive_pushes(&mut io.snapshot, needs_difference)
+            })?
+        };
+        needs_difference = reserved_candidate.is_none() && pushes.is_none();
         if needs_difference && recording.is_some() {
             client
                 .data
@@ -1051,7 +1093,7 @@ fn drain_updates_with(
             sync.start(already_syncing, &mut events);
         }
         let mut unsolicited_messages = HashMap::default();
-        if !needs_difference {
+        if !needs_difference && reserved_candidate.is_none() {
             let _span = mono_proto_media::perf::span("updates.apply");
             let resolve = io
                 .pending_push
@@ -1205,7 +1247,9 @@ fn drain_updates_with(
         // prevent the common cursor or another channel from progressing.
         let recovery_budget = std::time::Instant::now() + std::time::Duration::from_secs(8);
         for _ in 0..1 {
-            if interactive_request_pending(&client) || Instant::now() >= recovery_budget {
+            if (reserved_candidate.is_none() && interactive_request_pending(&client))
+                || Instant::now() >= recovery_budget
+            {
                 break;
             }
             let index = {
@@ -1213,14 +1257,34 @@ fn drain_updates_with(
                 expire_channel_flood_waits(&mut d);
                 let current_open = d.last_history_chat_id;
                 recovery.retain(|entry| !entry.watching || entry.chat_id == current_open);
-                next_channel_recovery(
-                    &recovery,
-                    current_open,
-                    &lazy_exceptions,
-                    lazy_enabled,
-                    now,
-                    |chat_id| !d.channel_flood_waits.contains_key(&chat_id),
-                )
+                if let Some((candidate, ref identity)) = reserved_candidate {
+                    if due_open_channel_gap(&d, wall_now(), monotonic_now()) != Some(candidate) {
+                        None
+                    } else if (
+                        d.user_id,
+                        d.home_dc,
+                        &d.home_auth_key,
+                        d.journal.account_generation,
+                    ) != (identity.0, identity.1, &identity.2, identity.3)
+                    {
+                        None
+                    } else {
+                        recovery.iter().position(|entry| {
+                            entry.chat_id == candidate.1
+                                && !entry.watching
+                                && entry.due_at <= wall_now()
+                        })
+                    }
+                } else {
+                    next_channel_recovery(
+                        &recovery,
+                        current_open,
+                        &lazy_exceptions,
+                        lazy_enabled,
+                        now,
+                        |chat_id| !d.channel_flood_waits.contains_key(&chat_id),
+                    )
+                }
             };
             let Some(index) = index else {
                 break;
@@ -1232,7 +1296,7 @@ fn drain_updates_with(
             let protected = if entry.watching {
                 None
             } else {
-                match ProtectedRecovery::grant(&client)? {
+                match ProtectedRecovery::grant_inner(&client, reserved_candidate.is_some())? {
                     Some(grant) => Some(grant),
                     None => {
                         recovery.push_front(entry);
@@ -1240,7 +1304,27 @@ fn drain_updates_with(
                     }
                 }
             };
+            if reserved_candidate.is_some() {
+                client
+                    .data
+                    .lock()
+                    .channel_reservation_age
+                    .observe(None, monotonic_now());
+            }
             let chat_id = entry.chat_id;
+            if let Some((candidate, ref identity)) = reserved_candidate {
+                let d = client.data.lock();
+                if due_open_channel_gap(&d, wall_now(), monotonic_now()) != Some(candidate)
+                    || (
+                        d.user_id,
+                        d.home_dc,
+                        &d.home_auth_key,
+                        d.journal.account_generation,
+                    ) != (identity.0, identity.1, &identity.2, identity.3)
+                {
+                    return Err(expired_session_lease());
+                }
+            }
             let pts = channel_pts.get(&chat_id).copied().unwrap_or(1);
             let _span = mono_proto_media::perf::span("updates.channel_diff");
             let page = {
@@ -1359,7 +1443,8 @@ fn drain_updates_with(
             &lazy_exceptions,
             wall_now(),
         );
-        let lazy_batch = if lazy_retry_due(lazy_retry_at, monotonic_now())
+        let lazy_batch = if reserved_candidate.is_none()
+            && lazy_retry_due(lazy_retry_at, monotonic_now())
             && !interactive_request_pending(&client)
             && !needs_difference
         {

@@ -8,22 +8,26 @@ fn admission_age_tracks_only_continuously_eligible_open_gap() {
 
     let mut age = super::ChannelAdmissionAge::default();
     let now = Instant::now();
-    assert_eq!(age.observe(Some((1, 7)), now), Some(Duration::ZERO));
+    assert_eq!(age.observe(1, Some((1, 7)), now), Some(Duration::ZERO));
     assert_eq!(
-        age.observe(Some((1, 7)), now + Duration::from_secs(5)),
+        age.observe(1, Some((1, 7)), now + Duration::from_secs(5)),
         Some(Duration::from_secs(5))
     );
-    assert_eq!(age.observe(None, now + Duration::from_secs(6)), None);
+    assert_eq!(age.observe(1, None, now + Duration::from_secs(6)), None);
     assert_eq!(
-        age.observe(Some((1, 7)), now + Duration::from_secs(7)),
+        age.observe(1, Some((1, 7)), now + Duration::from_secs(7)),
         Some(Duration::ZERO)
     );
     assert_eq!(
-        age.observe(Some((1, 8)), now + Duration::from_secs(8)),
+        age.observe(1, Some((1, 8)), now + Duration::from_secs(8)),
         Some(Duration::ZERO)
     );
     assert_eq!(
-        age.observe(Some((2, 8)), now + Duration::from_secs(9)),
+        age.observe(1, Some((2, 8)), now + Duration::from_secs(9)),
+        Some(Duration::ZERO)
+    );
+    assert_eq!(
+        age.observe(3, Some((2, 8)), now + Duration::from_secs(20)),
         Some(Duration::ZERO)
     );
 }

@@ -43,11 +43,21 @@ use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(crate) struct ChannelAdmissionAge {
+    epoch: Option<u64>,
     candidate: Option<(i64, i64, Instant)>,
 }
 
 impl ChannelAdmissionAge {
-    fn observe(&mut self, candidate: Option<(i64, i64)>, now: Instant) -> Option<Duration> {
+    fn observe(
+        &mut self,
+        epoch: u64,
+        candidate: Option<(i64, i64)>,
+        now: Instant,
+    ) -> Option<Duration> {
+        if self.epoch != Some(epoch) {
+            self.epoch = Some(epoch);
+            self.candidate = None;
+        }
         let Some((session, chat)) = candidate else {
             self.candidate = None;
             return None;
@@ -767,10 +777,27 @@ fn drain_updates_with(
     let recording = mono_proto_media::perf::recording_epoch();
     {
         let mut d = client.data.lock();
-        let now = monotonic_now();
-        let candidate = due_open_channel_gap(&d, wall_now(), now);
-        d.channel_admission.observe(candidate, now);
-        if interactive_request_pending(&client) {
+        let interactive = interactive_request_pending(&client);
+        let contention_sample = if let Some(epoch) = recording {
+            let now = monotonic_now();
+            let candidate = interactive
+                .then(|| due_open_channel_gap(&d, wall_now(), now))
+                .flatten();
+            d.channel_admission
+                .observe(epoch, candidate, now)
+                .map(|age| (epoch, age))
+        } else {
+            None
+        };
+        if interactive {
+            drop(d);
+            if let Some((epoch, age)) = contention_sample {
+                mono_proto_media::perf::record_for_epoch(
+                    epoch,
+                    "updates.recovery.channel.interactive_wait_age",
+                    age.as_micros().min(u64::MAX as u128) as u64,
+                );
+            }
             return Ok(UpdateDrainDto::default());
         }
         let owner = (d.user_id, d.home_session_id);

@@ -383,15 +383,62 @@ where
     invoke_batch_raw_with_retry_streaming(snapshot, replay_safe, make_bodies, &mut |_, _| None)
 }
 
+type RawBatchResult = Result<Vec<u8>, MtprotoError>;
+
+enum BatchCompletion<'a> {
+    Collect(&'a mut dyn FnMut(usize, Result<&[u8], &MtprotoError>) -> Option<Vec<u8>>),
+    Consume(&'a mut dyn FnMut(usize, RawBatchResult) -> Result<Option<Vec<u8>>, MtprotoError>),
+}
+
+enum BatchError {
+    Rpc(MtprotoError),
+    Callback(MtprotoError),
+}
+
+impl From<MtprotoError> for BatchError {
+    fn from(error: MtprotoError) -> Self {
+        Self::Rpc(error)
+    }
+}
+
 pub fn invoke_batch_raw_with_retry_streaming<F>(
     snapshot: &mut Snapshot,
     replay_safe: bool,
-    mut make_bodies: F,
+    make_bodies: F,
     on_chunk: &mut dyn FnMut(usize, Result<&[u8], &MtprotoError>) -> Option<Vec<u8>>,
 ) -> Result<Vec<Result<Vec<u8>, MtprotoError>>, MtprotoError>
 where
     F: FnMut(bool) -> Result<Vec<Vec<u8>>, MtprotoError>,
 {
+    invoke_batch_raw(
+        snapshot,
+        replay_safe,
+        make_bodies,
+        BatchCompletion::Collect(on_chunk),
+    )
+}
+
+pub(crate) fn invoke_batch_raw_consuming(
+    snapshot: &mut Snapshot,
+    replay_safe: bool,
+    make_bodies: impl FnMut(bool) -> Result<Vec<Vec<u8>>, MtprotoError>,
+    on_chunk: &mut dyn FnMut(usize, RawBatchResult) -> Result<Option<Vec<u8>>, MtprotoError>,
+) -> Result<(), MtprotoError> {
+    invoke_batch_raw(
+        snapshot,
+        replay_safe,
+        make_bodies,
+        BatchCompletion::Consume(on_chunk),
+    )
+    .map(|_| ())
+}
+
+fn invoke_batch_raw(
+    snapshot: &mut Snapshot,
+    replay_safe: bool,
+    mut make_bodies: impl FnMut(bool) -> Result<Vec<Vec<u8>>, MtprotoError>,
+    mut completion: BatchCompletion<'_>,
+) -> Result<Vec<RawBatchResult>, MtprotoError> {
     if snapshot.auth_key.as_ref().map(|k| k.len()) != Some(256) {
         return Err(MtprotoError::Message(
             "auth key required before API RPC".into(),
@@ -486,17 +533,17 @@ where
         if bodies.is_empty() {
             return Ok(Vec::new());
         }
-        let result = invoke_batch_until_results_streaming(
+        let result = pump_batch(
             &mut engine,
             transport,
-            &bodies,
+            bodies,
             &clock,
             attempt_deadline,
             overall_deadline,
             hard_cap,
             reused,
             &mut send_started,
-            &mut *on_chunk,
+            &mut completion,
         );
         match result {
             Ok(values) => {
@@ -504,7 +551,7 @@ where
                 supervisor.park_ready();
                 return Ok(values);
             }
-            Err(err) if is_transport_error(&err) => {
+            Err(BatchError::Rpc(err)) if is_transport_error(&err) => {
                 *snapshot = engine.session;
                 if !may_reconnect_request(replay_safe, send_started) {
                     return Err(err);
@@ -514,7 +561,12 @@ where
                 )));
                 supervisor.disconnect();
             }
-            Err(err) => {
+            Err(BatchError::Callback(err)) => {
+                *snapshot = engine.session;
+                supervisor.disconnect();
+                return Err(err);
+            }
+            Err(BatchError::Rpc(err)) => {
                 *snapshot = engine.session;
                 return Err(err);
             }
@@ -523,6 +575,7 @@ where
     Err(last_error.unwrap_or_else(|| MtprotoError::Message("RPC timeout".into())))
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn invoke_batch_until_results<P: mono_proto_engine::RetryPolicy>(
     engine: &mut Engine<P>,
@@ -534,7 +587,7 @@ pub fn invoke_batch_until_results<P: mono_proto_engine::RetryPolicy>(
     hard_cap: std::time::Instant,
     reused: bool,
     send_started: &mut bool,
-) -> Result<Vec<Result<Vec<u8>, MtprotoError>>, MtprotoError> {
+) -> Result<Vec<RawBatchResult>, MtprotoError> {
     invoke_batch_until_results_streaming(
         engine,
         transport,
@@ -549,41 +602,69 @@ pub fn invoke_batch_until_results<P: mono_proto_engine::RetryPolicy>(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn invoke_batch_until_results_streaming<P: mono_proto_engine::RetryPolicy>(
     engine: &mut Engine<P>,
     transport: &mut LiveTransport,
     bodies: &[Vec<u8>],
     clock: &SystemClock,
+    attempt_deadline: std::time::Instant,
+    overall_deadline: std::time::Instant,
+    hard_cap: std::time::Instant,
+    reused: bool,
+    send_started: &mut bool,
+    mut on_chunk: impl FnMut(usize, Result<&[u8], &MtprotoError>) -> Option<Vec<u8>>,
+) -> Result<Vec<RawBatchResult>, MtprotoError> {
+    pump_batch(
+        engine,
+        transport,
+        bodies.to_vec(),
+        clock,
+        attempt_deadline,
+        overall_deadline,
+        hard_cap,
+        reused,
+        send_started,
+        &mut BatchCompletion::Collect(&mut on_chunk),
+    )
+    .map_err(|error| match error {
+        BatchError::Rpc(error) | BatchError::Callback(error) => error,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pump_batch<P: mono_proto_engine::RetryPolicy>(
+    engine: &mut Engine<P>,
+    transport: &mut LiveTransport,
+    bodies: Vec<Vec<u8>>,
+    clock: &SystemClock,
     mut attempt_deadline: std::time::Instant,
     mut overall_deadline: std::time::Instant,
     mut hard_cap: std::time::Instant,
     reused: bool,
     send_started: &mut bool,
-    mut on_chunk: impl FnMut(usize, Result<&[u8], &MtprotoError>) -> Option<Vec<u8>>,
-) -> Result<Vec<Result<Vec<u8>, MtprotoError>>, MtprotoError> {
+    completion: &mut BatchCompletion<'_>,
+) -> Result<Vec<RawBatchResult>, BatchError> {
     LAST_INBOUND_CTOR.with(|c| c.set(0));
     let mut sent_for_clock = std::collections::BTreeMap::new();
-    let mut pending: Vec<Option<RequestHandle<Vec<u8>>>> = Vec::with_capacity(bodies.len());
-    let mut active_indices = Vec::with_capacity(bodies.len());
+    let mut next_index = bodies.len();
+    let mut pending: Vec<(usize, RequestHandle<Vec<u8>>)> = Vec::with_capacity(bodies.len());
     let mut ids = Vec::with_capacity(bodies.len());
     let mut pending_ids = std::collections::HashSet::with_capacity(bodies.len());
-    for (index, body) in bodies.iter().enumerate() {
-        let method = RawMethod { body: body.clone() };
+    for (index, body) in bodies.into_iter().enumerate() {
         let handle = engine
-            .invoke(&method, clock)
+            .invoke(&RawMethod { body }, clock)
             .map_err(|e| MtprotoError::Message(e.to_string()))?;
         ids.push(handle.message_id());
         pending_ids.insert(handle.message_id());
-        active_indices.push(index);
-        pending.push(Some(handle));
+        pending.push((index, handle));
     }
     let mut silent = super::main_policy::SilentRequests::new(
         crate::request_class::family(crate::request_class::current_class())
             == crate::request_class::LaneFamily::Media,
     );
-    let mut results: Vec<Option<Result<Vec<u8>, MtprotoError>>> =
-        (0..bodies.len()).map(|_| None).collect();
+    let mut results = Vec::new();
     let mut received = 0usize;
     let mut leftover_grace = false;
     let mut ping_inflight: Option<i64> = None;
@@ -633,7 +714,8 @@ pub fn invoke_batch_until_results_streaming<P: mono_proto_engine::RetryPolicy>(
                             transport.input.as_slice(),
                             needed,
                             available,
-                        )));
+                        ))
+                        .into());
                     }
                 }
                 Err(_) => {
@@ -642,7 +724,8 @@ pub fn invoke_batch_until_results_streaming<P: mono_proto_engine::RetryPolicy>(
                         transport.input.as_slice(),
                         0,
                         transport.input.len(),
-                    )));
+                    ))
+                    .into());
                 }
             }
         }
@@ -665,70 +748,80 @@ pub fn invoke_batch_until_results_streaming<P: mono_proto_engine::RetryPolicy>(
                 transport.last_io = std::time::Instant::now();
             }
 
-            let mut complete = true;
-            let mut refills: Vec<Vec<u8>> = Vec::new();
+            let pending_before = pending.len();
+            let mut refills = Vec::new();
             let mut cursor = 0;
-            while cursor < active_indices.len() {
-                let index = active_indices[cursor];
-                let Some(handle) = pending[index].as_ref().cloned() else {
-                    active_indices.swap_remove(cursor);
+            while cursor < pending.len() {
+                let (index, handle) = &pending[cursor];
+                let Some(response) = engine
+                    .take_response::<RawMethod>(handle)
+                    .map_err(|e| MtprotoError::Message(e.to_string()))?
+                else {
+                    cursor += 1;
                     continue;
                 };
-                if let Some(response) = engine
-                    .take_response::<RawMethod>(&handle)
-                    .map_err(|e| MtprotoError::Message(e.to_string()))?
-                {
-                    let mapped = match map_rpc_error(&response) {
-                        Some(err) => {
-                            if let Some(body) = on_chunk(index, Err(&err)) {
-                                refills.push(body);
-                            }
-                            Err(err)
-                        }
-                        None => {
-                            if let Some(body) = on_chunk(index, Ok(&response)) {
-                                refills.push(body);
-                            }
-                            Ok(response)
-                        }
-                    };
-                    results[index] = Some(mapped);
-                    pending[index] = None;
-                    active_indices.swap_remove(cursor);
-                    let message_id = handle.message_id();
-                    sent_for_clock.remove(&message_id);
-                    pending_ids.remove(&message_id);
-                    if let Some(id_index) = ids.iter().position(|id| *id == message_id) {
-                        ids.swap_remove(id_index);
-                    }
-                    extend_streaming_deadlines(
-                        &mut attempt_deadline,
-                        &mut overall_deadline,
-                        &mut hard_cap,
-                    );
-                } else {
-                    complete = false;
-                    cursor += 1;
+                let message_id = handle.message_id();
+                let index = *index;
+                pending.swap_remove(cursor);
+                sent_for_clock.remove(&message_id);
+                pending_ids.remove(&message_id);
+                if let Some(id_index) = ids.iter().position(|id| *id == message_id) {
+                    ids.swap_remove(id_index);
                 }
+
+                let mapped = match map_rpc_error(&response) {
+                    Some(err) => {
+                        drop(response);
+                        Err(err)
+                    }
+                    None => Ok(response),
+                };
+                match completion {
+                    BatchCompletion::Collect(on_chunk) => {
+                        if let Some(body) = on_chunk(index, mapped.as_deref()) {
+                            refills.push((next_index, body));
+                            next_index += 1;
+                        }
+                        if index >= results.len() {
+                            results.resize_with(index + 1, || None);
+                        }
+                        results[index] = Some(mapped);
+                    }
+                    BatchCompletion::Consume(on_chunk) => {
+                        if let Some(body) = on_chunk(index, mapped).map_err(BatchError::Callback)? {
+                            refills.push((index, body));
+                        }
+                    }
+                }
+                extend_streaming_deadlines(
+                    &mut attempt_deadline,
+                    &mut overall_deadline,
+                    &mut hard_cap,
+                );
+            }
+            if pending.len() < pending_before {
+                silent.observe(&ids, std::time::Instant::now());
+                if matches!(completion, BatchCompletion::Consume(_)) {
+                    silent.prune_completed_probes();
+                }
+                recv_attempt = silent
+                    .next_deadline()
+                    .map_or(attempt_deadline, |due| attempt_deadline.min(due));
+                recv_overall = overall_deadline;
             }
             let refilled = !refills.is_empty();
-            for body in refills {
-                let method = RawMethod { body };
+            for (index, body) in refills {
                 let handle = engine
-                    .invoke(&method, clock)
+                    .invoke(&RawMethod { body }, clock)
                     .map_err(|e| MtprotoError::Message(e.to_string()))?;
-                let index = pending.len();
                 ids.push(handle.message_id());
                 pending_ids.insert(handle.message_id());
-                active_indices.push(index);
-                pending.push(Some(handle));
-                results.push(None);
-                complete = false;
+                pending.push((index, handle));
             }
             if refilled {
                 continue;
             }
-            if complete {
+            if pending.is_empty() {
                 flush_acks(engine, &mut transport.conn, &mut transport.framing, clock)?;
                 return Ok(results
                     .into_iter()
@@ -758,7 +851,7 @@ pub fn invoke_batch_until_results_streaming<P: mono_proto_engine::RetryPolicy>(
                 wait_for_keepalive = false;
                 packet
             }
-            Err(err) if wait_for_keepalive => return Err(err),
+            Err(err) if wait_for_keepalive => return Err(err.into()),
             Err(err)
                 if matches!(&err, MtprotoError::Message(message) if message.starts_with("RPC timeout"))
                     && transport.input.is_empty()
@@ -767,7 +860,7 @@ pub fn invoke_batch_until_results_streaming<P: mono_proto_engine::RetryPolicy>(
             {
                 continue;
             }
-            Err(err) => return Err(err),
+            Err(err) => return Err(err.into()),
         };
         let first_observed_at = packet.first_observed_at;
         let packet = trim_padded_mtproto_packet(&packet.payload);
@@ -805,7 +898,7 @@ pub fn invoke_batch_until_results_streaming<P: mono_proto_engine::RetryPolicy>(
                         Ok(()) => {}
                         Err(mono_proto_engine::Error::UnknownRequest(_)) => {}
                         Err(e) => {
-                            return Err(MtprotoError::Message(e.to_string()));
+                            return Err(MtprotoError::Message(e.to_string()).into());
                         }
                     }
                 }
@@ -837,12 +930,13 @@ pub fn invoke_batch_until_results_streaming<P: mono_proto_engine::RetryPolicy>(
                         recreate_session_after_bad_message(&mut engine.session)?;
                         return Err(MtprotoError::Message(format!(
                             "bad_msg_notification {error_code} recv={received} last_ctor={BAD_MSG_NOTIFICATION:#x}"
-                        )));
+                        )).into());
                     }
                     if matches!(error_code, 19 | 64) {
                         return Err(MtprotoError::Message(format!(
                             "bad_msg_notification {error_code}"
-                        )));
+                        ))
+                        .into());
                     }
                     for outbound in take_salt_resend(engine, bad_msg_id, clock)? {
                         silent.resent(bad_msg_id, outbound.message_id, std::time::Instant::now());

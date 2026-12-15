@@ -20,6 +20,7 @@ pub use inbound::{
     take_new_session_metadata,
 };
 pub use inbound::{gzip_if_smaller, ungzip_if_needed};
+pub(crate) use invoke::invoke_batch_raw_consuming;
 pub use invoke::invoke_raw;
 pub use live::queue_rpc_updates;
 pub use live::{LiveTransport, drop_live_transport, set_update_catch_up, with_live_transport};

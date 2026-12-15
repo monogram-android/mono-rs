@@ -130,9 +130,13 @@ impl Peer {
     }
 
     fn respond(&mut self, request_id: i64, session_id: i64, ordinal: usize) {
+        self.respond_with(request_id, session_id, ordinal, &response());
+    }
+
+    fn respond_with(&mut self, request_id: i64, session_id: i64, ordinal: usize, result: &[u8]) {
         let mut body = RPC_RESULT.to_le_bytes().to_vec();
         body.extend_from_slice(&request_id.to_le_bytes());
-        body.extend_from_slice(&response());
+        body.extend_from_slice(result);
         let sealed = encrypt_message(
             &KEY,
             MessageToEncrypt {
@@ -155,6 +159,155 @@ impl Peer {
         self.socket.write_all(&framed[..2]).unwrap();
         self.socket.write_all(&framed[2..]).unwrap();
     }
+}
+
+fn batch_part(index: i32) -> mono_proto::latest::api::UploadSaveFilePartRequest {
+    mono_proto::latest::api::UploadSaveFilePartRequest {
+        file_id: 42,
+        file_part: index,
+        bytes: vec![index as u8; 4],
+    }
+}
+
+fn receive_batch_part(peer: &mut Peer, session_id: i64, index: i32, initialize: bool) -> i64 {
+    use crate::api_invoke::{wrap_init_connection_without_updates, wrap_without_updates};
+    let expected = if initialize {
+        encode_boxed_bytes(&wrap_init_connection_without_updates(1, batch_part(index))).unwrap()
+    } else {
+        encode_boxed_bytes(&wrap_without_updates(batch_part(index))).unwrap()
+    };
+    loop {
+        let message = peer.receive(session_id);
+        let constructor = u32::from_le_bytes(message.body[..4].try_into().unwrap());
+        if constructor == MSGS_ACK
+            || constructor == mono_proto::transport::GetFutureSaltsRequest::ID
+        {
+            continue;
+        }
+        assert_eq!(message.body, expected);
+        return message.message_id;
+    }
+}
+
+#[test]
+fn consuming_batch_refills_one_slot_and_drains_out_of_order() {
+    use crate::api_invoke::invoke_api_batch_without_updates_consuming;
+    use mono_proto::codec::BoxedDecode;
+    use mono_proto::latest::api::{Bool, BoolTrueConstructor};
+    use std::cell::Cell;
+
+    thread_local! {
+        static DECODES: Cell<usize> = const { Cell::new(0) };
+    }
+    struct CountedBool(Bool);
+    impl BoxedDecode for CountedBool {
+        fn decode_boxed(decoder: &mut Decoder<'_>) -> Result<Self, mono_proto::codec::Error> {
+            DECODES.with(|count| count.set(count.get() + 1));
+            Bool::decode_boxed(decoder).map(Self)
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let mut state = snapshot();
+    let session_id = state.session_id;
+    let peer = std::thread::spawn(move || {
+        let mut peer = Peer::accept(&listener);
+        let first = receive_batch_part(&mut peer, session_id, 0, true);
+        let second = receive_batch_part(&mut peer, session_id, 1, false);
+        let accepted = encode_boxed_bytes(&BoolTrueConstructor {}).unwrap();
+        let rpc_error = encode_boxed_bytes(&RpcErrorConstructor {
+            error_code: 400,
+            error_message: "FILE_PART_INVALID".into(),
+        })
+        .unwrap();
+
+        peer.respond_with(second, session_id, 0, &accepted);
+        for index in 2..18 {
+            let refill = receive_batch_part(&mut peer, session_id, index, false);
+            peer.respond_with(refill, session_id, index as usize - 1, &accepted);
+        }
+        peer.respond_with(first, session_id, 17, &rpc_error);
+        peer.socket.read_to_end(&mut Vec::new()).unwrap();
+    });
+
+    let mut slot = None;
+    let mut completed = Vec::new();
+    with_dc_endpoints_override(2, &[&address], || {
+        with_live_transport(&mut slot, || {
+            invoke_api_batch_without_updates_consuming(
+                &mut state,
+                1,
+                vec![batch_part(0), batch_part(1)],
+                &mut |request, response: Result<CountedBool, _>| {
+                    let index = request.file_part;
+                    assert_eq!(request.bytes, vec![index as u8; 4]);
+                    completed.push(index);
+                    if index == 0 {
+                        assert!(matches!(
+                            response,
+                            Err(MtprotoError::Message(message)) if message == "RPC 400: FILE_PART_INVALID"
+                        ));
+                    } else {
+                        assert!(matches!(response, Ok(CountedBool(Bool::BoolTrue(_)))));
+                    }
+                    Ok((1..17).contains(&index).then(|| batch_part(index + 1)))
+                },
+            )
+        })
+    })
+    .unwrap();
+    assert!(slot.is_some());
+    drop(slot);
+    peer.join().unwrap();
+    assert_eq!(completed, (1..18).chain([0]).collect::<Vec<_>>());
+    assert_eq!(DECODES.with(Cell::get), 17);
+}
+
+#[test]
+fn consuming_batch_callback_error_closes_socket_without_retry() {
+    use crate::api_invoke::invoke_api_batch_without_updates_consuming;
+    use mono_proto::latest::api::{Bool, BoolTrueConstructor};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let server = listener.try_clone().unwrap();
+    let mut state = snapshot();
+    let session_id = state.session_id;
+    let peer = std::thread::spawn(move || {
+        let mut peer = Peer::accept(&server);
+        let first = receive_batch_part(&mut peer, session_id, 0, true);
+        let _pending = receive_batch_part(&mut peer, session_id, 1, false);
+        let accepted = encode_boxed_bytes(&BoolTrueConstructor {}).unwrap();
+        peer.respond_with(first, session_id, 0, &accepted);
+        peer.socket.read_to_end(&mut Vec::new()).unwrap();
+    });
+
+    let mut slot = None;
+    let mut callbacks = 0;
+    let result = with_dc_endpoints_override(2, &[&address, &address], || {
+        with_live_transport(&mut slot, || {
+            invoke_api_batch_without_updates_consuming(
+                &mut state,
+                1,
+                vec![batch_part(0), batch_part(1)],
+                &mut |request, response: Result<Bool, _>| {
+                    assert_eq!(request.file_part, 0);
+                    assert!(response.is_ok());
+                    callbacks += 1;
+                    Err(MtprotoError::Message("connection reset by consumer".into()))
+                },
+            )
+        })
+    });
+    assert!(
+        matches!(result, Err(MtprotoError::Message(message)) if message == "connection reset by consumer")
+    );
+    assert_eq!(callbacks, 1);
+    assert!(slot.is_none());
+    peer.join().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    assert!(matches!(listener.accept(), Err(err) if err.kind() == std::io::ErrorKind::WouldBlock));
 }
 
 #[test]

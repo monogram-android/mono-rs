@@ -214,6 +214,70 @@ where
     })
 }
 
+/// Consume each response with its original request, refilling at most one request per completion.
+/// Returning no refill drains the remaining requests. A callback error closes the connection
+/// and aborts the batch.
+pub fn invoke_api_batch_without_updates_consuming<Req, Res>(
+    snapshot: &mut Snapshot,
+    api_id: i32,
+    requests: Vec<Req>,
+    on_chunk: &mut dyn FnMut(Req, Result<Res, MtprotoError>) -> Result<Option<Req>, MtprotoError>,
+) -> Result<(), MtprotoError>
+where
+    Req: TlEncode + Boxed + Clone,
+    Res: BoxedDecode,
+{
+    if requests.is_empty() {
+        return Ok(());
+    }
+    let replay_safe = replay_safe_method(Req::CONSTRUCTOR_ID);
+    let _span = crate::perf::span("rpc:pipeline");
+    let requests = RefCell::new(requests.into_iter().map(Some).collect::<Vec<_>>());
+    rpc::invoke_batch_raw_consuming(
+        snapshot,
+        replay_safe,
+        |new_connection| {
+            let mut requests = requests.borrow_mut();
+            requests.retain(Option::is_some);
+            requests
+                .iter()
+                .flatten()
+                .enumerate()
+                .map(|(index, request)| {
+                    encode_batch_request(api_id, request.clone(), new_connection && index == 0)
+                })
+                .collect()
+        },
+        &mut |index, response| {
+            let request = requests.borrow_mut()[index]
+                .take()
+                .expect("active batch request");
+            let response = match response {
+                Ok(bytes) => decode_response::<Res>(&bytes),
+                Err(err) => Err(err),
+            };
+            let Some(refill) = on_chunk(request, response)? else {
+                return Ok(None);
+            };
+            let body = encode_batch_request(api_id, refill.clone(), false)?;
+            requests.borrow_mut()[index] = Some(refill);
+            Ok(Some(body))
+        },
+    )
+}
+
+fn encode_batch_request<Req: TlEncode + Boxed>(
+    api_id: i32,
+    request: Req,
+    init_connection: bool,
+) -> Result<Vec<u8>, MtprotoError> {
+    if init_connection {
+        rpc::encode_boxed_bytes(&wrap_init_connection_without_updates(api_id, request))
+    } else {
+        rpc::encode_boxed_bytes(&wrap_without_updates(request))
+    }
+}
+
 fn run_streaming_batch<Req, Res>(
     api_id: i32,
     requests: Vec<Req>,
@@ -240,15 +304,12 @@ where
             let mut bodies = Vec::new();
             for (index, request) in requests.iter().enumerate() {
                 let Some(request) = request else { continue };
-                let encoded = if new_connection && bodies.is_empty() {
-                    rpc::encode_boxed_bytes(&wrap_init_connection_without_updates(
-                        api_id,
-                        request.clone(),
-                    ))?
-                } else {
-                    rpc::encode_boxed_bytes(&wrap_without_updates(request.clone()))?
-                };
-                bodies.push(encoded);
+                let init_connection = new_connection && bodies.is_empty();
+                bodies.push(encode_batch_request(
+                    api_id,
+                    request.clone(),
+                    init_connection,
+                )?);
                 indices.push(index);
             }
             Ok(bodies)
@@ -268,7 +329,7 @@ where
                 return None;
             }
             let refill = on_chunk(logical_index, decode())?;
-            match rpc::encode_boxed_bytes(&wrap_without_updates(refill.clone())) {
+            match encode_batch_request(api_id, refill.clone(), false) {
                 Ok(body) => {
                     indices.push(requests.len());
                     requests.push(Some(refill));

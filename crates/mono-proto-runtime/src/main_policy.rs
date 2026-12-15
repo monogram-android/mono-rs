@@ -4,9 +4,14 @@ use crate::collections::{HashMap, HashMapExt};
 
 pub const ACK_DELAY: Duration = Duration::from_secs(10);
 
+struct StatusProbe {
+    count: usize,
+    requests: Vec<(usize, i64)>,
+}
+
 pub struct SilentRequests {
     sent: HashMap<i64, (Instant, bool)>,
-    probes: HashMap<i64, Vec<i64>>,
+    probes: HashMap<i64, StatusProbe>,
     wire_ids: HashMap<i64, i64>,
     delay: Duration,
 }
@@ -66,18 +71,35 @@ impl SilentRequests {
                 *done = true;
             }
         }
-        self.probes.insert(probe, ids);
+        self.probes.insert(
+            probe,
+            StatusProbe {
+                count: ids.len(),
+                requests: ids.into_iter().enumerate().collect(),
+            },
+        );
+    }
+
+    pub(super) fn prune_completed_probes(&mut self) {
+        self.probes.retain(|_, probe| {
+            let previous = probe.requests.len();
+            probe.requests.retain(|(_, id)| self.sent.contains_key(id));
+            if probe.requests.len() < previous {
+                probe.requests.shrink_to_fit();
+            }
+            !probe.requests.is_empty()
+        });
     }
 
     pub fn status(&mut self, probe: i64, info: &[u8]) -> Result<(), &'static str> {
-        let Some(ids) = self.probes.remove(&probe) else {
+        let Some(probe) = self.probes.remove(&probe) else {
             return Ok(());
         };
-        if ids.len() != info.len() {
+        if probe.count != info.len() {
             return Err("invalid MTProto probe status count");
         }
-        for (&id, &state) in ids.iter().zip(info) {
-            if self.sent.contains_key(&id) && matches!(state & 7, 2 | 3) {
+        for (index, id) in probe.requests {
+            if self.sent.contains_key(&id) && matches!(info[index] & 7, 2 | 3) {
                 return Err("RPC timeout: status probe confirms request not received");
             }
         }

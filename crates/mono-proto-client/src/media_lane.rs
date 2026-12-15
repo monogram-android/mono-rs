@@ -485,6 +485,10 @@ fn should_open_second_media_lane(
 }
 
 const CDN_CHUNK: i32 = media::FAST_CHUNK;
+const CDN_PARTS: usize = 4;
+
+type CdnPartResult = Result<Result<Vec<u8>, Vec<u8>>, MtprotoError>;
+type CdnPartConsumer<'a> = dyn FnMut(i64, CdnPartResult) -> Result<Option<i64>, MtprotoError> + 'a;
 
 fn follow_cdn_redirect(
     handle: u64,
@@ -542,45 +546,23 @@ fn follow_cdn_redirect(
     let staged = media::StagedDownload::new(dest)?;
     mono_proto_runtime::rpc::with_live_transport(&mut slot, || {
         mono_proto_runtime::rpc::with_rpc_timeout_secs(45, || {
-            let mut pending = std::collections::VecDeque::new();
-            let mut previous_offset = None;
             receive_cdn_parts(
                 job,
                 dest,
                 &staged,
-                |offset| {
-                    let retry = previous_offset.replace(offset) == Some(offset);
-                    if !retry && pending.is_empty() {
-                        let requests = (0..4)
-                            .map(|part| offset + part * i64::from(CDN_CHUNK))
-                            .take_while(|&at| {
-                                at == offset
-                                    || mono_proto_media::download::check_download_byte_limit(at)
-                                        .is_ok()
-                            })
-                            .map(|at| {
-                                media::get_cdn_file_request(job.file_token.clone(), at, CDN_CHUNK)
-                            })
-                            .collect();
-                        let results = api_invoke::invoke_api_batch_without_updates::<
-                            _,
-                            UploadCdnFile,
-                        >(&mut snap, api_id, requests)?;
-                        pending.extend(results);
-                    }
-                    if !retry {
-                        let Some(result) = pending.pop_front() else {
-                            return Err(MtprotoError::Message("missing CDN batch result".into()));
-                        };
-                        return media::cdn_file_bytes(result?);
-                    }
-                    // Reupload retries the current offset, not the rest of the window.
-                    let response: UploadCdnFile = api_invoke::invoke_api_without_updates(
+                |offsets, consume| {
+                    let request = |offset| {
+                        media::get_cdn_file_request(job.file_token.clone(), offset, CDN_CHUNK)
+                    };
+                    api_invoke::invoke_api_batch_without_updates_consuming::<_, UploadCdnFile>(
                         &mut snap,
                         api_id,
-                        media::get_cdn_file_request(job.file_token.clone(), offset, CDN_CHUNK),
-                    )?;
-                    media::cdn_file_bytes(response)
+                        offsets.into_iter().map(request).collect(),
+                        &mut |completed, result| {
+                            consume(completed.offset, result.and_then(media::cdn_file_bytes))
+                                .map(|next| next.map(request))
+                        },
+                    )
                 },
                 |request_token| {
                     with_client_mut(handle, |state| {
@@ -619,61 +601,142 @@ fn receive_cdn_parts(
     job: &media::CdnRedirect,
     dest: &Path,
     staged: &media::StagedDownload,
-    mut fetch: impl FnMut(i64) -> Result<Result<Vec<u8>, Vec<u8>>, MtprotoError>,
+    mut fetch: impl FnMut(Vec<i64>, &mut CdnPartConsumer<'_>) -> Result<(), MtprotoError>,
     mut reupload: impl FnMut(Vec<u8>) -> Result<(), MtprotoError>,
 ) -> Result<(), MtprotoError> {
-    use std::io::{Seek, SeekFrom, Write};
+    use std::collections::BTreeSet;
+    use std::io::Write;
     let mut out =
         std::fs::File::create(staged.path()).map_err(|e| MtprotoError::Message(e.to_string()))?;
-    let mut offset = job.offset;
+    let path = dest.to_string_lossy();
+    let mut start = job.offset;
+    let mut reported = start;
+    let mut reuploads = 0;
+    let chunk = i64::from(CDN_CHUNK);
     loop {
-        if media::download_cancelled(dest) || mono_proto_runtime::request_control::check().is_err()
-        {
-            return Err(MtprotoError::Message("cancelled".into()));
-        }
-        let mut reuploads = 0;
-        let mut part = loop {
-            if media::download_cancelled(dest)
-                || mono_proto_runtime::request_control::check().is_err()
-            {
-                return Err(MtprotoError::Message("cancelled".into()));
+        check_cdn_cancelled(dest)?;
+        mono_proto_media::download::check_download_byte_limit(start)?;
+        let mut next = start;
+        let mut pending = BTreeSet::new();
+        let offsets = (0..CDN_PARTS)
+            .map_while(|_| {
+                mono_proto_media::download::check_download_byte_limit(next).ok()?;
+                let offset = next;
+                next = next.checked_add(chunk)?;
+                pending.insert(offset);
+                Some(offset)
+            })
+            .collect();
+        let mut boundary: Option<(i64, Result<CdnBoundary, MtprotoError>)> = None;
+        fetch(offsets, &mut |offset, result| {
+            check_cdn_cancelled(dest)?;
+            if !pending.remove(&offset) {
+                return Err(MtprotoError::Message("unexpected CDN part offset".into()));
             }
-            match fetch(offset)? {
-                Ok(bytes) => break bytes,
-                Err(token) => {
-                    if reuploads >= 3 {
-                        return Err(MtprotoError::Message("CDN reupload limit exceeded".into()));
-                    }
-                    reuploads += 1;
-                    reupload(token)?;
+            // A later offset can fail or need reupload past an EOF that is still in flight.
+            if boundary.as_ref().is_some_and(|(first, _)| offset > *first) {
+                return Ok(None);
+            }
+            match result.and_then(|part| stage_cdn_part(job, dest, &mut out, offset, part)) {
+                Ok(None) => {}
+                Ok(Some(stop)) => boundary = Some((offset, Ok(stop))),
+                Err(error) => boundary = Some((offset, Err(error))),
+            }
+            let mut contiguous = pending.first().copied().unwrap_or(next);
+            if let Some((offset, result)) = &boundary {
+                if contiguous >= *offset
+                    && let Err(error) = result
+                {
+                    return Err(error.clone());
                 }
+                contiguous = contiguous.min(*offset);
             }
-        };
-        if media::download_cancelled(dest) || mono_proto_runtime::request_control::check().is_err()
-        {
-            return Err(MtprotoError::Message("cancelled".into()));
+            if contiguous > reported {
+                reported = contiguous;
+                media::notify_progress(&path, reported, 0);
+            }
+            if boundary.is_some()
+                || mono_proto_media::download::check_download_byte_limit(next).is_err()
+            {
+                return Ok(None);
+            }
+            let refill = next;
+            next = next
+                .checked_add(chunk)
+                .ok_or_else(|| MtprotoError::Message("CDN offset overflow".into()))?;
+            pending.insert(refill);
+            Ok(Some(refill))
+        })?;
+        check_cdn_cancelled(dest)?;
+        if !pending.is_empty() {
+            return Err(MtprotoError::Message("missing CDN batch result".into()));
         }
-        media::decrypt_cdn_part(&job.encryption_key, &job.encryption_iv, offset, &mut part)?;
-        if part.len() > CDN_CHUNK as usize
-            || !media::verify_cdn_part(&job.file_hashes, offset, &part)
-        {
-            return Err(MtprotoError::Message("CDN hash verification failed".into()));
+        let (offset, stop) =
+            boundary.ok_or_else(|| MtprotoError::Message("missing CDN end of file".into()))?;
+        match stop? {
+            CdnBoundary::End(end) => {
+                out.set_len(end as u64)
+                    .map_err(|e| MtprotoError::Message(e.to_string()))?;
+                return out
+                    .flush()
+                    .map_err(|e| MtprotoError::Message(e.to_string()));
+            }
+            CdnBoundary::Reupload(token) => {
+                if start != offset {
+                    reuploads = 0;
+                }
+                if reuploads >= 3 {
+                    return Err(MtprotoError::Message("CDN reupload limit exceeded".into()));
+                }
+                // Discard staged bytes beyond the gap before retrying on the now idle CDN lane.
+                out.set_len(offset as u64)
+                    .map_err(|e| MtprotoError::Message(e.to_string()))?;
+                reupload(token)?;
+                start = offset;
+                reuploads += 1;
+            }
         }
-        mono_proto_media::download::check_download_byte_limit(
-            offset.saturating_add(part.len() as i64),
-        )?;
-        out.seek(SeekFrom::Start(offset as u64))
-            .map_err(|e| MtprotoError::Message(e.to_string()))?;
-        out.write_all(&part)
-            .map_err(|e| MtprotoError::Message(e.to_string()))?;
-        if part.len() < CDN_CHUNK as usize {
-            break;
-        }
-        offset += part.len() as i64;
-        media::notify_progress(&dest.display().to_string(), offset, 0);
     }
-    out.flush()
-        .map_err(|e| MtprotoError::Message(e.to_string()))
+}
+
+enum CdnBoundary {
+    End(i64),
+    Reupload(Vec<u8>),
+}
+
+fn check_cdn_cancelled(dest: &Path) -> Result<(), MtprotoError> {
+    if media::download_cancelled(dest) || mono_proto_runtime::request_control::check().is_err() {
+        return Err(MtprotoError::Message("cancelled".into()));
+    }
+    Ok(())
+}
+
+fn stage_cdn_part(
+    job: &media::CdnRedirect,
+    dest: &Path,
+    out: &mut std::fs::File,
+    offset: i64,
+    part: Result<Vec<u8>, Vec<u8>>,
+) -> Result<Option<CdnBoundary>, MtprotoError> {
+    use std::io::{Seek, SeekFrom, Write};
+    let mut part = match part {
+        Ok(part) => part,
+        Err(token) => return Ok(Some(CdnBoundary::Reupload(token))),
+    };
+    media::decrypt_cdn_part(&job.encryption_key, &job.encryption_iv, offset, &mut part)?;
+    if part.len() > CDN_CHUNK as usize || !media::verify_cdn_part(&job.file_hashes, offset, &part) {
+        return Err(MtprotoError::Message("CDN hash verification failed".into()));
+    }
+    let end = offset
+        .checked_add(part.len() as i64)
+        .ok_or_else(|| MtprotoError::Message("CDN offset overflow".into()))?;
+    mono_proto_media::download::check_download_byte_limit(end)?;
+    check_cdn_cancelled(dest)?;
+    out.seek(SeekFrom::Start(offset as u64))
+        .map_err(|e| MtprotoError::Message(e.to_string()))?;
+    out.write_all(&part)
+        .map_err(|e| MtprotoError::Message(e.to_string()))?;
+    Ok((part.len() < CDN_CHUNK as usize).then_some(CdnBoundary::End(end)))
 }
 
 #[cfg(test)]

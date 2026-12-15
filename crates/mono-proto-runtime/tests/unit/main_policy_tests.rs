@@ -32,6 +32,24 @@ fn completed_requests_are_excluded_and_status_lengths_must_match() {
 }
 
 #[test]
+fn pruning_completed_probes_preserves_the_positions_of_active_requests() {
+    let now = Instant::now();
+    let mut requests = SilentRequests::new(false);
+    requests.observe(&[12, 16, 20], now);
+    requests.probed(24, vec![12, 16]);
+    requests.probed(28, vec![20]);
+
+    requests.observe(&[16], now);
+    requests.prune_completed_probes();
+
+    assert!(requests.status(28, &[]).is_ok());
+    assert_eq!(
+        requests.status(24, &[4, 2]),
+        Err("RPC timeout: status probe confirms request not received")
+    );
+}
+
+#[test]
 fn probe_is_a_non_content_service_message_with_the_original_request_ids() {
     use mono_proto::codec::{Decoder, Limits, TlDecode};
     use mono_proto::transport::{MsgsStateReqConstructor, Vector};

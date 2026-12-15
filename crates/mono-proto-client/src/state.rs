@@ -55,6 +55,7 @@ pub struct ClientData {
     pub lazy_channel_recovery: HashSet<i64>,
     pub lazy_retry_at: Option<(Instant, Duration)>,
     pub(crate) recovery_ages: crate::updates::RecoveryAges,
+    pub(crate) global_gap_trace: crate::updates::GlobalGapTrace,
     pub(crate) channel_admission: crate::updates::ChannelAdmissionAge,
     pub(crate) channel_reservation_age: crate::updates::ChannelReservationAge,
     pub(crate) lazy_reservation_age: crate::updates::ChannelReservationAge,

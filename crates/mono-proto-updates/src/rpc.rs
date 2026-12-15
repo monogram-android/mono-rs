@@ -25,8 +25,27 @@ use crate::peers::{
 use crate::presence::{action_kind, user_status_parts};
 use crate::{MtprotoError, UpdateEventDto, UpdatesStateDto};
 
-fn push_gap() -> MtprotoError {
-    MtprotoError::Message("updates gap".into())
+/// The global counter and predecessor required to apply a blocked packet.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum GlobalCursorGap {
+    Pts(i32),
+    Qts(i32),
+    Seq(i32),
+}
+
+enum PushCheckError {
+    CursorGap(GlobalCursorGap),
+    RecoveryRequired,
+    Invalid,
+}
+
+impl From<PushCheckError> for MtprotoError {
+    fn from(error: PushCheckError) -> Self {
+        Self::Message(match error {
+            PushCheckError::CursorGap(_) | PushCheckError::RecoveryRequired => "updates gap".into(),
+            PushCheckError::Invalid => "invalid updates constructor; reconnect required".into(),
+        })
+    }
 }
 
 /// Message-box continuity is independent of the outer Updates sequence.
@@ -36,12 +55,24 @@ pub fn advance_push_counter(
     remote: i32,
     count: i32,
 ) -> Result<bool, MtprotoError> {
+    check_push_counter(local, remote, count, |_| PushCheckError::RecoveryRequired)
+        .map_err(Into::into)
+}
+
+fn check_push_counter(
+    local: &mut i32,
+    remote: i32,
+    count: i32,
+    gap: impl FnOnce(i32) -> PushCheckError,
+) -> Result<bool, PushCheckError> {
     if *local < 0 || remote < 0 || count < 0 {
-        return Err(push_gap());
+        return Err(PushCheckError::RecoveryRequired);
     }
-    let expected = local.checked_add(count).ok_or_else(push_gap)?;
+    let expected = local
+        .checked_add(count)
+        .ok_or(PushCheckError::RecoveryRequired)?;
     if expected < remote {
-        return Err(push_gap());
+        return Err(gap(remote - count));
     }
     if expected > remote {
         return Ok(false);
@@ -50,15 +81,15 @@ pub fn advance_push_counter(
     Ok(true)
 }
 
-fn push_channel(message: &Message) -> Result<i64, MtprotoError> {
+fn push_channel(message: &Message) -> Result<i64, PushCheckError> {
     let peer = match message {
         Message::Message(m) => &m.peer_id,
         Message::MessageService(m) => &m.peer_id,
-        _ => return Err(push_gap()),
+        _ => return Err(PushCheckError::RecoveryRequired),
     };
     match peer.as_ref() {
         Peer::PeerChannel(p) => Ok(chat_id_for_channel(p.channel_id)),
-        _ => Err(push_gap()),
+        _ => Err(PushCheckError::RecoveryRequired),
     }
 }
 
@@ -69,6 +100,23 @@ pub fn advance_push_update(
     apply_unsequenced: bool,
     pending_channels: &mut Vec<i64>,
 ) -> Result<bool, MtprotoError> {
+    check_push_update(
+        update,
+        cursor,
+        channels,
+        apply_unsequenced,
+        pending_channels,
+    )
+    .map_err(Into::into)
+}
+
+fn check_push_update(
+    update: &Update,
+    cursor: &mut UpdatesStateDto,
+    channels: &mut HashMap<i64, i32>,
+    apply_unsequenced: bool,
+    pending_channels: &mut Vec<i64>,
+) -> Result<bool, PushCheckError> {
     let common = match update {
         Update::UpdateNewMessage(u) => Some((u.pts, u.pts_count)),
         Update::UpdateEditMessage(u) => Some((u.pts, u.pts_count)),
@@ -82,7 +130,9 @@ pub fn advance_push_update(
         _ => None,
     };
     if let Some((pts, count)) = common {
-        return advance_push_counter(&mut cursor.pts, pts, count);
+        return check_push_counter(&mut cursor.pts, pts, count, |missing| {
+            PushCheckError::CursorGap(GlobalCursorGap::Pts(missing))
+        });
     }
     let channel = match update {
         Update::UpdateNewChannelMessage(u) => Some((push_channel(&u.message)?, u.pts, u.pts_count)),
@@ -104,8 +154,10 @@ pub fn advance_push_update(
     if let Some((id, pts, count)) = channel {
         let result = channels
             .get_mut(&id)
-            .ok_or_else(push_gap)
-            .and_then(|local| advance_push_counter(local, pts, count));
+            .ok_or(PushCheckError::RecoveryRequired)
+            .and_then(|local| {
+                check_push_counter(local, pts, count, |_| PushCheckError::RecoveryRequired)
+            });
         if result.is_err() && !pending_channels.contains(&id) {
             pending_channels.push(id);
         }
@@ -133,12 +185,14 @@ pub fn advance_push_update(
         _ => None,
     };
     if let Some(qts) = qts {
-        return advance_push_counter(&mut cursor.qts, qts, 1);
+        return check_push_counter(&mut cursor.qts, qts, 1, |missing| {
+            PushCheckError::CursorGap(GlobalCursorGap::Qts(missing))
+        });
     }
     // Keep this explicit: a new TL variant may add sequence metadata, and must
     // reach authoritative difference recovery until its contract is reviewed.
     match update {
-        Update::UpdatePtsChanged(_) => Err(push_gap()),
+        Update::UpdatePtsChanged(_) => Err(PushCheckError::RecoveryRequired),
         Update::UpdateChannelTooLong(_)
         | Update::UpdateMessageId(_)
         | Update::UpdateReadChannelDiscussionOutbox(_)
@@ -185,7 +239,7 @@ pub fn advance_push_update(
         | Update::UpdateUserEmojiStatus(_)
         | Update::UpdateUserStatus(_)
         | Update::UpdateReadChannelOutbox(_) => Ok(apply_unsequenced),
-        _ => Err(push_gap()),
+        _ => Err(PushCheckError::RecoveryRequired),
     }
 }
 
@@ -199,10 +253,47 @@ pub fn apply_push(
     channel_pts: &mut HashMap<i64, i32>,
     pending_channels: &mut Vec<i64>,
 ) -> Result<Vec<UpdateEventDto>, MtprotoError> {
+    apply_push_observing_gap(
+        bytes,
+        peers,
+        media,
+        cursor,
+        channel_pts,
+        pending_channels,
+        |_| {},
+    )
+}
+
+/// Runs the observer only for a numeric discontinuity in the global cursor.
+pub fn apply_push_observing_gap(
+    bytes: &[u8],
+    peers: &mut HashMap<i64, CachedPeer>,
+    media: &mut MediaIndex,
+    cursor: &mut UpdatesStateDto,
+    channel_pts: &mut HashMap<i64, i32>,
+    pending_channels: &mut Vec<i64>,
+    observe_gap: impl FnOnce(GlobalCursorGap),
+) -> Result<Vec<UpdateEventDto>, MtprotoError> {
+    check_push(bytes, peers, media, cursor, channel_pts, pending_channels).map_err(|error| {
+        if let PushCheckError::CursorGap(gap) = error {
+            observe_gap(gap);
+        }
+        error.into()
+    })
+}
+
+fn check_push(
+    bytes: &[u8],
+    peers: &mut HashMap<i64, CachedPeer>,
+    media: &mut MediaIndex,
+    cursor: &mut UpdatesStateDto,
+    channel_pts: &mut HashMap<i64, i32>,
+    pending_channels: &mut Vec<i64>,
+) -> Result<Vec<UpdateEventDto>, PushCheckError> {
     use mono_proto::codec::{BoxedDecode, Decoder, Limits};
     use mono_proto::latest::api::Updates;
     if bytes.len() > 8 * 1024 * 1024 {
-        return Err(push_gap());
+        return Err(PushCheckError::RecoveryRequired);
     }
     let limits = Limits {
         max_bytes: 8 * 1024 * 1024,
@@ -210,11 +301,9 @@ pub fn apply_push(
         max_depth: 32,
         max_total_bytes: 8 * 1024 * 1024,
     };
-    let mut decoder = Decoder::new(bytes, limits).map_err(|_| push_gap())?;
-    let invalid =
-        || MtprotoError::Message("invalid updates constructor; reconnect required".into());
-    let decoded = Updates::decode_boxed(&mut decoder).map_err(|_| invalid())?;
-    decoder.finish().map_err(|_| invalid())?;
+    let mut decoder = Decoder::new(bytes, limits).map_err(|_| PushCheckError::RecoveryRequired)?;
+    let decoded = Updates::decode_boxed(&mut decoder).map_err(|_| PushCheckError::Invalid)?;
+    decoder.finish().map_err(|_| PushCheckError::Invalid)?;
     let (updates, users, chats, date, start, end) = match &decoded {
         Updates::Updates(u) => (
             vector_boxed_items(&u.updates).collect::<Vec<_>>(),
@@ -233,29 +322,38 @@ pub fn apply_push(
             u.seq,
         ),
         Updates::UpdateShort(u) => (vec![u.update.as_ref()], None, None, u.date, 0, 0),
-        _ => return Err(push_gap()),
+        _ => return Err(PushCheckError::RecoveryRequired),
     };
     if start < 0 || end < start || date < 0 || updates.len() > 4096 {
-        return Err(push_gap());
+        return Err(PushCheckError::RecoveryRequired);
     }
     let mut next = cursor.clone();
     let mut next_channels = channel_pts.clone();
     let apply_unsequenced = if start == 0 {
         if end != 0 {
-            return Err(push_gap());
+            return Err(PushCheckError::RecoveryRequired);
         }
         true
-    } else if cursor.seq.checked_add(1).ok_or_else(push_gap)? == start {
+    } else if cursor
+        .seq
+        .checked_add(1)
+        .ok_or(PushCheckError::RecoveryRequired)?
+        == start
+    {
         next.seq = end;
         true
     } else if cursor.seq >= start {
         false
     } else {
-        return Err(push_gap());
+        return Err(if cursor.seq >= 0 {
+            PushCheckError::CursorGap(GlobalCursorGap::Seq(start - 1))
+        } else {
+            PushCheckError::RecoveryRequired
+        });
     };
     let mut accepted = Vec::with_capacity(updates.len());
     for update in updates {
-        if advance_push_update(
+        if check_push_update(
             update,
             &mut next,
             &mut next_channels,

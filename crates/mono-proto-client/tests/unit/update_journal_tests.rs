@@ -8,6 +8,25 @@ use mono_proto_storage::update_journal::*;
 use mono_proto_types::{event_types::UpdateEventDto, updates_state::UpdatesStateDto};
 use std::sync::Arc;
 
+struct PerfRecording {
+    _guard: parking_lot::MutexGuard<'static, ()>,
+}
+
+impl PerfRecording {
+    fn start() -> Self {
+        static RECORDING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        let guard = RECORDING.lock();
+        mono_proto_media::perf::set_enabled(true);
+        Self { _guard: guard }
+    }
+}
+
+impl Drop for PerfRecording {
+    fn drop(&mut self) {
+        mono_proto_media::perf::set_enabled(false);
+    }
+}
+
 #[test]
 fn recovery_age_retains_first_detection_across_rescheduling_and_resets_for_session() {
     let first = std::time::Instant::now();
@@ -114,9 +133,12 @@ fn global_invalidation_resets_seen_at_its_position() {
 
     // Only the first two events came from push. The first is already seen;
     // recovery later admits the same identity, which must not inherit provenance.
-    let evidence = super::filter_update_events(&mut events, &mut seen, |index| {
-        fixture_origin((0..2).contains(&index))
-    });
+    let evidence = super::filter_update_events(
+        &mut events,
+        &mut seen,
+        |index| fixture_origin((0..2).contains(&index)),
+        |_, _| {},
+    );
     assert!(matches!(evidence.as_slice(), [push] if (push.chat_id, push.message_id) == (7, 2)));
 
     assert!(matches!(
@@ -151,7 +173,8 @@ fn channel_invalidation_only_resets_selected_chat() {
     ];
 
     assert!(
-        super::filter_update_events(&mut events, &mut seen, |_| fixture_origin(false)).is_empty()
+        super::filter_update_events(&mut events, &mut seen, |_| fixture_origin(false), |_, _| {})
+            .is_empty()
     );
 
     assert!(matches!(
@@ -183,10 +206,12 @@ fn push_evidence_excludes_outgoing_service_and_invalid_identities() {
         message.media_kind = Some("service".into());
     }
     let range = 0..events.len();
-    let evidence =
-        super::filter_update_events(&mut events, &mut super::HashSet::default(), |index| {
-            fixture_origin(range.contains(&index))
-        });
+    let evidence = super::filter_update_events(
+        &mut events,
+        &mut super::HashSet::default(),
+        |index| fixture_origin(range.contains(&index)),
+        |_, _| {},
+    );
     assert!(matches!(evidence.as_slice(), [push] if (push.chat_id, push.message_id) == (-3, 3)));
     assert_eq!(
         events.len(),
@@ -573,51 +598,62 @@ fn expired_global_gap_recovers_during_live_message_delivery() {
     let _ = std::fs::remove_file(path);
 }
 
+fn park_caught_up_updates(client: &crate::client::Client) -> std::net::TcpListener {
+    use mono_proto_runtime::{rpc, tcp};
+    use std::net::TcpListener;
+    let dc_id = client.data.lock().home_dc;
+    let now = super::Instant::now();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = listener.local_addr().unwrap().to_string();
+    let conn = tcp::connect_obfuscated_timeout_obf(&endpoint, 2, Some(2), None).unwrap();
+    client.main.lock().transport = Some(rpc::LiveTransport {
+        ping_sent: None,
+        updates_caught_up_at: Some(now),
+        updates: Vec::new(),
+        updates_bytes: 0,
+        dc_id,
+        endpoint,
+        conn,
+        framing: Default::default(),
+        input: Default::default(),
+        recv_buf: Vec::new(),
+        last_io: now,
+    });
+    listener
+}
+
+fn seed_expired_global_gap(client: &crate::client::Client) {
+    let mut io = client.main.lock();
+    io.pending_push.append(vec![message_push(12, 108)]);
+    assert!(
+        !io.pending_push
+            .resolve(
+                super::Instant::now() - super::Duration::from_secs(1),
+                |_| Ok::<_, ()>(false)
+            )
+            .unwrap()
+    );
+}
+
 #[test]
 fn live_difference_batches_replay_until_the_scheduled_ack_save() {
-    use mono_proto_runtime::{rpc, tcp};
     use mono_proto_storage::session_store::FileSessionStore;
-    use std::net::TcpListener;
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
+    let _recording = PerfRecording::start();
     let path = temp_session("live-difference-ack-reopen");
     let open_client = || create_client(1, "hash".into(), path.to_string_lossy().into());
     let handle = open_client();
     let client = get_client(handle).unwrap();
-    let dc_id = {
+    {
         let mut data = client.data.lock();
         data.home_auth_key = Some(vec![1; 256]);
         data.user_id = Some(42);
         data.updates = cursor(100);
-        data.home_dc
-    };
-    let now = Instant::now();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let endpoint = listener.local_addr().unwrap().to_string();
-    let conn = tcp::connect_obfuscated_timeout_obf(&endpoint, 2, Some(2), None).unwrap();
-    {
-        let mut io = client.main.lock();
-        io.transport = Some(rpc::LiveTransport {
-            ping_sent: None,
-            updates_caught_up_at: Some(now),
-            updates: Vec::new(),
-            updates_bytes: 0,
-            dc_id,
-            endpoint,
-            conn,
-            framing: Default::default(),
-            input: Default::default(),
-            recv_buf: Vec::new(),
-            last_io: now,
-        });
-        io.pending_push.append(vec![message_push(12, 108)]);
-        assert!(
-            !io.pending_push
-                .resolve(now - Duration::from_secs(1), |_| Ok::<_, ()>(false))
-                .unwrap()
-        );
     }
+    let _listener = park_caught_up_updates(&client);
+    seed_expired_global_gap(&client);
     client
         .policy
         .main_session_allowance
@@ -698,6 +734,16 @@ fn live_difference_batches_replay_until_the_scheduled_ack_save() {
         assert_eq!(message_ids(&saved_batch.events), ids);
     }
     assert_eq!(live_packets.len(), 0);
+    {
+        let data = client.data.lock();
+        let trace = &data.global_gap_trace;
+        let (started, None) = trace.tracked(batches[0].1).unwrap() else {
+            panic!("premature ack")
+        };
+        assert_eq!(trace.tracked(batches[1].1), Some((started, None)));
+        assert_eq!(trace.tracked(batches[2].1), None);
+        assert!(trace.observation.is_none());
+    }
 
     let (generation, acknowledged) = batches[0];
     let previous_epoch = client.data.lock().persisted_epoch;
@@ -715,6 +761,11 @@ fn live_difference_batches_replay_until_the_scheduled_ack_save() {
     assert!(!client.persist_exhausted.load(Ordering::Acquire));
     assert!(!client.persist_queued.load(Ordering::Acquire));
     assert_eq!(client.data.lock().persisted_epoch, ack_epoch);
+    {
+        let data = client.data.lock();
+        assert_eq!(data.global_gap_trace.tracked(acknowledged), None);
+        assert!(data.global_gap_trace.tracked(batches[1].1).is_some());
+    }
 
     // Bypass shutdown's flush so the reopen observes only the scheduled ack save.
     crate::registry::CLIENTS.lock().remove(&handle);
@@ -742,6 +793,247 @@ fn live_difference_batches_replay_until_the_scheduled_ack_save() {
     }
     destroy_client(reopened);
     let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn global_gap_trace_survives_empty_pages_and_failed_saves_without_claiming_live_events() {
+    use super::{Duration, Instant, Ordering};
+    use mono_proto_storage::session_store::FileSessionStore;
+
+    let _recording = PerfRecording::start();
+    let path = temp_session("gap-trace-save");
+    let blocker = path.with_extension("blocked");
+    std::fs::create_dir(&blocker).unwrap();
+    let handle = create_client(1, "hash".into(), path.to_string_lossy().into());
+    let client = get_client(handle).unwrap();
+    {
+        let mut data = client.data.lock();
+        data.home_auth_key = Some(vec![1; 256]);
+        data.user_id = Some(42);
+        data.updates = cursor(100);
+    }
+    let _listener = park_caught_up_updates(&client);
+    client
+        .policy
+        .main_session_allowance
+        .store(1, Ordering::Relaxed);
+    super::start_updates(handle).unwrap();
+
+    let drain = |pushes, pts, events, more| {
+        super::drain_updates_with(
+            handle,
+            super::recovery_now,
+            Instant::now,
+            |_, _| Ok(pushes),
+            |_, _| panic!("unexpected bootstrap"),
+            |_, _, _, _, state, _| {
+                state.pts = pts;
+                Ok((events, more))
+            },
+            |_, _, _, _, _, _| panic!("unexpected channel difference"),
+        )
+    };
+    let periodic = drain(None, 100, vec![new_message(-3, 10)], false).unwrap();
+    assert_eq!(
+        client
+            .data
+            .lock()
+            .global_gap_trace
+            .tracked(periodic.batches[0].batch_id),
+        None
+    );
+
+    seed_expired_global_gap(&client);
+    let mixed = drain(
+        Some(vec![super::UpdatePacket {
+            body: message_push(11, 101),
+            origin: fixture_origin(true),
+        }]),
+        105,
+        vec![new_message(-3, 11)],
+        true,
+    )
+    .unwrap();
+    let [live] = mixed.batches.as_slice() else {
+        panic!("expected only live message")
+    };
+    assert_eq!(live.events.len(), 1);
+    let started = {
+        let data = client.data.lock();
+        assert_eq!(data.global_gap_trace.tracked(live.batch_id), None);
+        data.global_gap_trace.observation.unwrap()
+    };
+    assert!(
+        drain(None, 105, Vec::new(), true)
+            .unwrap()
+            .batches
+            .is_empty()
+    );
+    assert!(client.data.lock().global_gap_trace.observation == Some(started));
+    let (_, started) = started;
+
+    client.data.lock().session_path = blocker.clone();
+    assert!(drain(None, 108, vec![new_message(-3, 12)], false).is_err());
+    let batch_id = {
+        let mut data = client.data.lock();
+        let id = data.journal.batches.back().unwrap().batch_id;
+        assert_eq!(data.global_gap_trace.tracked(id), Some((started, None)));
+        assert!(data.global_gap_trace.observation.is_none());
+        data.session_path = path.clone();
+        id
+    };
+    let replay = pending_update_batches(handle).unwrap();
+    let recovered = replay.last().unwrap();
+    assert_eq!(recovered.batch_id, batch_id);
+    let generation = recovered.account_generation;
+    acknowledge_update_batch(handle, generation + 1, batch_id).unwrap();
+    assert_eq!(
+        client.data.lock().global_gap_trace.tracked(batch_id),
+        Some((started, None))
+    );
+
+    let main = client.main.lock();
+    client.data.lock().session_path = blocker.clone();
+    acknowledge_update_batch(handle, generation, batch_id).unwrap();
+    acknowledge_update_batch(handle, generation, batch_id).unwrap();
+    let ack_epoch = {
+        let mut data = client.data.lock();
+        let epoch = data.persist_epoch;
+        let journal = Arc::clone(&data.journal);
+        data.global_gap_trace
+            .saved(epoch - 1, &journal, Instant::now());
+        assert_eq!(
+            data.global_gap_trace.tracked(batch_id),
+            Some((started, Some(epoch)))
+        );
+        epoch
+    };
+    drop(main);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while client.persist_running.load(Ordering::Acquire) {
+        assert!(Instant::now() < deadline, "failed ack save did not finish");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(client.persist_exhausted.load(Ordering::Acquire));
+    {
+        let mut data = client.data.lock();
+        assert!(data.persisted_epoch < ack_epoch);
+        assert_eq!(
+            data.global_gap_trace.tracked(batch_id),
+            Some((started, Some(ack_epoch)))
+        );
+        data.session_path = path.clone();
+    }
+    flush_persist(&client);
+    assert_eq!(client.data.lock().global_gap_trace.tracked(batch_id), None);
+    let saved = FileSessionStore::new(&path)
+        .load_with_migration(|_| panic!("unexpected migration"))
+        .unwrap()
+        .unwrap();
+    assert!(
+        !saved
+            .journal
+            .batches
+            .iter()
+            .any(|batch| batch.batch_id == batch_id)
+    );
+    destroy_client(handle);
+    std::fs::remove_dir(blocker).unwrap();
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn global_gap_trace_is_bounded_and_resets_for_account_and_recording() {
+    use mono_proto_media::perf;
+    use mono_proto_updates::rpc::GlobalCursorGap;
+    let _recording = PerfRecording::start();
+    let path = temp_session("gap-trace-scope");
+    let handle = create_client(1, "hash".into(), path.to_string_lossy().into());
+    let client = get_client(handle).unwrap();
+    let mut data = client.data.lock();
+    data.user_id = Some(42);
+    let now = super::Instant::now();
+    let scope = data.global_gap_scope();
+    let trace = data.global_gap_trace(scope).unwrap();
+    trace.observe(Some((GlobalCursorGap::Pts(7), now)));
+    for id in 1..=MAX_UNACKED_BATCHES as i64 {
+        assert!(trace.admit(id, now, now));
+        trace.acknowledge(id, 4);
+    }
+    assert!(!trace.admit(MAX_UNACKED_BATCHES as i64 + 1, now, now));
+    assert!(trace.tracked(1).is_some());
+    Arc::make_mut(&mut data.journal).reset_account();
+    assert!(data.global_gap_trace(scope).is_none());
+    let scope = data.global_gap_scope();
+    let trace = data.global_gap_trace(scope).unwrap();
+    assert!(trace.tracked(1).is_none() && trace.observation.is_none());
+    trace.observe(Some((GlobalCursorGap::Pts(7), now)));
+    assert!(trace.admit(1, now, now));
+    perf::set_enabled(false);
+    perf::set_enabled(true);
+    assert!(data.global_gap_trace(scope).is_none());
+    let scope = data.global_gap_scope();
+    let trace = data.global_gap_trace(scope).unwrap();
+    assert!(trace.tracked(1).is_none() && trace.observation.is_none());
+    drop(data);
+    destroy_client(handle);
+}
+
+#[test]
+fn a_filled_global_gap_does_not_start_the_clock_for_a_later_gap() {
+    use mono_proto_updates::rpc::GlobalCursorGap;
+    let _recording = PerfRecording::start();
+    let path = temp_session("replaced-global-gap");
+    let handle = create_client(1, "hash".into(), path.to_string_lossy().into());
+    let client = get_client(handle).unwrap();
+    {
+        let mut data = client.data.lock();
+        data.home_auth_key = Some(vec![1; 256]);
+        data.user_id = Some(42);
+        data.updates = cursor(100);
+    }
+    let _listener = park_caught_up_updates(&client);
+    client
+        .policy
+        .main_session_allowance
+        .store(1, super::Ordering::Relaxed);
+    super::start_updates(handle).unwrap();
+    let now = super::Instant::now();
+    for (at, positions, missing) in [
+        (now, &[103][..], 102),
+        (
+            now + super::Duration::from_millis(20),
+            &[101, 102, 108][..],
+            107,
+        ),
+    ] {
+        super::drain_updates_with(
+            handle,
+            super::recovery_now,
+            || at,
+            |_, _| {
+                Ok(Some(
+                    positions
+                        .iter()
+                        .map(|&pts| super::UpdatePacket {
+                            body: message_push(pts, pts),
+                            origin: fixture_origin(true),
+                        })
+                        .collect(),
+                ))
+            },
+            |_, _| panic!("unexpected bootstrap"),
+            |_, _, _, _, _, _| Ok((Vec::new(), true)),
+            |_, _, _, _, _, _| panic!("unexpected channel difference"),
+        )
+        .unwrap();
+        assert!(
+            client.data.lock().global_gap_trace.observation
+                == Some((GlobalCursorGap::Pts(missing), at))
+        );
+    }
+    destroy_client(handle);
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -2457,7 +2749,7 @@ fn idle_reconnect_recovers_missed_updates_without_duplicates_and_resumes_push_de
         }
     });
 
-    perf::set_enabled(true);
+    let _recording = PerfRecording::start();
     let _ = perf::snapshot_json(true);
 
     // The production drain can yield an empty result while the main lane is busy.
@@ -2625,7 +2917,6 @@ fn idle_reconnect_recovers_missed_updates_without_duplicates_and_resumes_push_de
         assert_eq!(count_of("rpc.reconnect.recovered"), 0);
     });
 
-    perf::set_enabled(false);
     server.join().unwrap();
     destroy_client(handle);
     let _ = std::fs::remove_file(path);

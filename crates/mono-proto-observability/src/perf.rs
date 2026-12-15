@@ -85,6 +85,13 @@ pub fn count(op: &'static str) {
     bump(op);
 }
 
+pub fn count_for_epoch(recording: u64, op: &'static str) {
+    let _ops = OPS.lock();
+    if recording_epoch() == Some(recording) {
+        bump(op);
+    }
+}
+
 fn bump(op: &str) {
     let mut counters = COUNTERS.lock();
     match counters.iter_mut().find(|(name, _)| name == op) {
@@ -107,7 +114,7 @@ pub fn gauge(op: &'static str, value: i64) {
 pub fn record(op: &str, micros: u64) {
     let at_us = epoch().elapsed().as_micros() as u64;
     let mut ops = OPS.lock();
-    record_into(&mut ops, op, micros, at_us);
+    record_into(&mut ops, op, micros, Some(at_us));
 }
 
 pub fn record_for_epoch(recording: u64, op: &str, micros: u64) {
@@ -116,10 +123,17 @@ pub fn record_for_epoch(recording: u64, op: &str, micros: u64) {
         return;
     }
     let at_us = epoch().elapsed().as_micros() as u64;
-    record_into(&mut ops, op, micros, at_us);
+    record_into(&mut ops, op, micros, Some(at_us));
 }
 
-fn record_into(ops: &mut Vec<PerfOp>, op: &str, micros: u64, at_us: u64) {
+pub fn record_aggregate_for_epoch(recording: u64, op: &str, micros: u64) {
+    let mut ops = OPS.lock();
+    if recording_epoch() == Some(recording) {
+        record_into(&mut ops, op, micros, None);
+    }
+}
+
+fn record_into(ops: &mut Vec<PerfOp>, op: &str, micros: u64, at_us: Option<u64>) {
     let entry = match ops.iter_mut().find(|entry| entry.op == op) {
         Some(entry) => entry,
         None => {
@@ -138,10 +152,12 @@ fn record_into(ops: &mut Vec<PerfOp>, op: &str, micros: u64, at_us: u64) {
     if micros > entry.max_us {
         entry.max_us = micros;
     }
-    if entry.samples.len() == MAX_SAMPLES {
-        entry.samples.remove(0);
+    if let Some(at_us) = at_us {
+        if entry.samples.len() == MAX_SAMPLES {
+            entry.samples.remove(0);
+        }
+        entry.samples.push(PerfSample { at_us, us: micros });
     }
-    entry.samples.push(PerfSample { at_us, us: micros });
 }
 
 #[derive(Serialize)]

@@ -20,7 +20,13 @@ fn records_windows_bounded_samples_and_noops_when_disabled() {
     set_enabled(true);
     assert_ne!(recording_epoch(), Some(first_epoch));
     record_for_epoch(first_epoch, "stale", 5);
+    record_aggregate_for_epoch(first_epoch, "stale_aggregate", 5);
+    count_for_epoch(first_epoch, "stale_counter");
     assert!(!snapshot_json(false).contains("stale"));
+    let epoch = recording_epoch().unwrap();
+    record_aggregate_for_epoch(epoch, "aggregate", 10);
+    record_aggregate_for_epoch(epoch, "aggregate", 30);
+    count_for_epoch(epoch, "outcome");
     span("unit").with(|| std::thread::sleep(std::time::Duration::from_millis(1)));
     count("fallback");
     count("fallback");
@@ -30,6 +36,15 @@ fn records_windows_bounded_samples_and_noops_when_disabled() {
     let snapshot = snapshot_json(true);
     let parsed: serde_json::Value = serde_json::from_str(&snapshot).expect("json");
     let ops = parsed["ops"].as_array().expect("ops");
+    assert!(ops.contains(&serde_json::json!({
+        "op": "aggregate", "count": 2, "sum_us": 40, "max_us": 30, "samples": []
+    })));
+    assert!(
+        parsed["counters"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!(["outcome", 1]))
+    );
     let unit = ops
         .iter()
         .find(|entry| entry["op"] == "unit")

@@ -183,6 +183,7 @@ fn build_client(
                 lazy_channel_recovery: HashSet::new(),
                 lazy_retry_at: None,
                 recovery_ages: Default::default(),
+                global_gap_trace: Default::default(),
                 channel_admission: Default::default(),
                 channel_reservation_age: Default::default(),
                 lazy_reservation_age: Default::default(),

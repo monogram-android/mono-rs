@@ -499,6 +499,51 @@ fn apply(bytes: &[u8], cursor: &mut UpdatesStateDto) -> Result<Vec<UpdateEventDt
 }
 
 #[test]
+fn observed_gap_requires_a_numeric_global_discontinuity() {
+    use mono_proto::latest::api::{
+        Bool, BoolFalseConstructor, UpdatePtsChangedConstructor, UpdatesTooLongConstructor,
+    };
+
+    let bot_stopped = Update::UpdateBotStopped(UpdateBotStoppedConstructor {
+        user_id: 42,
+        date: 101,
+        stopped: Box::new(Bool::BoolFalse(BoolFalseConstructor {})),
+        qts: 4,
+    });
+    for (bytes, expected) in [
+        (packet(4, vec![delete(13)]), Some(GlobalCursorGap::Pts(12))),
+        (packet(4, vec![bot_stopped]), Some(GlobalCursorGap::Qts(3))),
+        (packet(6, vec![]), Some(GlobalCursorGap::Seq(5))),
+        (packet(4, vec![delete(-1)]), None),
+        (
+            packet(
+                4,
+                vec![Update::UpdatePtsChanged(UpdatePtsChangedConstructor {})],
+            ),
+            None,
+        ),
+        (
+            encode(Updates::UpdatesTooLong(UpdatesTooLongConstructor {})),
+            None,
+        ),
+        (vec![0; 4], None),
+    ] {
+        let mut observed = None;
+        let result = apply_push_observing_gap(
+            &bytes,
+            &mut HashMap::new(),
+            &mut MediaIndex::default(),
+            &mut cursor(),
+            &mut HashMap::new(),
+            &mut Vec::new(),
+            |gap| observed = Some(gap),
+        );
+        assert!(result.is_err());
+        assert!(observed == expected);
+    }
+}
+
+#[test]
 fn push_continuity_and_duplicate_suppression() {
     let mut state = cursor();
     let receipt = encode(Updates::UpdateShort(UpdateShortConstructor {

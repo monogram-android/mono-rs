@@ -179,7 +179,7 @@ fn persist_updates_data_inner(
     // Copy under the home lane, then release it before the disk write. Chat
     // opens, media, and channel info share that lane and were waiting out the
     // whole save.
-    let (path, session, journal, epoch, generation) = {
+    let (path, session, journal, epoch, generation, gap_scope) = {
         let main_wait = persist_metric!(origin, "main_wait", perf::span);
         let main = client.main.lock();
         drop(main_wait);
@@ -228,11 +228,12 @@ fn persist_updates_data_inner(
         let journal = Arc::clone(&d.journal);
         let path = d.session_path.clone();
         let epoch = d.persist_epoch;
+        let gap_scope = d.global_gap_scope();
         drop(d);
         // Read the clock while the home lane is still held, so `persist`
         // cannot commit this file between the copy and the snapshot.
         let generation = persist_generation(&path).load(Ordering::Acquire);
-        (path, session, journal, epoch, generation)
+        (path, session, journal, epoch, generation, gap_scope)
     };
     let mut session = session;
     {
@@ -281,12 +282,19 @@ fn persist_updates_data_inner(
     saved
         .map_err(|e| MtprotoError::Message(e.to_string()))?
         .map_err(|e| MtprotoError::Message(e.to_string()))?;
+    let saved_at = gap_scope.map(|_| std::time::Instant::now());
     bump_persist_clock(&clock);
     let data_wait = persist_metric!(origin, "finish_data_wait", perf::span);
     let mut d = client.data.lock();
     drop(data_wait);
     if d.home_session_id == session_id && d.persisted_epoch < epoch {
         d.persisted_epoch = epoch;
+    }
+    if let Some(saved_at) = saved_at
+        && let Some(trace) = d.global_gap_trace(gap_scope)
+    {
+        // A concurrent ack may be newer than the snapshot that reached disk.
+        trace.saved(epoch, &session.journal, saved_at);
     }
     Ok(true)
 }

@@ -8,8 +8,10 @@ mod update_journal_tests;
 #[path = "../tests/unit/update_lane_admission_tests.rs"]
 mod update_lane_admission_tests;
 
+mod global_gap_trace;
 #[path = "update_settlement.rs"]
 mod settlement;
+pub(crate) use global_gap_trace::GlobalGapTrace;
 pub use settlement::{
     background_update_settled_age_ms, request_background_update_difference,
     suspend_settled_background_updates,
@@ -295,6 +297,13 @@ struct AppliedDrain {
     lazy_retry_at: Option<(Instant, Duration)>,
     stopped_channel: Option<i64>,
     cursor: Option<UpdatesStateDto>,
+    gap_page: Option<GapPage>,
+}
+
+struct GapPage {
+    events: std::ops::Range<usize>,
+    terminal_at: Option<Instant>,
+    contributes: bool,
 }
 
 struct AdmittedPush {
@@ -701,6 +710,11 @@ pub fn acknowledge_update_batch(
             std::sync::Arc::make_mut(&mut d.journal).acknowledge(account_generation, batch_id);
         if removed {
             d.persist_epoch = d.persist_epoch.saturating_add(1);
+            let epoch = d.persist_epoch;
+            let scope = d.global_gap_scope();
+            if let Some(trace) = d.global_gap_trace(scope) {
+                trace.acknowledge(batch_id, epoch);
+            }
         }
         (removed, d.home_session_id)
     };
@@ -715,6 +729,7 @@ fn filter_update_events(
     events: &mut Vec<UpdateEventDto>,
     seen_messages: &mut HashSet<(i64, i32)>,
     origin_at: impl Fn(usize) -> UpdatePacketOrigin,
+    mut retained: impl FnMut(usize, &UpdateEventDto),
 ) -> Vec<AdmittedPush> {
     let mut admitted_push_messages = Vec::new();
     let mut event_index = 0;
@@ -723,9 +738,10 @@ fn filter_update_events(
         seen_messages.clear();
     }
     events.retain(|event| {
-        let origin = origin_at(event_index);
+        let index = event_index;
+        let origin = origin_at(index);
         event_index += 1;
-        match event {
+        let keep = match event {
             UpdateEventDto::ChannelHistoryLost { chat_id } => {
                 seen_messages.retain(|(peer, _)| peer != chat_id);
                 true
@@ -797,7 +813,11 @@ fn filter_update_events(
                 true
             }
             _ => true,
+        };
+        if keep {
+            retained(index, event);
         }
+        keep
     });
     admitted_push_messages
 }
@@ -1099,6 +1119,7 @@ fn drain_updates_with_lazy(
         session_id,
         due_recovery,
         lazy_pending,
+        gap_scope,
     ) = {
         let mut d = client.data.lock();
         if d.session_dead {
@@ -1120,6 +1141,8 @@ fn drain_updates_with_lazy(
             let owner = (d.user_id, d.home_session_id);
             d.recovery_ages.configure(recording, owner.0, owner.1);
         }
+        let gap_scope = d.global_gap_scope();
+        d.global_gap_trace(gap_scope);
         expire_channel_flood_waits(&mut d);
         (
             d.api_id,
@@ -1150,6 +1173,7 @@ fn drain_updates_with_lazy(
             d.lazy_channel_updates
                 && !d.lazy_channel_recovery.is_empty()
                 && lazy_retry_due(d.lazy_retry_at, monotonic_now()),
+            gap_scope.filter(|_| d.updates.is_some()),
         )
     };
     trace_update_stage("temporary key", || {
@@ -1232,6 +1256,7 @@ fn drain_updates_with_lazy(
         let mut lazy_retry_at;
         let lazy_enabled;
         let lazy_exceptions;
+        let previous_gap;
         {
             let d = client.data.lock();
             if d.session_dead {
@@ -1255,6 +1280,7 @@ fn drain_updates_with_lazy(
             lazy_retry_at = d.lazy_retry_at;
             lazy_enabled = d.lazy_channel_updates;
             lazy_exceptions = d.lazy_sync_exceptions.clone();
+            previous_gap = gap_scope.and(d.global_gap_trace.observation);
         }
         let before_peers = peers.clone();
         let before_media = media.clone();
@@ -1262,6 +1288,7 @@ fn drain_updates_with_lazy(
         let mut pending_channels = Vec::new();
         let mut stopped_channel = None;
         let mut events = Vec::new();
+        let mut gap_page = None;
         let mut sync = DrainSync::default();
         let already_syncing = client.data.lock().is_syncing;
         if !already_syncing
@@ -1276,19 +1303,42 @@ fn drain_updates_with_lazy(
         let mut unsolicited_messages = HashMap::default();
         if !needs_difference && reserved_candidate.is_none() {
             let _span = mono_proto_media::perf::span("updates.apply");
+            let mut first_gap = None;
+            let mut blocked = None;
             let resolve = io
                 .pending_push
-                .resolve_packets(
-                    std::time::Instant::now(),
-                    |push| match updates_rpc::apply_push(
+                .resolve_packets(std::time::Instant::now(), |push| {
+                    match updates_rpc::apply_push_observing_gap(
                         &push.body,
                         &mut peers,
                         &mut media,
                         &mut live,
                         &mut channel_pts,
                         &mut pending_channels,
+                        |gap| {
+                            if gap_scope.is_some() {
+                                if let Some(prior) = previous_gap.filter(|(prior, _)| *prior == gap)
+                                {
+                                    blocked = Some(prior);
+                                } else {
+                                    blocked.get_or_insert_with(|| {
+                                        let first = *first_gap
+                                            .get_or_insert_with(|| (gap, monotonic_now()));
+                                        if first.0 == gap {
+                                            first
+                                        } else {
+                                            (gap, monotonic_now())
+                                        }
+                                    });
+                                }
+                            }
+                        },
                     ) {
                         Ok(applied) => {
+                            // After any progress the buffer revisits all remaining packets.
+                            // Confirm the same missing cursor in the last pass before
+                            // carrying its age into difference or the next drain.
+                            blocked = None;
                             if matches!(
                                 push.origin,
                                 UpdatePacketOrigin::AuthenticatedUnsolicited { .. }
@@ -1314,8 +1364,13 @@ fn drain_updates_with_lazy(
                             Ok(false)
                         }
                         Err(error) => Err(error),
-                    },
-                );
+                    }
+                });
+            if gap_scope.is_some()
+                && let Some(trace) = client.data.lock().global_gap_trace(gap_scope)
+            {
+                trace.observe(resolve.is_ok().then_some(blocked).flatten());
+            }
             match resolve {
                 Ok(recovery_required) => {
                     needs_difference = recovery_required;
@@ -1415,6 +1470,19 @@ fn drain_updates_with_lazy(
             // The difference is authoritative for the cursor. Discard
             // packets retained behind the gap before using the new state.
             io.pending_push = Default::default();
+            if gap_scope.is_some()
+                && client
+                    .data
+                    .lock()
+                    .global_gap_trace(gap_scope)
+                    .is_some_and(|trace| trace.observation.is_some())
+            {
+                gap_page = Some(GapPage {
+                    events: events.len()..events.len() + page.len(),
+                    terminal_at: (!has_more).then(&monotonic_now),
+                    contributes: false,
+                });
+            }
             events.extend(page);
             if recording.is_some() && !has_more {
                 let started = client.data.lock().recovery_ages.global.take();
@@ -1763,13 +1831,24 @@ fn drain_updates_with_lazy(
                 }
             }
         }
-        let admitted_push_messages =
-            filter_update_events(&mut events, &mut seen_messages, |index| {
+        let admitted_push_messages = filter_update_events(
+            &mut events,
+            &mut seen_messages,
+            |index| {
                 unsolicited_messages
                     .get(&index)
                     .copied()
                     .unwrap_or(UpdatePacketOrigin::Unspecified)
-            });
+            },
+            |index, event| {
+                if let Some(page) = &mut gap_page
+                    && page.events.contains(&index)
+                    && is_durable(event)
+                {
+                    page.contributes = true;
+                }
+            },
+        );
         Ok((
             events,
             Some(AppliedDrain {
@@ -1786,6 +1865,7 @@ fn drain_updates_with_lazy(
                 lazy_retry_at,
                 stopped_channel,
                 cursor: Some(live),
+                gap_page,
             }),
         ))
     });
@@ -1836,6 +1916,7 @@ fn drain_updates_with_lazy(
     let persist_needed;
     let mut journal_batch = None;
     let mut journal_generation = 0;
+    let mut traced_admission = None;
     let sync_event;
     let catch_up_completed_at;
     {
@@ -1897,6 +1978,28 @@ fn drain_updates_with_lazy(
             journal_generation = journal.account_generation;
             journal_batch =
                 Some(journal.push(durable_events, next_cursor.clone(), channel_pts_after));
+        }
+        if let (Some(page), Some(scope)) = (applied.gap_page, gap_scope)
+            && let Some(trace) = d.global_gap_trace(Some(scope))
+            && let Some((_, started)) = trace.observation
+        {
+            if let Some(terminal_at) = page.terminal_at {
+                scope.record(
+                    "updates.global_gap.to_terminal_difference",
+                    started,
+                    terminal_at,
+                );
+                trace.observation = None;
+            }
+            if let Some(batch) = journal_batch.as_ref().filter(|_| page.contributes) {
+                if trace.admit(batch.batch_id, started, monotonic_now()) {
+                    traced_admission = Some(scope);
+                }
+            } else if page.events.is_empty() {
+                scope.count("updates.global_gap.empty_page");
+            } else {
+                scope.count("updates.global_gap.page_without_durable_events");
+            }
         }
         persist_needed = journal_batch.is_some()
             || new_session.is_some()
@@ -1964,11 +2067,19 @@ fn drain_updates_with_lazy(
         });
     };
     mono_proto_media::perf::count("updates.persist");
-    mono_proto_media::perf::span("updates.journal.persist").with(|| {
-        trace_update_stage("persist update journal", || {
-            persist_update_journal_sync(&client, session_id)
+    mono_proto_media::perf::span("updates.journal.persist")
+        .with(|| {
+            trace_update_stage("persist update journal", || {
+                persist_update_journal_sync(&client, session_id)
+            })
         })
-    })?;
+        .inspect_err(|_| {
+            if let Some(scope) = traced_admission
+                && client.data.lock().global_gap_scope() == Some(scope)
+            {
+                scope.count("updates.global_gap.admission_save_failed");
+            }
+        })?;
     let (admitted_push_messages, admitted_push_timing) = {
         let mut d = client.data.lock();
         let mut evidence = Vec::new();

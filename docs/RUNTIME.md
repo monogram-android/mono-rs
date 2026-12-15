@@ -149,6 +149,31 @@ short/EOF replies until they arrive, not actual payload size. This is neither a
 socket-buffer/RSS/wire-byte measurement nor proof of remote receipt. Inline-only
 and other transfers with no fully written origin request emit no sample.
 
+### Observed global update-gap timing
+
+With opt-in native performance recording, `updates.global_gap.*` measures from a
+confirmed global pts/qts/seq discontinuity observed in this process, not from
+when Telegram produced it. The terminal-difference sample times the last
+successful difference response if the drain accepts it. The journal-admission,
+ack-removal and retirement-save samples are **per contributing batch**, not
+per recovery: a batch must include at least one retained durable difference
+event. Live-only events in the same drain, empty pages and filtered pages do not
+qualify. Several batches can share the same observation timestamp.
+
+An acknowledgement sample requires actual journal removal, not an idempotent
+ack call. Retirement is measured when a successful epoch-checked client save
+contains that removal; the acknowledgement call itself does not wait for it.
+Legacy snapshot saves without that epoch can precede the measured save. The app
+caller normally acknowledges after Room commit and delivery, which this metric
+does not time separately. Channel gaps, reordered or abandoned gaps, restarts,
+and whole-recovery durable completion are not established by these samples.
+
+Only aggregate count, sum and maximum are exported (no per-event timestamps or
+identifiers); fixed outcome counters describe observation, discarded observation,
+empty/noncontributing pages, tracking capacity and admission-save failure.
+Begin a capture before the gap and allow saves to finish. A snapshot reset does
+not start a new recording epoch and some observations may remain incomplete.
+
 ## Verification
 
 ```sh

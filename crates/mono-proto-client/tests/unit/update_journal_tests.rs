@@ -1181,6 +1181,114 @@ fn aged_global_turn_runs_one_page_under_contention_and_replays() {
 }
 
 #[test]
+#[ignore = "46s synthetic recovery harness; run with -- --ignored --nocapture"]
+fn measure_three_global_recovery_pages_under_continuous_interactive_reads() {
+    use crate::access::InteractiveWaiter;
+    use mono_proto_runtime::scheduler::RequestClass;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    let path = temp_session("three-queued-global-pages");
+    let handle = create_client(1, "hash".into(), path.to_string_lossy().into());
+    let client = get_client(handle).unwrap();
+    client.main.lock().snapshot.auth_key = Some(vec![1; 256]);
+    {
+        let mut data = client.data.lock();
+        data.home_auth_key = Some(vec![1; 256]);
+        data.user_id = Some(42);
+        data.updates = cursor(100);
+    }
+    client.policy.main_session_allowance.store(1, Ordering::Relaxed);
+    super::start_updates(handle).unwrap();
+
+    let started = Instant::now();
+    let stopping = Arc::new(AtomicBool::new(false));
+    let reads = Arc::new(AtomicU64::new(0));
+    let workers = (0..2).map(|_| {
+        let (client, stopping, reads) = (client.clone(), stopping.clone(), reads.clone());
+        std::thread::spawn(move || {
+            let mut samples = vec![];
+            while !stopping.load(Ordering::Acquire) && started.elapsed() < Duration::from_secs(55) {
+                client.interactive_waiters.fetch_add(1, Ordering::AcqRel);
+                let _waiter = InteractiveWaiter(&client.interactive_waiters);
+                let wait_since = Instant::now();
+                let _gate = client.main_gate.acquire(RequestClass::InteractiveRead).unwrap();
+                let granted = Instant::now();
+                samples.push((wait_since, granted));
+                let _io = client.main.lock();
+                reads.fetch_add(1, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            samples
+        })
+    }).collect::<Vec<_>>();
+    while reads.load(Ordering::Relaxed) == 0 && started.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(reads.load(Ordering::Relaxed) > 0);
+
+    let mut pages = vec![];
+    let mut durable_at = vec![];
+    let mut receipts = vec![];
+    while pages.len() < 3 && started.elapsed() < Duration::from_secs(50) {
+        let result = super::drain_updates_with(
+            handle,
+            super::recovery_now,
+            Instant::now,
+            |_, _| panic!("unexpected receive"),
+            |_, _| panic!("unexpected bootstrap"),
+            |_, _, _, _, state, _| {
+                let page = pages.len();
+                assert!(client.active_update_request.lock().protected);
+                assert!(client.interactive_waiters.load(Ordering::Acquire) > 0);
+                assert_eq!(state.pts, 100 + page as i32);
+                let entered = Instant::now();
+                std::thread::sleep(Duration::from_millis([100, 250, 500][page]));
+                pages.push((entered, Instant::now(), reads.load(Ordering::Relaxed)));
+                state.pts += 1;
+                Ok((vec![message_event(40 + page as i32)], page < 2))
+            },
+            |_, _, _, _, _, _| panic!("unexpected channel difference"),
+        ).unwrap();
+        for batch in result.batches {
+            durable_at.push(Instant::now());
+            let persisted = pending_update_batches(handle).unwrap();
+            assert_eq!(persisted.len(), 1);
+            assert_eq!(persisted[0].batch_id, batch.batch_id);
+            receipts.push(batch.cursor_after.as_ref().unwrap().pts);
+            acknowledge_update_batch(handle, batch.account_generation, batch.batch_id).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    flush_persist(&client);
+    let catch_up = started.elapsed();
+    stopping.store(true, Ordering::Release);
+    let samples = workers.into_iter().flat_map(|worker| worker.join().unwrap()).collect::<Vec<_>>();
+    assert_eq!(receipts, [101, 102, 103]);
+    assert!(pages.windows(2).all(|pair| pair[0].2 < pair[1].2));
+    assert!(pending_update_batches(handle).unwrap().is_empty());
+
+    let p95 = |values: &mut Vec<u128>| {
+        values.sort_unstable();
+        values[(values.len() * 95).div_ceil(100) - 1]
+    };
+    let mut waits = samples.iter().map(|(start, end)| end.duration_since(*start).as_micros()).collect::<Vec<_>>();
+    let overall_p95 = p95(&mut waits);
+    eprintln!("PROBE recovery reads={} gate_p95_us={} gate_max_us={} final_durable_ms={} final_ack_flush_ms={}",
+        waits.len(), overall_p95, waits.last().unwrap(), durable_at.last().unwrap().duration_since(started).as_millis(), catch_up.as_millis());
+    for (i, ((from, to, _), committed)) in pages.iter().zip(durable_at).enumerate() {
+        let mut overlap = samples.iter().filter(|(wait_from, wait_to)| *wait_from < *to && *wait_to > *from)
+            .map(|(from, to)| to.duration_since(*from).as_micros()).collect::<Vec<_>>();
+        assert!(!overlap.is_empty());
+        let tail = p95(&mut overlap);
+        eprintln!("PROBE page={} start_ms={} rpc_ms={} durable_ms={} overlap_reads={} overlap_p95_us={} overlap_max_us={}",
+            i + 1, from.duration_since(started).as_millis(), to.duration_since(*from).as_millis(), committed.duration_since(started).as_millis(), overlap.len(), tail, overlap.last().unwrap());
+    }
+    destroy_client(handle);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
 fn aged_lazy_turn_runs_under_contention_and_keeps_durable_gap() {
     use mono_proto_types::peers::{CachedPeer, PeerKind};
     let path = temp_session("reserved-lazy-turn");

@@ -11,7 +11,7 @@ use mono_proto_types::events::{UpdatePacket, UpdatePacketOrigin};
 use crate::MtprotoError;
 use crate::tcp::{self, ObfuscatedTcp};
 
-use super::dc::{rotated_resolved_endpoints, rotated_resolved_same_ip};
+use super::dc::{resolved_endpoints, resolved_same_ip_endpoints};
 use super::inbound::{MAX_UNPACKED_BYTES, encode_boxed_bytes};
 use super::live::LiveTransport;
 use super::supervisor::is_waitable_io;
@@ -258,14 +258,16 @@ pub fn open_transport_skip(
     MtprotoError,
 > {
     let addrs = if snapshot.auth_key.as_ref().map(|k| k.len()) == Some(256) {
-        rotated_resolved_same_ip(snapshot.dc_id, skip)
+        resolved_same_ip_endpoints(snapshot.dc_id)
     } else {
-        rotated_resolved_endpoints(snapshot.dc_id, skip)
+        resolved_endpoints(snapshot.dc_id)
     };
-    let addr = addrs
-        .into_iter()
-        .next()
-        .ok_or_else(|| MtprotoError::Message("no DC endpoints".into()))?;
+    let addrs = crate::connection::route_hints::order_endpoints(snapshot.dc_id, addrs);
+    let len = addrs.len();
+    if len == 0 {
+        return Err(MtprotoError::Message("no DC endpoints".into()));
+    }
+    let addr = addrs[skip % len].clone();
     let secret = crate::dns_endpoints::secret_for(snapshot.dc_id, addr.as_ref());
     let conn = if let Some(secret) = secret {
         tcp::connect_obfuscated_timeout_obf(
@@ -282,7 +284,10 @@ pub fn open_transport_skip(
             None,
         )
     }
-    .map_err(|e| MtprotoError::Message(format!("connection open failed: {e} via {addr}")))?;
+    .map_err(|e| {
+        crate::connection::route_hints::record_failure(snapshot.dc_id, addr.as_ref());
+        MtprotoError::Message(format!("connection open failed: {e} via {addr}"))
+    })?;
     Ok((conn, PaddedIntermediate::default(), addr))
 }
 
@@ -359,6 +364,7 @@ pub fn open_live_addr(
     let mut conn =
         tcp::connect_obfuscated_timeout_obf(addr, timeout_secs, Some(dc_id as i16), secret)
             .map_err(|e| {
+                crate::connection::route_hints::record_failure(dc_id, addr);
                 MtprotoError::Message(format!("connection open failed: {e} via {addr}"))
             })?;
     conn.set_io_timeout(timeout_secs);

@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 pub(crate) mod proxy;
+pub use crate::proxy::tls::https_get;
 pub mod tcp;
 
 use std::io::{Read, Write};
@@ -396,7 +397,7 @@ impl TcpConnection {
                     .is_ok()
             })
             || target_is_ipv6_literal(target);
-        let candidates = resolve_connect_addrs(&address, allow_ipv6, cfg.prefer_ipv6)?;
+        let candidates = resolve_connect_addrs(&address, allow_ipv6, cfg.prefer_ipv6, timeout, check)?;
         check()?;
         let stream = connect_candidates(&candidates, timeout, check)?;
         stream.set_read_timeout(Some(timeout))?;
@@ -525,17 +526,31 @@ pub(crate) fn sort_connect_addrs(
             v4.push(addr);
         }
     }
-    let mut out = Vec::new();
-    if allow_ipv6 {
-        if prefer_ipv6 {
-            out.extend(v6);
-            out.extend(v4);
-        } else {
-            out.extend(v4);
-            out.extend(v6);
+    if !allow_ipv6 {
+        if v4.is_empty() {
+            return Err(ProxyError::Handshake(
+                "no IPv4 address resolved (enable Try IPv6)".into(),
+            ));
         }
+        return Ok(v4);
+    }
+    // Interleave IPv6/IPv4 (RFC 8305 Happy Eyeballs) starting with preferred family.
+    let mut out = Vec::with_capacity(v4.len() + v6.len());
+    let (mut primary, mut secondary) = if prefer_ipv6 {
+        (v6.into_iter(), v4.into_iter())
     } else {
-        out.extend(v4);
+        (v4.into_iter(), v6.into_iter())
+    };
+    loop {
+        match (primary.next(), secondary.next()) {
+            (Some(a), Some(b)) => {
+                out.push(a);
+                out.push(b);
+            }
+            (Some(a), None) => out.push(a),
+            (None, Some(b)) => out.push(b),
+            (None, None) => break,
+        }
     }
     if out.is_empty() {
         return Err(ProxyError::Handshake(
@@ -545,13 +560,98 @@ pub(crate) fn sort_connect_addrs(
     Ok(out)
 }
 
+const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
+const DNS_CACHE_MAX_ENTRIES: usize = 128;
+
+struct DnsCacheEntry {
+    addrs: Vec<std::net::SocketAddr>,
+    expires_at: std::time::Instant,
+}
+
+static DNS_CACHE: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<String, DnsCacheEntry>>,
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+
+fn lookup_dns_cached(address: &str) -> Option<Vec<std::net::SocketAddr>> {
+    let now = std::time::Instant::now();
+    let mut cache = DNS_CACHE.lock();
+    if let Some(entry) = cache.get(address) {
+        if entry.expires_at > now {
+            return Some(entry.addrs.clone());
+        }
+        cache.remove(address);
+    }
+    None
+}
+
+fn store_dns_cached(address: &str, addrs: &[std::net::SocketAddr]) {
+    if addrs.is_empty() {
+        return;
+    }
+    let now = std::time::Instant::now();
+    let mut cache = DNS_CACHE.lock();
+    cache.retain(|_, entry| entry.expires_at > now);
+    if cache.len() >= DNS_CACHE_MAX_ENTRIES
+        && let Some(oldest_key) = cache
+            .iter()
+            .min_by_key(|(_, entry)| entry.expires_at)
+            .map(|(k, _)| k.clone())
+    {
+        cache.remove(&oldest_key);
+    }
+    cache.insert(
+        address.to_owned(),
+        DnsCacheEntry {
+            addrs: addrs.to_vec(),
+            expires_at: now + DNS_CACHE_TTL,
+        },
+    );
+}
+
 fn resolve_connect_addrs(
     address: &str,
     allow_ipv6: bool,
     prefer_ipv6: bool,
+    timeout: Duration,
+    check: &mut impl FnMut() -> Result<(), ProxyError>,
 ) -> Result<Vec<std::net::SocketAddr>, ProxyError> {
-    let resolved: Vec<std::net::SocketAddr> = address.to_socket_addrs()?.collect();
-    sort_connect_addrs(resolved, allow_ipv6, prefer_ipv6)
+    if let Ok(sock) = address.parse::<std::net::SocketAddr>() {
+        return sort_connect_addrs(vec![sock], allow_ipv6, prefer_ipv6);
+    }
+    if let Some(cached) = lookup_dns_cached(address) {
+        return sort_connect_addrs(cached, allow_ipv6, prefer_ipv6);
+    }
+    let owned = address.to_owned();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("mono-dns".into())
+        .spawn(move || {
+            let res = owned
+                .to_socket_addrs()
+                .map(|iter| iter.collect::<Vec<std::net::SocketAddr>>());
+            let _ = tx.send(res);
+        })
+        .map_err(ProxyError::Io)?;
+    let dns_deadline = std::time::Instant::now() + timeout.min(Duration::from_secs(10));
+    loop {
+        check()?;
+        let now = std::time::Instant::now();
+        if now >= dns_deadline {
+            return Err(ProxyError::Handshake("proxy DNS resolution timed out".into()));
+        }
+        let slice = (dns_deadline - now).min(Duration::from_millis(50));
+        match rx.recv_timeout(slice) {
+            Ok(Ok(resolved)) => {
+                store_dns_cached(address, &resolved);
+                return sort_connect_addrs(resolved, allow_ipv6, prefer_ipv6);
+            }
+            Ok(Err(err)) => return Err(ProxyError::Io(err)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(ProxyError::Handshake("proxy DNS worker exited".into()));
+            }
+        }
+    }
 }
 
 fn connect_candidates(
@@ -559,25 +659,72 @@ fn connect_candidates(
     timeout: Duration,
     check: &mut impl FnMut() -> Result<(), ProxyError>,
 ) -> Result<TcpStream, ProxyError> {
-    let deadline = std::time::Instant::now() + timeout;
-    let mut last_err = None;
-    for (idx, addr) in candidates.iter().enumerate() {
+    if candidates.len() == 1 && candidates[0].ip().is_loopback() {
         check()?;
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
+        return TcpStream::connect_timeout(&candidates[0], timeout).map_err(ProxyError::Io);
+    }
+    const HAPPY_EYEBALLS_STAGGER: Duration = Duration::from_millis(250);
+    let deadline = std::time::Instant::now() + timeout;
+    let (tx, rx) = std::sync::mpsc::channel::<Result<TcpStream, std::io::Error>>();
+    let won = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut next_idx = 0_usize;
+    let mut in_flight = 0_usize;
+    let mut last_err = None;
+    let mut next_launch_at = std::time::Instant::now();
+
+    loop {
+        check()?;
+        let now = std::time::Instant::now();
+        if now >= deadline && in_flight == 0 {
             break;
         }
-        let left = (candidates.len() - idx) as u32;
-        let per_attempt = if left > 1 {
-            (remaining / left)
-                .max(Duration::from_secs(2))
-                .min(remaining)
-        } else {
-            remaining
-        };
-        match TcpStream::connect_timeout(addr, per_attempt) {
-            Ok(stream) => return Ok(stream),
-            Err(err) => last_err = Some(err),
+        if next_idx < candidates.len() && now >= next_launch_at && now < deadline {
+            let addr = candidates[next_idx];
+            next_idx += 1;
+            let remaining = deadline.saturating_duration_since(now);
+            let tx = tx.clone();
+            let won = std::sync::Arc::clone(&won);
+            in_flight += 1;
+            next_launch_at = now + HAPPY_EYEBALLS_STAGGER;
+            std::thread::Builder::new()
+                .name("mono-connect".into())
+                .spawn(move || {
+                    let result = TcpStream::connect_timeout(&addr, remaining);
+                    if let Ok(stream) = &result
+                        && won.swap(true, std::sync::atomic::Ordering::AcqRel)
+                    {
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                        return;
+                    }
+                    let _ = tx.send(result);
+                })
+                .map_err(ProxyError::Io)?;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let mut wait_until = deadline;
+        if next_idx < candidates.len() && next_launch_at < wait_until {
+            wait_until = next_launch_at;
+        }
+        let slice = wait_until
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(50));
+        match rx.recv_timeout(slice) {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(err)) => {
+                in_flight = in_flight.saturating_sub(1);
+                last_err = Some(err);
+                if next_idx < candidates.len() {
+                    // Launch next candidate immediately without waiting out full 250ms stagger.
+                    next_launch_at = std::time::Instant::now();
+                } else if in_flight == 0 {
+                    break;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
     match last_err {

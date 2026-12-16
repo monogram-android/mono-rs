@@ -34,8 +34,13 @@ const HELP_CONFIG_SIMPLE: u32 = 0x5a59_2a6c;
 const ACCESS_POINT_RULE: u32 = 0x4679_b65f;
 const IP_PORT: u32 = 0xd433_ad73;
 const IP_PORT_SECRET: u32 = 0x3798_2646;
-use crate::dns_endpoints::{CDN_ENDPOINTS, TXT_ENDPOINTS, pick_backup_endpoint};
-pub use crate::dns_endpoints::{TxtEndpoint, cdn_endpoints_for, endpoints_for, secret_for};
+use crate::dns_endpoints::{
+    CDN_ENDPOINTS, MEDIA_ENDPOINTS, TXT_ENDPOINTS, pick_backup_endpoints,
+};
+pub use crate::dns_endpoints::{
+    TxtEndpoint, cdn_endpoints_for, endpoints_for, media_endpoints_for, pick_backup_endpoint,
+    secret_for,
+};
 
 const CONFIG_TTL_MAX_SECS: i64 = 24 * 3600;
 
@@ -129,12 +134,19 @@ pub fn refresh_home_from_backup(
                 .first()
                 .copied()
                 .unwrap_or("");
-            let known = TXT_ENDPOINTS
+            let mut known = TXT_ENDPOINTS
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            if let Some(backup) = pick_backup_endpoint(home_dc, home_addr, &known) {
-                match fetch_home_options(home_dc, api_id, &backup) {
+            if known.is_empty()
+                && let Ok(doh_endpoints) = fetch_doh_txt_endpoints()
+            {
+                *TXT_ENDPOINTS.lock().unwrap_or_else(|e| e.into_inner()) = doh_endpoints.clone();
+                known = doh_endpoints;
+            }
+            let backups = pick_backup_endpoints(home_dc, home_addr, &known, 3);
+            if !backups.is_empty() {
+                match fetch_home_options(home_dc, api_id, &backups) {
                     Ok((home, server_expires)) => {
                         let expires = clamp_expires(server_expires, now);
                         save_config_cache(session_path, expires, &home);
@@ -143,7 +155,7 @@ pub fn refresh_home_from_backup(
                             session_path,
                             &format!(
                                 "getConfig source=backup home_dc={home_dc} via={} options={} ttl={}s",
-                                backup.addr,
+                                backups.first().map(|b| b.addr.as_str()).unwrap_or(""),
                                 home.len(),
                                 expires - now
                             ),
@@ -151,6 +163,29 @@ pub fn refresh_home_from_backup(
                         return;
                     }
                     Err(backup_err) => {
+                        // Try live DoH resolution once if static/cached backups also failed.
+                        if let Ok(doh_endpoints) = fetch_doh_txt_endpoints() {
+                            *TXT_ENDPOINTS.lock().unwrap_or_else(|e| e.into_inner()) =
+                                doh_endpoints.clone();
+                            let doh_backups =
+                                pick_backup_endpoints(home_dc, home_addr, &doh_endpoints, 3);
+                            if let Ok((home, server_expires)) =
+                                fetch_home_options(home_dc, api_id, &doh_backups)
+                            {
+                                let expires = clamp_expires(server_expires, now);
+                                save_config_cache(session_path, expires, &home);
+                                merge_home(home_dc, home.clone());
+                                write_status(
+                                    session_path,
+                                    &format!(
+                                        "getConfig source=doh home_dc={home_dc} options={} ttl={}s",
+                                        home.len(),
+                                        expires - now
+                                    ),
+                                );
+                                return;
+                            }
+                        }
                         write_status(
                             session_path,
                             &format!(
@@ -210,16 +245,66 @@ fn fetch_home_options_live(
 fn fetch_home_options(
     home_dc: i32,
     api_id: i32,
-    backup: &TxtEndpoint,
+    backups: &[TxtEndpoint],
 ) -> Result<(Vec<TxtEndpoint>, i32), MtprotoError> {
     let mut last_err = None;
-    for _ in 0..3 {
+    for backup in backups.iter().take(3) {
         match fetch_home_options_once(home_dc, api_id, backup) {
             Ok(ok) => return Ok(ok),
             Err(err) => last_err = Some(err),
         }
     }
     Err(last_err.unwrap_or_else(|| MtprotoError::Message("backup getConfig failed".into())))
+}
+
+fn fetch_doh_txt_endpoints() -> Result<Vec<TxtEndpoint>, MtprotoError> {
+    let domain = if crate::dc::use_test_dc() {
+        "tapv3.stel.com"
+    } else {
+        "apv3.stel.com"
+    };
+    let providers: [(&str, &str, String); 2] = [
+        (
+            "1.1.1.1:443",
+            "cloudflare-dns.com",
+            format!("/dns-query?name={domain}&type=TXT"),
+        ),
+        (
+            "8.8.8.8:443",
+            "dns.google",
+            format!("/resolve?name={domain}&type=TXT"),
+        ),
+    ];
+    let timeout = std::time::Duration::from_secs(3);
+    for (addr, sni, path) in providers {
+        let Ok(sock) = addr.parse::<std::net::SocketAddr>() else {
+            continue;
+        };
+        let Ok(raw) =
+            mono_proto_socket::https_get(sock, sni, &path, "application/dns-json", timeout)
+        else {
+            continue;
+        };
+        let Ok(json) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        let Some(answers) = json.get("Answer").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let parts: Vec<String> = answers
+            .iter()
+            .filter_map(|item| item.get("data").and_then(|d| d.as_str()))
+            .map(|s| s.trim().trim_matches('"').to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !parts.is_empty()
+            && let Ok(endpoints) = decode_txt_parts(&parts)
+            && !endpoints.is_empty()
+        {
+            return Ok(endpoints);
+        }
+    }
+    Err(MtprotoError::Message("DoH TXT lookup failed".into()))
 }
 
 fn fetch_home_options_once(
@@ -273,6 +358,8 @@ fn config_home_options(home_dc: i32, cfg: Config) -> Result<(Vec<TxtEndpoint>, i
     crate::perf::gauge("config.main_session_allowance", i64::from(allowance));
     let expires = cfg.expires;
     let mut out = Vec::new();
+    let mut non_home_regular = Vec::new();
+    let mut media_only = Vec::new();
     CDN_ENDPOINTS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -298,10 +385,24 @@ fn config_home_options(home_dc: i32, cfg: Config) -> Result<(Vec<TxtEndpoint>, i
                 .push(endpoint);
             continue;
         }
-        if o.id != home_dc || o.media_only.is_some() {
+        if o.media_only.is_some() {
+            media_only.push(endpoint);
             continue;
         }
-        out.push(endpoint);
+        if o.id == home_dc {
+            out.push(endpoint);
+        } else {
+            non_home_regular.push(endpoint);
+        }
+    }
+    if !media_only.is_empty() {
+        *MEDIA_ENDPOINTS.lock().unwrap_or_else(|e| e.into_inner()) = media_only;
+    }
+    if !non_home_regular.is_empty() {
+        let dcs: std::collections::HashSet<i32> = non_home_regular.iter().map(|e| e.dc_id).collect();
+        let mut guard = TXT_ENDPOINTS.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|e| !dcs.contains(&e.dc_id));
+        guard.extend(non_home_regular);
     }
     Ok((out, expires))
 }

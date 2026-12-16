@@ -272,6 +272,7 @@ where
     };
     let max_attempts = same_ip_tries + extras.len();
     let mut supervisor = ConnectionSupervisor::acquire(snapshot.dc_id)?;
+    let mut connect_failures = 0_usize;
     for attempt in 0..max_attempts {
         let mut remaining = overall_deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
@@ -310,9 +311,9 @@ where
                 return Err(MtprotoError::Message("optional read requires a live transport".into()));
             }
             if attempt < same_ip_tries {
-                // Same host:port as the live session. Rotating 443→5222→80 after a
-                // stall is what produced recv=0 on :80 / :5222 through the emulator path.
-                open_live(dc_id, &engine.session, io_secs, 0)
+                // Keep proven-working endpoints ahead via route_hints while advancing
+                // across distinct ports/IPs whenever connect fails.
+                open_live(dc_id, &engine.session, io_secs, connect_failures)
             } else {
                 let extra = &extras[attempt - same_ip_tries];
                 open_live_addr(
@@ -326,6 +327,7 @@ where
         let reused = match opened {
             Ok(reused) => reused,
             Err(err) if is_transport_error(&err) => {
+                connect_failures += 1;
                 last_error = Some(err);
                 continue;
             }
@@ -353,6 +355,7 @@ where
         );
         match result {
             Ok(value) => {
+                crate::connection::route_hints::record_success(dc_id, &endpoint);
                 *snapshot = engine.session;
                 supervisor.park_ready();
                 if reconnect_attempts > 0 {
@@ -372,6 +375,9 @@ where
                 ) {
                     supervisor.park_ready();
                     return Err(err);
+                }
+                if transport.input.is_empty() && !reused {
+                    crate::connection::route_hints::record_failure(dc_id, &endpoint);
                 }
                 if reuse_deadline.is_some() {
                     supervisor.disconnect();
@@ -510,6 +516,7 @@ fn invoke_batch_raw(
     let same_ip_tries = pinned.len().min(3).max(1);
     let max_attempts = same_ip_tries + extras.len();
     let mut supervisor = ConnectionSupervisor::acquire(snapshot.dc_id)?;
+    let mut connect_failures = 0_usize;
     for attempt in 0..max_attempts {
         let mut remaining = overall_deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
@@ -541,7 +548,7 @@ fn invoke_batch_raw(
         let dc_id = engine.session.dc_id;
         let opened = supervisor.connect(|| {
             if attempt < same_ip_tries {
-                open_live(dc_id, &engine.session, io_secs, 0)
+                open_live(dc_id, &engine.session, io_secs, connect_failures)
             } else {
                 let extra = &extras[attempt - same_ip_tries];
                 open_live_addr(
@@ -555,6 +562,7 @@ fn invoke_batch_raw(
         let reused = match opened {
             Ok(reused) => reused,
             Err(err) if is_transport_error(&err) => {
+                connect_failures += 1;
                 last_error = Some(err);
                 continue;
             }
@@ -586,11 +594,15 @@ fn invoke_batch_raw(
         );
         match result {
             Ok(values) => {
+                crate::connection::route_hints::record_success(dc_id, &endpoint);
                 *snapshot = engine.session;
                 supervisor.park_ready();
                 return Ok(values);
             }
             Err(BatchError::Rpc(err)) if is_transport_error(&err) => {
+                if transport.input.is_empty() && !reused {
+                    crate::connection::route_hints::record_failure(dc_id, &endpoint);
+                }
                 *snapshot = engine.session;
                 if !may_reconnect_request(replay_safe, send_started) {
                     return Err(err);

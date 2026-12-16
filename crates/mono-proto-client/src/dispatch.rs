@@ -143,16 +143,6 @@ pub fn get_folder_dialogs(handle: u64, ids: &[i64]) -> Result<Vec<ChatDto>, Mtpr
     })
 }
 
-pub fn get_archive_unread_chats(handle: u64) -> Result<Option<i32>, MtprotoError> {
-    with_read_lane(handle, |state| {
-        mono_proto_runtime::rpc::with_rpc_timeout_secs(8, || {
-            call_with_migrate(state, |state| {
-                dialogs::fetch_archive_unread_chats(&mut state.snapshot, state.api_id)
-            })
-        })
-    })
-}
-
 pub fn get_exact_dialog(handle: u64, id: i64) -> Result<Vec<ChatDto>, MtprotoError> {
     with_read_lane(handle, |state| {
         mono_proto_runtime::rpc::with_rpc_timeout_secs(8, || {

@@ -434,7 +434,6 @@ fn dialogs_page_continues_from_raw_slice_but_not_full_response() {
     assert!(first.is_slice);
     assert_eq!(first.raw_count, 40);
     assert_eq!(first.chats.len(), 39);
-    assert_eq!(first.archive_unread_chats, Some(14));
     assert_eq!(
         first.next_cursor,
         Some(crate::DialogsCursorDto {
@@ -469,7 +468,6 @@ fn short_raw_dialog_slice_is_terminal_even_without_a_cursor() {
         raw_count: 0,
         next_cursor: None,
         is_slice: true,
-        archive_unread_chats: None,
     };
     get_dialogs::finish_short_dialogs_slice(&mut page, 40);
     assert!(!page.is_slice);
@@ -548,15 +546,11 @@ fn first_dialogs_page_requires_pinned_dialogs_after_get_dialogs_succeeds() {
         boxed_vec(vec![]),
     );
     let complete = get_dialogs::finish_dialogs_page(page, first, PinnedDialogs::Required, || {
-        Ok(crate::PinnedDialogsDto {
-            chats: pinned,
-            archive_unread_chats: Some(0),
-        })
+        Ok(crate::PinnedDialogsDto { chats: pinned })
     })
     .expect("both RPCs succeeded");
     assert_eq!(complete.raw_count, 1);
     assert_eq!(complete.next_cursor, None);
-    assert_eq!(complete.archive_unread_chats, Some(0));
     let rows: Vec<_> = complete
         .chats
         .iter()

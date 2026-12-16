@@ -4,11 +4,10 @@
 use crate::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use mono_proto::latest::api::{
-    Chat as TlChat, ChatPhoto, Dialog, DraftMessage, Folder, InputDialogPeer,
-    InputDialogPeerFolderConstructor, InputPeer, InputPeerEmptyConstructor,
+    Chat as TlChat, ChatPhoto, Dialog, DraftMessage, InputPeer, InputPeerEmptyConstructor,
     Message, MessageEntity, MessageMedia, MessagesDialogs, MessagesGetDialogsRequest,
-    MessagesGetPeerDialogsRequest, MessagesGetPinnedDialogsRequest, MessagesPeerDialogs, Peer,
-    PeerNotifySettings, True, TrueConstructor, User, Vector, VectorConstructor,
+    MessagesGetPinnedDialogsRequest, MessagesPeerDialogs, Peer, PeerNotifySettings, True,
+    TrueConstructor, User, Vector,
 };
 use mono_proto_session::Snapshot;
 
@@ -253,7 +252,6 @@ pub(super) fn finish_dialogs_page(
     {
         match fetch_pinned() {
             Ok(pinned) => {
-                page.archive_unread_chats = pinned.archive_unread_chats.or(page.archive_unread_chats);
                 page.chats = merge_pinned_prefix(pinned.chats, page.chats);
             }
             Err(error) if matches!(pins, PinnedDialogs::Required) => return Err(error),
@@ -276,7 +274,6 @@ pub(super) fn map_dialogs_page(
         _ => return Err(MtprotoError::Message("unexpected messages.dialogs".into())),
     };
     let raw_count = vector_items(&dialogs).len() as i32;
-    let archive_unread_chats = archive_unread_chats(&dialogs);
     let next_cursor = if is_slice {
         raw_dialogs_cursor(&dialogs, &messages)
     } else {
@@ -296,7 +293,6 @@ pub(super) fn map_dialogs_page(
         raw_count,
         next_cursor,
         is_slice,
-        archive_unread_chats,
     })
 }
 
@@ -335,38 +331,6 @@ fn raw_dialogs_cursor(
     })
 }
 
-fn archive_unread_chats(dialogs: &Vector<Box<Dialog>>) -> Option<i32> {
-    vector_boxed_items(dialogs).find_map(|dialog| {
-        let Dialog::DialogFolder(dialog) = dialog else {
-            return None;
-        };
-        let Folder::Folder(folder) = dialog.folder.as_ref();
-        (folder.id == 1).then(|| {
-            dialog
-                .unread_muted_peers_count
-                .max(0)
-                .saturating_add(dialog.unread_unmuted_peers_count.max(0))
-        })
-    })
-}
-
-pub fn fetch_archive_unread_chats(
-    snapshot: &mut Snapshot,
-    api_id: i32,
-) -> Result<Option<i32>, MtprotoError> {
-    let request = MessagesGetPeerDialogsRequest {
-        peers: Box::new(Vector::Vector(VectorConstructor {
-            field_0: 1,
-            field_1: vec![Box::new(InputDialogPeer::InputDialogPeerFolder(
-                InputDialogPeerFolderConstructor { folder_id: 1 },
-            ))],
-        })),
-    };
-    let MessagesPeerDialogs::MessagesPeerDialogs(response) =
-        api_invoke::invoke_api(snapshot, api_id, request)?;
-    Ok(archive_unread_chats(&response.dialogs))
-}
-
 pub fn fetch_pinned_dialogs(
     snapshot: &mut Snapshot,
     api_id: i32,
@@ -393,7 +357,6 @@ pub fn fetch_pinned_dialogs_with_summary(
         MessagesGetPinnedDialogsRequest { folder_id },
     )?;
     let MessagesPeerDialogs::MessagesPeerDialogs(d) = response;
-    let archive_unread_chats = archive_unread_chats(&d.dialogs);
     let chats = map_peer_dialogs(
         peers,
         media_index,
@@ -403,10 +366,7 @@ pub fn fetch_pinned_dialogs_with_summary(
         d.chats,
         d.users,
     );
-    Ok(PinnedDialogsDto {
-        chats,
-        archive_unread_chats,
-    })
+    Ok(PinnedDialogsDto { chats })
 }
 
 pub fn map_peer_dialogs(

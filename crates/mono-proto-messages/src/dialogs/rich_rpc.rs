@@ -24,6 +24,9 @@ pub(crate) fn partial_messages(response: &MessagesMessages) -> HashSet<(i64, i32
         .collect()
 }
 
+pub(crate) const MAX_RICH_TOP_UP_CANDIDATES: usize = 3;
+const RICH_TOP_UP_BUDGET: Duration = Duration::from_millis(1_500);
+
 pub(crate) fn fill_rich_text(
     snapshot: &mut Snapshot,
     api_id: i32,
@@ -32,34 +35,57 @@ pub(crate) fn fill_rich_text(
     partial: &HashSet<(i64, i32)>,
     dtos: &mut [MessageDto],
 ) {
-    let Some(dto) = dtos.iter_mut().find(|dto| {
-        partial.contains(&(dto.chat_id, dto.id))
-            || (dto.media_kind.as_deref() == Some("unsupported")
-                && dto.text.as_ref().is_none_or(|text| text.is_empty()))
-    }) else {
-        return;
-    };
-    let perf = mono_proto_runtime::perf::recording_epoch().map(|epoch| (epoch, Instant::now()));
-    let fetched =
-        mono_proto_runtime::rpc_timeout::with_reuse_budget(Duration::from_millis(700), || {
+    mono_proto_runtime::rpc_timeout::with_reuse_budget(RICH_TOP_UP_BUDGET, || {
+        fill_rich_text_with(partial, dtos, |dto| {
             fetch_rich_text(snapshot, api_id, peers, user_id, dto)
         });
-    if let Some((epoch, start)) = perf {
-        let op = match &fetched {
-            Ok(Some(_)) => "history.rich_top_up.completed",
-            Ok(None) => "history.rich_top_up.no_complete_body",
-            Err(_) => "history.rich_top_up.unavailable",
-        };
-        mono_proto_runtime::perf::record_for_epoch(epoch, op, start.elapsed().as_micros() as u64);
-    }
-    if let Ok(Some(formatted)) = fetched {
-        dto.is_rich = Some(true);
-        dto.text = Some(formatted.text);
-        dto.entities_json = (!formatted.entities.is_empty())
-            .then(|| serde_json::to_string(formatted.entities.as_slice()).ok())
-            .flatten();
-        if dto.media_kind.as_deref() == Some("unsupported") {
-            dto.media_kind = None;
+    });
+}
+
+pub(crate) fn fill_rich_text_with(
+    partial: &HashSet<(i64, i32)>,
+    dtos: &mut [MessageDto],
+    mut fetch: impl FnMut(&MessageDto) -> Result<Option<media::FormattedText>, MtprotoError>,
+) {
+    let mut attempts = 0usize;
+    for dto in dtos.iter_mut() {
+        if attempts >= MAX_RICH_TOP_UP_CANDIDATES {
+            break;
+        }
+        let needs_top_up = partial.contains(&(dto.chat_id, dto.id))
+            || (dto.media_kind.as_deref() == Some("unsupported")
+                && dto.text.as_ref().is_none_or(|text| text.is_empty()));
+        if !needs_top_up {
+            continue;
+        }
+        attempts += 1;
+        let perf = mono_proto_runtime::perf::recording_epoch().map(|epoch| (epoch, Instant::now()));
+        let fetched = fetch(dto);
+        if let Some((epoch, start)) = perf {
+            let op = match &fetched {
+                Ok(Some(_)) => "history.rich_top_up.completed",
+                Ok(None) => "history.rich_top_up.no_complete_body",
+                Err(_) => "history.rich_top_up.unavailable",
+            };
+            mono_proto_runtime::perf::record_for_epoch(
+                epoch,
+                op,
+                start.elapsed().as_micros() as u64,
+            );
+        }
+        match fetched {
+            Ok(Some(formatted)) => {
+                dto.is_rich = Some(true);
+                dto.text = Some(formatted.text);
+                dto.entities_json = (!formatted.entities.is_empty())
+                    .then(|| serde_json::to_string(formatted.entities.as_slice()).ok())
+                    .flatten();
+                if dto.media_kind.as_deref() == Some("unsupported") {
+                    dto.media_kind = None;
+                }
+            }
+            Ok(None) => {}
+            Err(_) => break,
         }
     }
 }

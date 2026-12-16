@@ -98,6 +98,19 @@ use super::timeout::{
     subscribed_read_deadline, trim_padded_mtproto_packet,
 };
 
+pub(crate) fn is_reuse_timeout(err: &MtprotoError) -> bool {
+    matches!(err, MtprotoError::Message(message) if message.starts_with("RPC timeout"))
+}
+
+pub(crate) fn may_park_reused_transport_on_error(
+    has_reuse_deadline: bool,
+    input_empty: bool,
+    send_started: bool,
+    err: &MtprotoError,
+) -> bool {
+    has_reuse_deadline && input_empty && !send_started && is_reuse_timeout(err)
+}
+
 pub struct RawMethod {
     pub body: Vec<u8>,
 }
@@ -351,6 +364,19 @@ where
                 // bad_msg 32/33 and clock fixes mutate engine.session; keep them
                 // so the retry uses a fresh seqno instead of replaying the same one.
                 *snapshot = engine.session;
+                if may_park_reused_transport_on_error(
+                    reuse_deadline.is_some(),
+                    transport.input.is_empty(),
+                    send_started,
+                    &err,
+                ) {
+                    supervisor.park_ready();
+                    return Err(err);
+                }
+                if reuse_deadline.is_some() {
+                    supervisor.disconnect();
+                    return Err(err);
+                }
                 if !may_reconnect_request(replay_safe, send_started) {
                     return Err(err);
                 }

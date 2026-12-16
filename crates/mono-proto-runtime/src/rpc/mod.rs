@@ -91,6 +91,8 @@ pub use inbound::{
     should_process_inbound,
 };
 #[cfg(test)]
+pub(crate) use invoke::may_park_reused_transport_on_error;
+#[cfg(test)]
 pub use invoke::{RawMethod, RpcRetryPolicy, may_reconnect_request};
 #[cfg(test)]
 pub use live::{live_stack_depth, live_top_occupied};

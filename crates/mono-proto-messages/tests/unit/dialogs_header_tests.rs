@@ -946,3 +946,51 @@ fn sender_photo_cache_key_defaults_and_copies_avatar_slots_only() {
     let service = message_to_dto(&service_message(7, 6), &mut media).expect("service");
     assert_eq!(service.sender_photo_cache_key.as_deref(), Some("avatar:7"));
 }
+
+#[test]
+fn fill_rich_text_caps_at_three_candidates_and_stops_on_budget_error() {
+    use std::collections::HashSet;
+    let mut dtos = (1..=5)
+        .map(|id| {
+            let mut dto = message_to_dto(&text_message(7, id), &mut Default::default()).unwrap();
+            if id == 2 {
+                dto.media_kind = Some("unsupported".into());
+                dto.text = None;
+            }
+            dto
+        })
+        .collect::<Vec<_>>();
+    let chat_id = dtos[0].chat_id;
+    let partial: HashSet<(i64, i32)> = [(chat_id, 1), (chat_id, 3), (chat_id, 4), (chat_id, 5)]
+        .into_iter()
+        .collect();
+    let mut attempted = Vec::new();
+    super::rich_rpc::fill_rich_text_with(&partial, &mut dtos, |dto| {
+        attempted.push(dto.id);
+        Ok(Some(crate::media::FormattedText {
+            text: format!("rich-{}", dto.id),
+            entities: Default::default(),
+        }))
+    });
+    assert_eq!(attempted, vec![1, 2, 3]);
+    assert_eq!(dtos[0].is_rich, Some(true));
+    assert_eq!(dtos[0].text.as_deref(), Some("rich-1"));
+    assert_eq!(dtos[1].media_kind, None);
+    assert_eq!(dtos[1].text.as_deref(), Some("rich-2"));
+    assert_eq!(dtos[2].text.as_deref(), Some("rich-3"));
+    assert_eq!(dtos[3].is_rich, Some(false));
+
+    // Budget/transport error aborts remaining candidates immediately.
+    let mut attempted_after_err = Vec::new();
+    super::rich_rpc::fill_rich_text_with(&partial, &mut dtos, |dto| {
+        attempted_after_err.push(dto.id);
+        if dto.id == 1 {
+            Err(crate::MtprotoError::Message(
+                "RPC timeout: optional read budget".into(),
+            ))
+        } else {
+            Ok(None)
+        }
+    });
+    assert_eq!(attempted_after_err, vec![1]);
+}

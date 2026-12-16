@@ -135,6 +135,42 @@ impl GateQueue {
     }
 }
 
+/// Reusable condvar signal integrated with `request_control` cancellations.
+#[derive(Default)]
+pub struct WakeSignal {
+    queue: Arc<GateQueue>,
+}
+
+impl WakeSignal {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.queue.state.lock().request_generation
+    }
+
+    pub fn notify_all(&self) {
+        self.queue.request_changed();
+    }
+
+    pub fn wait_for(&self, generation: u64, timeout: Duration) -> bool {
+        !self
+            .queue
+            .wake
+            .wait_while_for(
+                &mut self.queue.state.lock(),
+                |state| state.request_generation == generation,
+                timeout,
+            )
+            .timed_out()
+    }
+
+    pub fn register_request_wake(&self) -> Option<crate::request_control::GateWakeRegistration> {
+        crate::request_control::wake_gate_on_request_change(&self.queue)
+    }
+}
+
 /// Shared wake for one acquisition that can use any of several lane gates.
 pub struct LaneFamilyWait {
     signal: Arc<GateQueue>,
@@ -157,8 +193,7 @@ impl LaneFamilyWait {
     }
 
     pub fn wait(&self, generation: u64) {
-        // Aging can change admission order without a lane or request event.
-        self.wait_for(generation, Duration::from_millis(20));
+        self.wait_for_aging(generation, Some(Duration::from_millis(AGING_INTERVAL_MS)));
     }
 
     fn wait_for(&self, generation: u64, timeout: Duration) -> bool {
@@ -171,6 +206,24 @@ impl LaneFamilyWait {
                 timeout,
             )
             .timed_out()
+    }
+
+    pub fn wait_for_aging(&self, generation: u64, aging_timeout: Option<Duration>) {
+        let mut state = self.signal.state.lock();
+        if state.request_generation != generation {
+            return;
+        }
+        if let Some(timeout) = aging_timeout {
+            let _ = self.signal.wake.wait_while_for(
+                &mut state,
+                |s| s.request_generation == generation,
+                timeout.max(Duration::from_millis(1)),
+            );
+        } else {
+            self.signal
+                .wake
+                .wait_while(&mut state, |s| s.request_generation == generation);
+        }
     }
 }
 
@@ -206,6 +259,7 @@ struct GateState {
     waiters: VecDeque<Waiter>,
     next_ticket: u64,
     request_generation: u64,
+    parent: Option<Weak<GateQueue>>,
 }
 
 impl GateState {
@@ -218,6 +272,32 @@ impl GateState {
         {
             signal.request_changed();
         }
+    }
+
+    fn next_aging_delay(&self, now: u64) -> Option<Duration> {
+        let mut earliest_ms: Option<u64> = None;
+        for waiter in &self.waiters {
+            let max_steps = if waiter.recovery {
+                waiter.priority.min(4)
+            } else if waiter.priority > 2 {
+                waiter.priority.saturating_sub(1).min(4)
+            } else {
+                0
+            };
+            if max_steps == 0 {
+                continue;
+            }
+            let elapsed = now.saturating_sub(waiter.queued_at);
+            if elapsed >= u64::from(max_steps) * AGING_INTERVAL_MS {
+                continue;
+            }
+            let rem = (AGING_INTERVAL_MS - (elapsed % AGING_INTERVAL_MS)).max(1);
+            earliest_ms = Some(match earliest_ms {
+                Some(current) => current.min(rem),
+                None => rem,
+            });
+        }
+        earliest_ms.map(Duration::from_millis)
     }
 }
 
@@ -284,12 +364,33 @@ impl<'a> LaneWaiter<'a> {
         self.gate.promote(self.ticket, class);
     }
 
+    pub fn next_aging_delay(&self) -> Option<Duration> {
+        let state = self.gate.queue.state.lock();
+        state.next_aging_delay(self.gate.clock.now_ms())
+    }
+
     pub fn wait(&self) {
-        // Callers using a separate arbitration gate still poll the underlying lanes.
-        self.gate
-            .queue
-            .wake
-            .wait_for(&mut self.gate.queue.state.lock(), Duration::from_millis(5));
+        let generation = self.gate.generation();
+        self.wait_generation(generation);
+    }
+
+    pub fn wait_generation(&self, generation: u64) {
+        let mut state = self.gate.queue.state.lock();
+        if state.request_generation != generation {
+            return;
+        }
+        if let Some(timeout) = state.next_aging_delay(self.gate.clock.now_ms()) {
+            let _ = self.gate.queue.wake.wait_while_for(
+                &mut state,
+                |s| s.request_generation == generation,
+                timeout,
+            );
+        } else {
+            self.gate
+                .queue
+                .wake
+                .wait_while(&mut state, |s| s.request_generation == generation);
+        }
     }
 
     fn wait_single_lane(&self, request_generation: u64) {
@@ -302,10 +403,18 @@ impl<'a> LaneWaiter<'a> {
         if state.request_generation == request_generation
             && (state.busy || !next.is_some_and(|waiter| waiter.ticket == self.ticket))
         {
-            self.gate
-                .queue
-                .wake
-                .wait_for(&mut state, Duration::from_millis(20));
+            if let Some(timeout) = state.next_aging_delay(now) {
+                let _ = self.gate.queue.wake.wait_while_for(
+                    &mut state,
+                    |s| s.request_generation == request_generation,
+                    timeout,
+                );
+            } else {
+                self.gate
+                    .queue
+                    .wake
+                    .wait_while(&mut state, |s| s.request_generation == request_generation);
+            }
         }
     }
 }
@@ -315,8 +424,11 @@ impl Drop for LaneWaiter<'_> {
         let mut state = self.gate.queue.state.lock();
         let before = state.waiters.len();
         state.waiters.retain(|waiter| waiter.ticket != self.ticket);
-        if !state.busy && state.waiters.len() != before {
-            state.notify_families();
+        if state.waiters.len() != before {
+            state.request_generation = state.request_generation.wrapping_add(1);
+            if !state.busy {
+                state.notify_families();
+            }
         }
         self.gate.queue.wake.notify_all();
     }
@@ -336,6 +448,22 @@ impl LaneGate {
         Self::default()
     }
 
+    pub fn set_parent_gate(&self, parent: &LaneGate) {
+        self.queue.state.lock().parent = Some(Arc::downgrade(&parent.queue));
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.queue.state.lock().request_generation
+    }
+
+    pub fn register_request_wake(&self) -> Option<crate::request_control::GateWakeRegistration> {
+        crate::request_control::wake_gate_on_request_change(&self.queue)
+    }
+
+    pub fn notify(&self) {
+        self.queue.request_changed();
+    }
+
     pub fn with_clock(clock: Arc<dyn SchedulerClock>) -> Self {
         Self {
             queue: Arc::new(GateQueue::default()),
@@ -349,6 +477,7 @@ impl LaneGate {
             && class.priority() < waiter.priority
         {
             waiter.priority = class.priority();
+            state.request_generation = state.request_generation.wrapping_add(1);
             if !state.busy {
                 state.notify_families();
             }
@@ -456,12 +585,17 @@ impl LaneGate {
 
 impl Drop for LaneGuard<'_> {
     fn drop(&mut self) {
-        {
+        let parent = {
             let mut state = self.gate.queue.state.lock();
             state.busy = false;
+            state.request_generation = state.request_generation.wrapping_add(1);
             state.notify_families();
-        }
+            state.parent.as_ref().and_then(Weak::upgrade)
+        };
         self.gate.queue.wake.notify_all();
+        if let Some(parent) = parent {
+            parent.request_changed();
+        }
     }
 }
 

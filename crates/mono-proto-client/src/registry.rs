@@ -30,6 +30,7 @@ pub fn destroy_client(handle: u64) {
     if let Some(client) = client {
         client.connections.begin_shutdown();
         crate::persist::flush_persist(&client);
+        crate::persist::stop_persist_worker(&client);
         client.connections.close();
     }
 }

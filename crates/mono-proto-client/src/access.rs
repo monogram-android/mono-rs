@@ -7,13 +7,52 @@ use crate::session::{
     ensure_auth_key, expire_temporary_lane, fork_session, kills_session, mark_session_dead,
     temporary_key_failure, temporary_key_retry_error,
 };
-use crate::state::{ClientData, ClientState};
+use crate::state::{ClientData, ClientState, CowArc};
 use mono_proto_runtime::{request_control, scheduler, tcp};
 use mono_proto_session::{OsRandom, Snapshot};
 use mono_proto_types::MtprotoError;
 use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+pub(crate) fn commit_cow_field<T: Clone + PartialEq>(
+    target: &mut CowArc<T>,
+    before: &CowArc<T>,
+    incoming: CowArc<T>,
+    merge: impl FnOnce(&mut T, &T, T) -> bool,
+) -> bool {
+    if incoming.ptr_eq(before) {
+        return false;
+    }
+    if target.ptr_eq(before) {
+        let changed = *incoming != **before;
+        if changed {
+            *target = incoming;
+        }
+        return changed;
+    }
+    merge(target.make_mut(), before, incoming.into_owned())
+}
+
+fn commit_cow_seen(
+    target: &mut CowArc<mono_proto_types::collections::HashSet<(i64, i32)>>,
+    before: &CowArc<mono_proto_types::collections::HashSet<(i64, i32)>>,
+    incoming: CowArc<mono_proto_types::collections::HashSet<(i64, i32)>>,
+) -> bool {
+    if incoming.ptr_eq(before) {
+        return false;
+    }
+    if target.ptr_eq(before) {
+        let changed = *incoming != **before;
+        if changed {
+            *target = incoming;
+        }
+        return changed;
+    }
+    let before_len = target.len();
+    target.make_mut().extend(incoming.iter().copied());
+    target.len() != before_len
+}
 
 pub fn interactive_request_pending(client: &Client) -> bool {
     client.interactive_waiters.load(Ordering::Acquire) != 0
@@ -108,23 +147,29 @@ pub fn with_client_mut_binding<T>(
         &mono_proto_runtime::rpc::SystemClock,
         negotiate,
     )?;
-    let mut state = {
+    let (mut state, before_peers, before_media, before_channel_pts, before_recovery, before_seen, before_dc_auth_keys) = {
         let d = client.data.lock();
-        ClientState {
+        let before_peers = d.peers.share();
+        let before_media = d.media.share();
+        let before_channel_pts = d.channel_pts.share();
+        let before_recovery = d.channel_recovery.share();
+        let before_seen = d.seen_messages.share();
+        let before_dc_auth_keys = d.dc_auth_keys.share();
+        let state = ClientState {
             api_id: d.api_id,
             api_hash: d.api_hash.clone(),
             session_path: d.session_path.clone(),
             snapshot: io.snapshot.clone(),
             user_id: d.user_id,
-            peers: d.peers.clone(),
+            peers: before_peers.share(),
             updates: d.updates.clone(),
-            media: d.media.clone(),
+            media: before_media.share(),
             updates_started: d.updates_started,
-            channel_pts: d.channel_pts.clone(),
-            channel_recovery: d.channel_recovery.clone(),
+            channel_pts: before_channel_pts.share(),
+            channel_recovery: before_recovery.share(),
             flood_wait_owner: d.user_id,
             channel_flood_until: d.channel_flood_until.clone(),
-            seen_messages: d.seen_messages.clone(),
+            seen_messages: before_seen.share(),
             logout_tokens: d.logout_tokens.clone(),
             new_session: d.new_session.clone(),
             session_dead: d.session_dead,
@@ -134,23 +179,27 @@ pub fn with_client_mut_binding<T>(
             permanent: (io.temp_expires_at != 0 || io.perm_key.is_some())
                 .then(|| d.home_snapshot.clone()),
             temp_expires_at: io.temp_expires_at,
-            dc_auth_keys: d.dc_auth_keys.clone(),
+            dc_auth_keys: before_dc_auth_keys.share(),
             journal: Arc::clone(&d.journal),
-        }
+        };
+        (
+            state,
+            before_peers,
+            before_media,
+            before_channel_pts,
+            before_recovery,
+            before_seen,
+            before_dc_auth_keys,
+        )
     };
     mono_proto_runtime::rpc::set_use_test_dc(state.test_dc);
     mono_proto_runtime::rpc::clear_new_session_metadata();
-    let before_peers = state.peers.clone();
-    let before_media = state.media.clone();
-    let before_channel_pts = state.channel_pts.clone();
-    let before_recovery = state.channel_recovery.clone();
     let before_user_id = state.user_id;
     let before_updates = state.updates.clone();
     let before_logout = state.logout_tokens.clone();
     let before_new_session = state.new_session.clone();
     let before_dead = state.session_dead;
     let before_test_dc = state.test_dc;
-    let before_dc_auth_keys = state.dc_auth_keys.clone();
     let mut slot = io.transport.take();
     let before_snapshot = io.snapshot.clone();
     let result = with_client_transport(&client, &mut slot, || f(&mut state));
@@ -245,25 +294,38 @@ pub fn with_client_mut_binding<T>(
             }
             true
         } else {
-            let peers_changed = merge_changed_entries(&mut d.peers, &before_peers, state.peers);
-            let media_changed = merge_changed_entries(&mut d.media, &before_media, state.media);
-            let channels_changed =
-                merge_changed_entries(&mut d.channel_pts, &before_channel_pts, state.channel_pts);
-            let recovery_changed = state.channel_recovery != before_recovery
-                && merge_changed_entries(
-                    &mut d.channel_recovery,
-                    &before_recovery,
-                    state.channel_recovery,
-                );
-            let seen_before = d.seen_messages.len();
-            d.seen_messages.extend(state.seen_messages);
+            let peers_changed = commit_cow_field(
+                &mut d.peers,
+                &before_peers,
+                state.peers,
+                merge_changed_entries,
+            );
+            let media_changed = commit_cow_field(
+                &mut d.media,
+                &before_media,
+                state.media,
+                merge_changed_entries,
+            );
+            let channels_changed = commit_cow_field(
+                &mut d.channel_pts,
+                &before_channel_pts,
+                state.channel_pts,
+                merge_changed_entries,
+            );
+            let recovery_changed = commit_cow_field(
+                &mut d.channel_recovery,
+                &before_recovery,
+                state.channel_recovery,
+                merge_changed_entries,
+            );
+            let seen_changed = commit_cow_seen(&mut d.seen_messages, &before_seen, state.seen_messages);
             d.updates = prefer_newer_cursor(d.updates.clone(), state.updates);
             d.updates_started |= state.updates_started;
             peers_changed
                 || media_changed
                 || channels_changed
                 || recovery_changed
-                || seen_before != d.seen_messages.len()
+                || seen_changed
                 || updates_changed
         };
         d.logout_tokens = state.logout_tokens;
@@ -382,6 +444,12 @@ pub fn with_read_lane<T>(
         if d.session_dead || d.home_session_id != home_session_id {
             None
         } else {
+            let before_peers = d.peers.share();
+            let before_media = d.media.share();
+            let before_channel_pts = d.channel_pts.share();
+            let before_recovery = d.channel_recovery.share();
+            let before_seen = d.seen_messages.share();
+            let before_dc_auth_keys = d.dc_auth_keys.share();
             Some((
                 ClientState {
                     api_id: d.api_id,
@@ -389,15 +457,15 @@ pub fn with_read_lane<T>(
                     session_path: d.session_path.clone(),
                     snapshot: io.snapshot.clone(),
                     user_id: d.user_id,
-                    peers: d.peers.clone(),
+                    peers: before_peers.share(),
                     updates: d.updates.clone(),
-                    media: d.media.clone(),
+                    media: before_media.share(),
                     updates_started: d.updates_started,
-                    channel_pts: d.channel_pts.clone(),
-                    channel_recovery: d.channel_recovery.clone(),
+                    channel_pts: before_channel_pts.share(),
+                    channel_recovery: before_recovery.share(),
                     flood_wait_owner: d.user_id,
                     channel_flood_until: d.channel_flood_until.clone(),
-                    seen_messages: d.seen_messages.clone(),
+                    seen_messages: before_seen.share(),
                     logout_tokens: d.logout_tokens.clone(),
                     new_session: d.new_session.clone(),
                     session_dead: d.session_dead,
@@ -407,14 +475,29 @@ pub fn with_read_lane<T>(
                     permanent: (io.temp_expires_at != 0 || io.perm_key.is_some())
                         .then(|| d.home_snapshot.clone()),
                     temp_expires_at: io.temp_expires_at,
-                    dc_auth_keys: d.dc_auth_keys.clone(),
+                    dc_auth_keys: before_dc_auth_keys.share(),
                     journal: Arc::clone(&d.journal),
                 },
                 d.home_time_offset,
+                before_peers,
+                before_media,
+                before_channel_pts,
+                before_recovery,
+                before_seen,
+                before_dc_auth_keys,
             ))
         }
     };
-    let (mut state, before_home_time_offset) = match built {
+    let (
+        mut state,
+        before_home_time_offset,
+        before_peers,
+        before_media,
+        before_channel_pts,
+        before_recovery,
+        before_seen,
+        before_dc_auth_keys,
+    ) = match built {
         Some(state) => state,
         None => {
             drop(io);
@@ -423,11 +506,6 @@ pub fn with_read_lane<T>(
     };
     mono_proto_runtime::rpc::set_use_test_dc(state.test_dc);
     mono_proto_runtime::rpc::clear_new_session_metadata();
-    let before_peers = state.peers.clone();
-    let before_media = state.media.clone();
-    let before_channel_pts = state.channel_pts.clone();
-    let before_recovery = state.channel_recovery.clone();
-    let before_dc_auth_keys = state.dc_auth_keys.clone();
     let mut slot = io.transport.take();
     let before_snapshot = io.snapshot.clone();
     let result = EXTRA_READ_LANE.with(|cell| {
@@ -483,18 +561,31 @@ pub fn with_read_lane<T>(
         if d.home_session_id == home_session_id && !d.session_dead {
             // Keep the three-way baselines: a stale, unchanged read must not
             // overwrite a concurrent lane's entries or manufacture a save.
-            let peers_changed = merge_changed_entries(&mut d.peers, &before_peers, state.peers);
-            let media_changed = merge_changed_entries(&mut d.media, &before_media, state.media);
-            let channels_changed =
-                merge_changed_entries(&mut d.channel_pts, &before_channel_pts, state.channel_pts);
-            let recovery_changed = state.channel_recovery != before_recovery
-                && merge_changed_entries(
-                    &mut d.channel_recovery,
-                    &before_recovery,
-                    state.channel_recovery,
-                );
-            let seen_before = d.seen_messages.len();
-            d.seen_messages.extend(state.seen_messages);
+            let peers_changed = commit_cow_field(
+                &mut d.peers,
+                &before_peers,
+                state.peers,
+                merge_changed_entries,
+            );
+            let media_changed = commit_cow_field(
+                &mut d.media,
+                &before_media,
+                state.media,
+                merge_changed_entries,
+            );
+            let channels_changed = commit_cow_field(
+                &mut d.channel_pts,
+                &before_channel_pts,
+                state.channel_pts,
+                merge_changed_entries,
+            );
+            let recovery_changed = commit_cow_field(
+                &mut d.channel_recovery,
+                &before_recovery,
+                state.channel_recovery,
+                merge_changed_entries,
+            );
+            let seen_changed = commit_cow_seen(&mut d.seen_messages, &before_seen, state.seen_messages);
             let updates = prefer_newer_cursor(d.updates.clone(), state.updates);
             let updates_changed = d.updates != updates;
             d.updates = updates;
@@ -530,8 +621,9 @@ pub fn with_read_lane<T>(
                 d.home_time_offset = state.snapshot.time_offset_micros;
                 d.home_snapshot.time_offset_micros = state.snapshot.time_offset_micros;
             }
-            let keys_changed =
-                before_dc_auth_keys != state.dc_auth_keys && d.dc_auth_keys != state.dc_auth_keys;
+            let keys_changed = !state.dc_auth_keys.ptr_eq(&before_dc_auth_keys)
+                && *before_dc_auth_keys != *state.dc_auth_keys
+                && d.dc_auth_keys != state.dc_auth_keys;
             if keys_changed {
                 d.dc_auth_keys = state.dc_auth_keys;
             }
@@ -539,7 +631,7 @@ pub fn with_read_lane<T>(
                 || media_changed
                 || channels_changed
                 || recovery_changed
-                || seen_before != d.seen_messages.len()
+                || seen_changed
                 || updates_changed
                 || started_changed
                 || tokens_changed

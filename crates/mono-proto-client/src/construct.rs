@@ -137,6 +137,22 @@ fn build_client(
             perm_key: None,
         })
     });
+    let media_gate = scheduler::LaneGate::new();
+    let media_lanes: mono_proto_types::collections::SmallVec<[Lane; scheduler::MAX_MEDIA_LANES]> =
+        media_snapshots
+            .into_iter()
+            .map(|snapshot| {
+                let lane = Lane::new(SessionIo {
+                    snapshot,
+                    pending_push: Default::default(),
+                    transport: None,
+                    temp_expires_at: 0,
+                    perm_key: None,
+                });
+                lane.gate.set_parent_gate(&media_gate);
+                lane
+            })
+            .collect();
     let handle = CLIENTS.next_handle();
     CLIENTS.lock().insert(
         handle,
@@ -149,20 +165,20 @@ fn build_client(
                 api_hash,
                 session_path: path,
                 user_id,
-                peers,
+                peers: crate::state::CowArc::new(peers),
                 updates,
-                media,
+                media: crate::state::CowArc::new(media),
                 updates_started: false,
                 difference_flood_wait: None,
                 session_dead,
                 session_dead_reason: None,
                 last_history_chat_id: 0,
                 explicit_update_dialog: false,
-                channel_pts,
-                channel_recovery,
+                channel_pts: crate::state::CowArc::new(channel_pts),
+                channel_recovery: crate::state::CowArc::new(channel_recovery),
                 channel_flood_until,
                 channel_flood_waits: HashMap::default(),
-                seen_messages,
+                seen_messages: crate::state::CowArc::new(seen_messages),
                 logout_tokens,
                 new_session,
                 home_snapshot: snapshot.clone(),
@@ -173,7 +189,7 @@ fn build_client(
                 home_time_offset: snapshot.time_offset_micros,
                 test_dc,
                 last_inline: None,
-                dc_auth_keys,
+                dc_auth_keys: crate::state::CowArc::new(dc_auth_keys),
                 dc_temp_auth: HashMap::new(),
                 persist_epoch: 0,
                 persisted_epoch: 0,
@@ -215,25 +231,17 @@ fn build_client(
                     perm_key: None,
                 }),
             ],
-            media: media_snapshots
-                .into_iter()
-                .map(|snapshot| {
-                    Lane::new(SessionIo {
-                        snapshot,
-                        pending_push: Default::default(),
-                        transport: None,
-                        temp_expires_at: 0,
-                        perm_key: None,
-                    })
-                })
-                .collect(),
+            media: media_lanes,
             upload: upload_lanes,
+            upload_wake: scheduler::WakeSignal::new(),
             file_cleanup_running: AtomicBool::new(false),
             media_open: std::sync::atomic::AtomicUsize::new(1),
-            media_gate: scheduler::LaneGate::new(),
+            media_gate,
             persist_queued: AtomicBool::new(false),
             persist_running: AtomicBool::new(false),
             persist_exhausted: AtomicBool::new(false),
+            persist_worker: Mutex::new(Default::default()),
+            persist_wake: parking_lot::Condvar::new(),
             interactive_waiters: AtomicU64::new(0),
             active_update_request: Mutex::new(Default::default()),
         }),

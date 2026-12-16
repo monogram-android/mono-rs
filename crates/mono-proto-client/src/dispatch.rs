@@ -1620,7 +1620,7 @@ fn replacement_source(
             ));
         }
     };
-    Ok((dto, index, spoiler, ttl, message.invert_media.is_some()))
+    Ok((dto, index.into_owned(), spoiler, ttl, message.invert_media.is_some()))
 }
 
 pub fn replace_uploaded_media(
@@ -1712,7 +1712,7 @@ pub fn replace_uploaded_media(
                             "replacement album identity changed".into(),
                         ));
                     }
-                    state.media = index;
+                    state.media = index.into();
                     Ok(edited)
                 })
             })

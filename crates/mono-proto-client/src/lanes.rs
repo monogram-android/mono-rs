@@ -124,12 +124,14 @@ pub fn lock_media_lane(client: &Client) -> Result<LaneLease<'_>, MtprotoError> {
     match scheduler::family(class) {
         scheduler::LaneFamily::Media => {
             let cap = client.policy.account_media_lanes();
+            let _request_wake = client.media_gate.register_request_wake();
             let waiter = client.media_gate.enqueue(class)?;
             loop {
+                let generation = client.media_gate.generation();
                 mono_proto_runtime::request_control::check()
                     .map_err(|e| MtprotoError::Message(e.to_string()))?;
                 if !waiter.is_next() {
-                    waiter.wait();
+                    waiter.wait_generation(generation);
                     continue;
                 }
                 let open = client.media_open.load(Ordering::Acquire).min(cap);
@@ -147,7 +149,7 @@ pub fn lock_media_lane(client: &Client) -> Result<LaneLease<'_>, MtprotoError> {
                     );
                     continue;
                 }
-                waiter.wait();
+                waiter.wait_generation(generation);
             }
         }
         scheduler::LaneFamily::Read => Err(MtprotoError::Message(
@@ -187,11 +189,35 @@ pub fn close_idle_file_transports(client: &Client, now: std::time::Instant) -> b
     pending
 }
 
+pub struct UploadLaneLease<'a> {
+    guard: parking_lot::MutexGuard<'a, SessionIo>,
+    wake: &'a scheduler::WakeSignal,
+}
+
+impl std::ops::Deref for UploadLaneLease<'_> {
+    type Target = SessionIo;
+    fn deref(&self) -> &SessionIo {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for UploadLaneLease<'_> {
+    fn deref_mut(&mut self) -> &mut SessionIo {
+        &mut self.guard
+    }
+}
+
+impl Drop for UploadLaneLease<'_> {
+    fn drop(&mut self) {
+        self.wake.notify_all();
+    }
+}
+
 #[cfg(test)]
 pub fn lock_upload_lane(
     client: &Client,
     pfs: bool,
-) -> Result<parking_lot::MutexGuard<'_, SessionIo>, MtprotoError> {
+) -> Result<UploadLaneLease<'_>, MtprotoError> {
     lock_upload_lane_checked(client, pfs, || Ok(()))
 }
 
@@ -199,8 +225,10 @@ pub fn lock_upload_lane_checked(
     client: &Client,
     pfs: bool,
     check: impl Fn() -> Result<(), MtprotoError>,
-) -> Result<parking_lot::MutexGuard<'_, SessionIo>, MtprotoError> {
+) -> Result<UploadLaneLease<'_>, MtprotoError> {
+    let _request_wake = client.upload_wake.register_request_wake();
     loop {
+        let generation = client.upload_wake.generation();
         check()?;
         mono_proto_runtime::request_control::check()
             .map_err(|e| MtprotoError::Message(e.to_string()))?;
@@ -209,9 +237,9 @@ pub fn lock_upload_lane_checked(
             .wait(std::time::Duration::ZERO)
             .map_err(|e| MtprotoError::Message(e.to_string()))?;
         for lane in &client.upload {
-            if let Some(io) = lane.io.try_lock()
-                && io.perm_key.is_some()
-                && crate::bind_temp::temp_key_valid(&io.snapshot, io.temp_expires_at)
+            if let Some(guard) = lane.io.try_lock()
+                && guard.perm_key.is_some()
+                && crate::bind_temp::temp_key_valid(&guard.snapshot, guard.temp_expires_at)
             {
                 mono_proto_runtime::request_control::check()
                     .map_err(|e| MtprotoError::Message(e.to_string()))?;
@@ -219,12 +247,15 @@ pub fn lock_upload_lane_checked(
                     .connections
                     .wait(std::time::Duration::ZERO)
                     .map_err(|e| MtprotoError::Message(e.to_string()))?;
-                return Ok(io);
+                return Ok(UploadLaneLease {
+                    guard,
+                    wake: &client.upload_wake,
+                });
             }
         }
         for (index, lane) in client.upload.iter().enumerate() {
             if (pfs || index == 0)
-                && let Some(io) = lane.io.try_lock()
+                && let Some(guard) = lane.io.try_lock()
             {
                 mono_proto_runtime::request_control::check()
                     .map_err(|e| MtprotoError::Message(e.to_string()))?;
@@ -232,10 +263,15 @@ pub fn lock_upload_lane_checked(
                     .connections
                     .wait(std::time::Duration::ZERO)
                     .map_err(|e| MtprotoError::Message(e.to_string()))?;
-                return Ok(io);
+                return Ok(UploadLaneLease {
+                    guard,
+                    wake: &client.upload_wake,
+                });
             }
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        client
+            .upload_wake
+            .wait_for(generation, std::time::Duration::from_millis(50));
     }
 }
 
@@ -400,6 +436,10 @@ pub fn acquire_lane_family<'a>(
             counted = true;
             mono_proto_media::perf::count(wait_counter);
         }
-        family_wait.wait(generation);
+        let aging = waiters
+            .iter()
+            .filter_map(|(_, waiter)| waiter.next_aging_delay())
+            .min();
+        family_wait.wait_for_aging(generation, aging);
     }
 }

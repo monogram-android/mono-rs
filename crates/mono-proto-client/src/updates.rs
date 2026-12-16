@@ -285,13 +285,16 @@ impl DrainSync {
 
 struct AppliedDrain {
     sync: DrainSync,
-    peers: HashMap<i64, mono_proto_types::peers::CachedPeer>,
-    before_peers: HashMap<i64, mono_proto_types::peers::CachedPeer>,
-    media: mono_proto_media::media::MediaIndex,
-    before_media: mono_proto_media::media::MediaIndex,
-    channel_pts: HashMap<i64, i32>,
-    recovery: VecDeque<ChannelRecovery>,
-    seen_messages: HashSet<(i64, i32)>,
+    peers: crate::state::CowArc<HashMap<i64, mono_proto_types::peers::CachedPeer>>,
+    before_peers: crate::state::CowArc<HashMap<i64, mono_proto_types::peers::CachedPeer>>,
+    media: crate::state::CowArc<mono_proto_media::media::MediaIndex>,
+    before_media: crate::state::CowArc<mono_proto_media::media::MediaIndex>,
+    channel_pts: crate::state::CowArc<HashMap<i64, i32>>,
+    before_channel_pts: crate::state::CowArc<HashMap<i64, i32>>,
+    recovery: crate::state::CowArc<VecDeque<ChannelRecovery>>,
+    before_recovery: crate::state::CowArc<VecDeque<ChannelRecovery>>,
+    seen_messages: crate::state::CowArc<HashSet<(i64, i32)>>,
+    before_seen_messages: crate::state::CowArc<HashSet<(i64, i32)>>,
     admitted_push_messages: Vec<AdmittedPush>,
     lazy_queue: HashSet<i64>,
     lazy_retry_at: Option<(Instant, Duration)>,
@@ -1252,6 +1255,9 @@ fn drain_updates_with_lazy(
         let mut media;
         let mut channel_pts;
         let mut seen_messages;
+        let before_channel_pts;
+        let before_recovery;
+        let before_seen_messages;
         let mut lazy_queue;
         let mut lazy_retry_at;
         let lazy_enabled;
@@ -1271,19 +1277,22 @@ fn drain_updates_with_lazy(
             {
                 return Err(expired_session_lease());
             }
-            recovery = d.channel_recovery.clone();
-            peers = d.peers.clone();
-            media = d.media.clone();
-            channel_pts = d.channel_pts.clone();
-            seen_messages = d.seen_messages.clone();
+            recovery = d.channel_recovery.share();
+            peers = d.peers.share();
+            media = d.media.share();
+            channel_pts = d.channel_pts.share();
+            seen_messages = d.seen_messages.share();
+            before_channel_pts = channel_pts.share();
+            before_recovery = recovery.share();
+            before_seen_messages = seen_messages.share();
             lazy_queue = d.lazy_channel_recovery.clone();
             lazy_retry_at = d.lazy_retry_at;
             lazy_enabled = d.lazy_channel_updates;
             lazy_exceptions = d.lazy_sync_exceptions.clone();
             previous_gap = gap_scope.and(d.global_gap_trace.observation);
         }
-        let before_peers = peers.clone();
-        let before_media = media.clone();
+        let before_peers = peers.share();
+        let before_media = media.share();
         let mut live = cursor;
         let mut pending_channels = Vec::new();
         let mut stopped_channel = None;
@@ -1858,8 +1867,11 @@ fn drain_updates_with_lazy(
                 media,
                 before_media,
                 channel_pts,
+                before_channel_pts,
                 recovery,
+                before_recovery,
                 seen_messages,
+                before_seen_messages,
                 admitted_push_messages,
                 lazy_queue,
                 lazy_retry_at,
@@ -1931,9 +1943,15 @@ fn drain_updates_with_lazy(
             io.transport = None;
             return Err(expired_session_lease());
         }
-        applied
+        if applied
             .recovery
-            .retain(|entry| !entry.watching || entry.chat_id == d.last_history_chat_id);
+            .iter()
+            .any(|entry| entry.watching && entry.chat_id != d.last_history_chat_id)
+        {
+            applied
+                .recovery
+                .retain(|entry| !entry.watching || entry.chat_id == d.last_history_chat_id);
+        }
         let current_catch_up = io
             .transport
             .as_ref()
@@ -1957,10 +1975,18 @@ fn drain_updates_with_lazy(
                 && !is_syncing_now
                 && io.pending_push.is_empty()
         });
-        let peers_changed =
-            merge_changed_entries(&mut d.peers, &applied.before_peers, applied.peers);
-        let media_changed =
-            merge_changed_entries(&mut d.media, &applied.before_media, applied.media);
+        let peers_changed = crate::access::commit_cow_field(
+            &mut d.peers,
+            &applied.before_peers,
+            applied.peers,
+            merge_changed_entries,
+        );
+        let media_changed = crate::access::commit_cow_field(
+            &mut d.media,
+            &applied.before_media,
+            applied.media,
+            merge_changed_entries,
+        );
         let next_cursor = prefer_newer_cursor(d.updates.clone(), applied.cursor);
         sync_event = applied.sync.finish(&mut d.is_syncing, is_syncing_now);
         let durable_events: Vec<UpdateEventDto>;
@@ -2001,19 +2027,27 @@ fn drain_updates_with_lazy(
                 scope.count("updates.global_gap.page_without_durable_events");
             }
         }
+        let channel_pts_changed = !applied.channel_pts.ptr_eq(&applied.before_channel_pts)
+            && d.channel_pts != applied.channel_pts;
+        let recovery_changed = !applied.recovery.ptr_eq(&applied.before_recovery)
+            && d.channel_recovery != applied.recovery;
+        let seen_changed = !applied.seen_messages.ptr_eq(&applied.before_seen_messages)
+            && d.seen_messages != applied.seen_messages;
         persist_needed = journal_batch.is_some()
             || new_session.is_some()
             || peers_changed
             || media_changed
-            || d.channel_pts != applied.channel_pts
-            || d.channel_recovery != applied.recovery
-            || d.seen_messages != applied.seen_messages
+            || channel_pts_changed
+            || recovery_changed
+            || seen_changed
             || next_cursor != d.updates;
         if persist_needed {
             d.persist_epoch = d.persist_epoch.saturating_add(1);
         }
         d.updates = next_cursor;
-        d.channel_pts = applied.channel_pts;
+        if channel_pts_changed {
+            d.channel_pts = applied.channel_pts;
+        }
         if !d.recovery_ages.channel.is_empty() {
             let pending: HashSet<_> = applied
                 .recovery
@@ -2028,8 +2062,12 @@ fn drain_updates_with_lazy(
                 .lazy
                 .retain(|id, _| applied.lazy_queue.contains(id));
         }
-        d.channel_recovery = applied.recovery;
-        d.seen_messages = applied.seen_messages;
+        if recovery_changed {
+            d.channel_recovery = applied.recovery;
+        }
+        if seen_changed {
+            d.seen_messages = applied.seen_messages;
+        }
         d.lazy_channel_recovery = applied.lazy_queue;
         d.lazy_retry_at = applied.lazy_retry_at;
         if applied.stopped_channel == Some(d.last_history_chat_id) {
@@ -2045,6 +2083,12 @@ fn drain_updates_with_lazy(
         if io.snapshot.dc_id == d.home_dc && io.snapshot.auth_key == d.home_auth_key {
             d.home_salt = io.snapshot.server_salt;
             d.home_time_offset = io.snapshot.time_offset_micros;
+            if io.temp_expires_at == 0 && io.perm_key.is_none() {
+                d.home_snapshot = io.snapshot.clone();
+            } else {
+                d.home_snapshot.server_salt = io.snapshot.server_salt;
+                d.home_snapshot.time_offset_micros = io.snapshot.time_offset_micros;
+            }
         }
     }
     drop(io);

@@ -37,8 +37,8 @@ fn read_fixture(count: usize) -> (TempDir, Handle, Arc<Client>, usize) {
         data.user_id = session.user_id;
         data.home_auth_key = home.auth_key.clone();
         data.home_snapshot = home.clone();
-        data.peers = session.peers;
-        data.media = media;
+        data.peers = session.peers.into();
+        data.media = media.into();
     }
     // Every lane is already bound to the synthetic permanent identity. No live
     // transport exists and the timed closures only return local data.

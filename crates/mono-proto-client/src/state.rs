@@ -10,14 +10,66 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[derive(Debug, Default, Eq, PartialEq)]
+pub struct CowArc<T>(pub Arc<T>);
+
+impl<T> CowArc<T> {
+    pub fn new(value: T) -> Self {
+        Self(Arc::new(value))
+    }
+
+    pub fn share(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl<T: Clone> CowArc<T> {
+    pub fn make_mut(&mut self) -> &mut T {
+        Arc::make_mut(&mut self.0)
+    }
+
+    pub fn into_owned(self) -> T {
+        Arc::try_unwrap(self.0).unwrap_or_else(|arc| (*arc).clone())
+    }
+}
+
+impl<T: Clone> Clone for CowArc<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T> From<T> for CowArc<T> {
+    fn from(value: T) -> Self {
+        Self::new(value)
+    }
+}
+
+impl<T> std::ops::Deref for CowArc<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: Clone> std::ops::DerefMut for CowArc<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
 pub struct ClientData {
     pub api_id: i32,
     pub api_hash: String,
     pub session_path: PathBuf,
     pub user_id: Option<i64>,
-    pub peers: HashMap<i64, CachedPeer>,
+    pub peers: CowArc<HashMap<i64, CachedPeer>>,
     pub updates: Option<UpdatesStateDto>,
-    pub media: MediaIndex,
+    pub media: CowArc<MediaIndex>,
     pub updates_started: bool,
     pub difference_flood_wait: Option<(std::time::Instant, std::time::Duration)>,
     pub session_dead: bool,
@@ -25,12 +77,12 @@ pub struct ClientData {
     pub session_dead_reason: Option<String>,
     pub last_history_chat_id: i64,
     pub explicit_update_dialog: bool,
-    pub channel_pts: HashMap<i64, i32>,
-    pub channel_recovery: VecDeque<ChannelRecovery>,
+    pub channel_pts: CowArc<HashMap<i64, i32>>,
+    pub channel_recovery: CowArc<VecDeque<ChannelRecovery>>,
     // Independent of queue entries, which can be promoted, dropped, or recreated.
     pub channel_flood_until: HashMap<i64, u64>,
     pub channel_flood_waits: HashMap<i64, (Instant, Duration)>,
-    pub seen_messages: HashSet<(i64, i32)>,
+    pub seen_messages: CowArc<HashSet<(i64, i32)>>,
     pub logout_tokens: Vec<Vec<u8>>,
     pub new_session: Option<NewSessionMetadata>,
     pub home_snapshot: Snapshot,
@@ -42,7 +94,7 @@ pub struct ClientData {
     pub test_dc: bool,
     pub last_inline: Option<LastInlineQuery>,
     /// Imported foreign-DC master keys. Not a temporary PFS cache.
-    pub dc_auth_keys: HashMap<i32, DcAuthKey>,
+    pub dc_auth_keys: CowArc<HashMap<i32, DcAuthKey>>,
     /// Bound temporary keys for media lanes. Process-local; never persisted.
     pub dc_temp_auth: HashMap<i32, DcTempAuth>,
     pub persist_epoch: u64,
@@ -81,13 +133,13 @@ pub struct ClientState {
     pub session_path: PathBuf,
     pub snapshot: Snapshot,
     pub user_id: Option<i64>,
-    pub peers: HashMap<i64, CachedPeer>,
+    pub peers: CowArc<HashMap<i64, CachedPeer>>,
     pub updates: Option<UpdatesStateDto>,
-    pub media: MediaIndex,
+    pub media: CowArc<MediaIndex>,
     pub updates_started: bool,
-    pub channel_pts: HashMap<i64, i32>,
-    pub channel_recovery: VecDeque<ChannelRecovery>,
-    pub seen_messages: HashSet<(i64, i32)>,
+    pub channel_pts: CowArc<HashMap<i64, i32>>,
+    pub channel_recovery: CowArc<VecDeque<ChannelRecovery>>,
+    pub seen_messages: CowArc<HashSet<(i64, i32)>>,
     pub logout_tokens: Vec<Vec<u8>>,
     pub new_session: Option<NewSessionMetadata>,
     /// Account at capture, since an auth RPC can persist a new user before merging.
@@ -101,7 +153,7 @@ pub struct ClientState {
     /// Set while the live snapshot uses a PFS temp key. Disk writes keep this key.
     pub permanent: Option<Snapshot>,
     pub temp_expires_at: i32,
-    pub dc_auth_keys: HashMap<i32, DcAuthKey>,
+    pub dc_auth_keys: CowArc<HashMap<i32, DcAuthKey>>,
     pub journal: Arc<UpdateJournal>,
 }
 

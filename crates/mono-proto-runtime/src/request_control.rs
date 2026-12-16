@@ -91,7 +91,7 @@ pub fn promote(id: u64, class: crate::request_class::RequestClass) {
     wake_gates(id);
 }
 
-pub(crate) struct GateWakeRegistration {
+pub struct GateWakeRegistration {
     id: u64,
     gate: Arc<GateQueue>,
 }

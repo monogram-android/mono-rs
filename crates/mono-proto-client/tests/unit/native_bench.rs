@@ -28,8 +28,8 @@ fn native_bench_read_lane_and_snapshot_projection() {
         d.user_id = Some(42);
         d.home_auth_key = home.auth_key.clone();
         d.home_snapshot = home.clone();
-        d.peers = peers.clone();
-        d.media = media.clone();
+        d.peers = peers.clone().into();
+        d.media = media.clone().into();
     }
     for lane in &client.rpc {
         let mut io = lane.io.lock();

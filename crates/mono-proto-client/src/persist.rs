@@ -103,23 +103,23 @@ pub fn persist(state: &mut ClientState) -> Result<(), MtprotoError> {
     let session = ClientSession {
         snapshot: durable_snapshot(state),
         user_id: state.user_id,
-        peers: state.peers.clone(),
+        peers: (*state.peers).clone(),
         updates: state.updates.clone(),
         media,
         media_order,
-        channel_pts: state.channel_pts.clone(),
-        channel_recovery: state.channel_recovery.clone(),
+        channel_pts: (*state.channel_pts).clone(),
+        channel_recovery: (*state.channel_recovery).clone(),
         channel_flood_until: if state.user_id.is_some() && state.user_id == state.flood_wait_owner {
             state.channel_flood_until.clone()
         } else {
             Default::default()
         },
-        seen_messages: state.seen_messages.clone(),
+        seen_messages: (*state.seen_messages).clone(),
         logout_tokens: state.logout_tokens.clone(),
         new_session: state.new_session.clone(),
         session_dead: state.session_dead,
         test_dc: state.test_dc,
-        dc_auth_keys: state.dc_auth_keys.clone(),
+        dc_auth_keys: (*state.dc_auth_keys).clone(),
         journal: journal_to_save((*state.journal).clone(), live_journal(&state.session_path)),
     };
     let clock = persist_generation(&state.session_path);
@@ -176,70 +176,125 @@ fn persist_updates_data_inner(
     session_id: i64,
     origin: Option<SessionSaveOrigin>,
 ) -> Result<bool, MtprotoError> {
-    // Copy under the home lane, then release it before the disk write. Chat
-    // opens, media, and channel info share that lane and were waiting out the
-    // whole save.
-    let (path, session, journal, epoch, generation, gap_scope) = {
-        let main_wait = persist_metric!(origin, "main_wait", perf::span);
-        let main = client.main.lock();
-        drop(main_wait);
-        let data_wait = persist_metric!(origin, "data_wait", perf::span);
-        let mut d = client.data.lock();
-        drop(data_wait);
+    // Capture O(1) CowArc shares under `client.data`, avoiding blocking behind
+    // active main-lane RPCs whenever `home_snapshot` is already synchronized.
+    let (
+        path,
+        mut snapshot,
+        user_id,
+        peers,
+        updates,
+        mut media_cow,
+        channel_pts,
+        channel_recovery,
+        channel_flood_until,
+        seen_messages,
+        logout_tokens,
+        new_session,
+        session_dead,
+        test_dc,
+        dc_auth_keys,
+        journal,
+        epoch,
+        generation,
+        gap_scope,
+    ) = {
+        let _main_wait = persist_metric!(origin, "main_wait", perf::span);
+        let (main, d) = {
+            let main = client.main.try_lock();
+            let data_wait = persist_metric!(origin, "data_wait", perf::span);
+            let d = client.data.lock();
+            drop(data_wait);
+            let home_ok = d.home_auth_key.is_some()
+                && d.home_snapshot.auth_key == d.home_auth_key
+                && d.home_snapshot.session_id == d.home_session_id
+                && d.home_snapshot.dc_id == d.home_dc;
+            if main.is_none() && !home_ok {
+                drop(d);
+                let main = client.main.lock();
+                let d = client.data.lock();
+                (Some(main), d)
+            } else {
+                (main, d)
+            }
+        };
         let _snapshot = persist_metric!(origin, "snapshot", perf::span);
         if d.home_session_id != session_id {
             return Err(expired_session_lease());
         }
-        mono_proto_media::media::bound_media_index(&mut d.media);
-        let mut snapshot = if main.temp_expires_at != 0 || main.perm_key.is_some() {
-            if d.home_auth_key.is_none()
-                || d.home_snapshot.auth_key != d.home_auth_key
-                || d.home_snapshot.session_id != d.home_session_id
-                || d.home_snapshot.dc_id != d.home_dc
-            {
-                return Err(MtprotoError::Message(
-                    "permanent session identity unavailable".into(),
-                ));
+        let home_ok = d.home_auth_key.is_some()
+            && d.home_snapshot.auth_key == d.home_auth_key
+            && d.home_snapshot.session_id == d.home_session_id
+            && d.home_snapshot.dc_id == d.home_dc;
+        let mut snapshot = match main {
+            Some(ref main) if main.temp_expires_at == 0 && main.perm_key.is_none() => {
+                main.snapshot.clone()
             }
-            d.home_snapshot.clone()
-        } else {
-            main.snapshot.clone()
+            Some(_) => {
+                if !home_ok {
+                    return Err(MtprotoError::Message(
+                        "permanent session identity unavailable".into(),
+                    ));
+                }
+                d.home_snapshot.clone()
+            }
+            None => {
+                let mut snap = d.home_snapshot.clone();
+                snap.server_salt = d.home_salt;
+                snap
+            }
         };
         snapshot.time_offset_micros = d.home_time_offset;
-        let (media, media_order) = media_and_order_from_index(&d.media);
-        let session = ClientSession {
-            snapshot,
-            user_id: d.user_id,
-            peers: d.peers.clone(),
-            updates: d.updates.clone(),
-            media,
-            media_order,
-            channel_pts: d.channel_pts.clone(),
-            channel_recovery: d.channel_recovery.clone(),
-            channel_flood_until: d.channel_flood_until.clone(),
-            seen_messages: d.seen_messages.clone(),
-            logout_tokens: d.logout_tokens.clone(),
-            new_session: d.new_session.clone(),
-            session_dead: d.session_dead,
-            test_dc: d.test_dc,
-            dc_auth_keys: d.dc_auth_keys.clone(),
-            journal: d.journal.header_only(),
-        };
-        let journal = Arc::clone(&d.journal);
         let path = d.session_path.clone();
         let epoch = d.persist_epoch;
-        let gap_scope = d.global_gap_scope();
-        drop(d);
-        // Read the clock while the home lane is still held, so `persist`
-        // cannot commit this file between the copy and the snapshot.
         let generation = persist_generation(&path).load(Ordering::Acquire);
-        (path, session, journal, epoch, generation, gap_scope)
+        (
+            path,
+            snapshot,
+            d.user_id,
+            d.peers.share(),
+            d.updates.clone(),
+            d.media.share(),
+            d.channel_pts.share(),
+            d.channel_recovery.share(),
+            d.channel_flood_until.clone(),
+            d.seen_messages.share(),
+            d.logout_tokens.clone(),
+            d.new_session.clone(),
+            d.session_dead,
+            d.test_dc,
+            d.dc_auth_keys.share(),
+            Arc::clone(&d.journal),
+            epoch,
+            generation,
+            d.global_gap_scope(),
+        )
     };
-    let mut session = session;
-    {
+    let _ = &mut snapshot;
+    mono_proto_media::media::bound_media_index(media_cow.make_mut());
+    let (media, media_order) = media_and_order_from_index(&media_cow);
+    let journal_cloned = {
         let _clone = persist_metric!(origin, "journal_clone", perf::span);
-        session.journal = (*journal).clone();
-    }
+        (*journal).clone()
+    };
+    let session = ClientSession {
+        snapshot,
+        user_id,
+        peers: peers.into_owned(),
+        updates,
+        media,
+        media_order,
+        channel_pts: channel_pts.into_owned(),
+        channel_recovery: channel_recovery.into_owned(),
+        channel_flood_until,
+        seen_messages: seen_messages.into_owned(),
+        logout_tokens,
+        new_session,
+        session_dead,
+        test_dc,
+        dc_auth_keys: dc_auth_keys.into_owned(),
+        journal: journal_cloned,
+    };
     let clock = persist_generation(&path);
     let write_wait = persist_metric!(origin, "write_wait", perf::span);
     let _write = PERSIST_WRITE.lock();
@@ -349,11 +404,32 @@ fn persist_journal_with_origin(
 
 const JOURNAL_PERSIST_ATTEMPTS: u32 = 4;
 
+const PERSIST_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(150);
+
 /// Coalesce session writes so getHistory/getChats can return before disk I/O.
 /// In-memory state is already merged; this is crash recovery, not the RPC result.
 pub fn schedule_persist(client: &Arc<Client>, session_id: i64) {
-    client.persist_queued.store(true, Ordering::Release);
-    if client.persist_running.swap(true, Ordering::AcqRel) {
+    let should_spawn = {
+        let mut worker = client.persist_worker.lock();
+        if worker.stopped {
+            return;
+        }
+        worker.queued = true;
+        worker.target_session_id = session_id;
+        if !worker.flush_requested && worker.debounce_deadline.is_none() {
+            worker.debounce_deadline = Some(std::time::Instant::now() + PERSIST_DEBOUNCE);
+        }
+        worker.running = true;
+        client.persist_queued.store(true, Ordering::Release);
+        client.persist_running.store(true, Ordering::Release);
+        let spawn = !worker.worker_spawned;
+        if spawn {
+            worker.worker_spawned = true;
+        }
+        client.persist_wake.notify_all();
+        spawn
+    };
+    if !should_spawn {
         return;
     }
     let worker_client = Arc::clone(client);
@@ -363,7 +439,47 @@ pub fn schedule_persist(client: &Arc<Client>, session_id: i64) {
             let client = worker_client;
             let mut failures = 0_u32;
             loop {
-                client.persist_queued.store(false, Ordering::Release);
+                let (session_id, was_flush) = {
+                    let mut worker = client.persist_worker.lock();
+                    loop {
+                        if worker.stopped {
+                            worker.running = false;
+                            worker.queued = false;
+                            worker.flush_requested = false;
+                            worker.worker_spawned = false;
+                            client.persist_queued.store(false, Ordering::Release);
+                            client.persist_running.store(false, Ordering::Release);
+                            client.persist_wake.notify_all();
+                            return;
+                        }
+                        if !worker.queued {
+                            worker.running = false;
+                            worker.debounce_deadline = None;
+                            client.persist_running.store(false, Ordering::Release);
+                            client.persist_wake.notify_all();
+                            client.persist_wake.wait(&mut worker);
+                            continue;
+                        }
+                        if !worker.flush_requested
+                            && let Some(deadline) = worker.debounce_deadline
+                        {
+                            let now = std::time::Instant::now();
+                            if now < deadline {
+                                let _ = client.persist_wake.wait_for(&mut worker, deadline - now);
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    worker.queued = false;
+                    worker.debounce_deadline = None;
+                    let was_flush = worker.flush_requested;
+                    worker.flush_requested = false;
+                    worker.running = true;
+                    client.persist_queued.store(false, Ordering::Release);
+                    client.persist_running.store(true, Ordering::Release);
+                    (worker.target_session_id, was_flush)
+                };
                 let skip = {
                     let d = client.data.lock();
                     d.persist_epoch == d.persisted_epoch
@@ -378,40 +494,54 @@ pub fn schedule_persist(client: &Arc<Client>, session_id: i64) {
                     drop(span);
                     if result.as_ref().ok() == Some(&true) {
                         client.persist_exhausted.store(false, Ordering::Release);
-                    }
-                    if result.as_ref().ok() == Some(&false) {
+                        failures = 0;
+                    } else if result.as_ref().ok() == Some(&false) {
+                        let mut worker = client.persist_worker.lock();
+                        worker.queued = true;
+                        if was_flush {
+                            worker.flush_requested = true;
+                        }
                         client.persist_queued.store(true, Ordering::Release);
-                        continue;
-                    }
-                    if result.is_err() {
+                    } else if result.is_err() {
                         mono_proto_media::perf::count("persist_session.failed");
-                        client.persist_queued.store(true, Ordering::Release);
                         failures += 1;
                         if failures >= 4 || !session_lease_valid(&client.data.lock(), session_id) {
                             client.persist_exhausted.store(true, Ordering::Release);
+                            let mut worker = client.persist_worker.lock();
+                            worker.queued = false;
+                            worker.running = false;
+                            worker.flush_requested = false;
+                            client.persist_queued.store(false, Ordering::Release);
                             client.persist_running.store(false, Ordering::Release);
-                            break;
+                            client.persist_wake.notify_all();
+                            failures = 0;
+                            continue;
                         }
-                        std::thread::sleep(std::time::Duration::from_millis(100 * (1 << failures)));
-                        continue;
+                        let backoff = std::time::Duration::from_millis(100 * (1 << failures));
+                        let deadline = std::time::Instant::now() + backoff;
+                        let mut worker = client.persist_worker.lock();
+                        worker.queued = true;
+                        client.persist_queued.store(true, Ordering::Release);
+                        while !worker.stopped && !worker.flush_requested {
+                            let now = std::time::Instant::now();
+                            if now >= deadline {
+                                break;
+                            }
+                            let _ = client.persist_wake.wait_for(&mut worker, deadline - now);
+                        }
                     }
+                } else {
                     failures = 0;
                 }
-                if client.persist_queued.load(Ordering::Acquire) {
-                    continue;
-                }
-                client.persist_running.store(false, Ordering::Release);
-                if client.persist_queued.load(Ordering::Acquire)
-                    && !client.persist_running.swap(true, Ordering::AcqRel)
-                {
-                    continue;
-                }
-                break;
             }
         });
     if spawned.is_err() {
         mono_proto_media::perf::count("persist_session.spawn_failed");
+        let mut worker = client.persist_worker.lock();
+        worker.worker_spawned = false;
+        worker.running = false;
         client.persist_running.store(false, Ordering::Release);
+        client.persist_wake.notify_all();
     }
 }
 
@@ -421,12 +551,28 @@ mod tests;
 
 pub fn flush_persist(client: &Arc<Client>) {
     let session_id = client.data.lock().home_session_id;
-    schedule_persist(client, session_id);
-    let started = std::time::Instant::now();
-    while (client.persist_running.load(Ordering::Acquire)
-        || client.persist_queued.load(Ordering::Acquire))
-        && started.elapsed() < std::time::Duration::from_secs(2)
     {
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        let mut worker = client.persist_worker.lock();
+        if worker.stopped {
+            return;
+        }
+        worker.flush_requested = true;
+        worker.debounce_deadline = None;
     }
+    schedule_persist(client, session_id);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut worker = client.persist_worker.lock();
+    while (worker.running || worker.queued) && !worker.stopped {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let _ = client.persist_wake.wait_for(&mut worker, deadline - now);
+    }
+}
+
+pub(crate) fn stop_persist_worker(client: &Arc<Client>) {
+    let mut worker = client.persist_worker.lock();
+    worker.stopped = true;
+    client.persist_wake.notify_all();
 }

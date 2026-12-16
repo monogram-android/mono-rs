@@ -51,53 +51,68 @@ fn validate_ige(payload: &[u8], iv: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
-/// Encrypt complete blocks using AES-256-IGE.
-pub fn aes_ige_encrypt(payload: &[u8], key: &[u8], iv: &[u8]) -> Result<Vec<u8>, Error> {
+#[inline]
+fn xor_block(dst: &mut [u8; 16], src: &[u8; 16]) {
+    let a = u128::from_ne_bytes(*dst);
+    let b = u128::from_ne_bytes(*src);
+    *dst = (a ^ b).to_ne_bytes();
+}
+
+/// Encrypt complete blocks in place using AES-256-IGE.
+pub fn aes_ige_encrypt_in_place(payload: &mut [u8], key: &[u8], iv: &[u8]) -> Result<(), Error> {
     validate_ige(payload, iv)?;
     let cipher = aes(key)?;
     let mut previous_ciphertext = <[u8; 16]>::try_from(&iv[..16]).expect("validated IV");
     let mut previous_plaintext = <[u8; 16]>::try_from(&iv[16..]).expect("validated IV");
-    let mut output = Vec::with_capacity(payload.len());
-    for plaintext in payload.as_chunks::<16>().0 {
-        let mut block = [0_u8; 16];
-        for i in 0..16 {
-            block[i] = plaintext[i] ^ previous_ciphertext[i];
-        }
+    for block_slice in payload.chunks_exact_mut(16) {
+        let current_plaintext = <[u8; 16]>::try_from(&*block_slice).expect("16-byte chunk");
+        let mut block = current_plaintext;
+        xor_block(&mut block, &previous_ciphertext);
         let mut aes_block = Block::<Aes256>::from(block);
         cipher.encrypt_block(&mut aes_block);
         block = aes_block.into();
-        for i in 0..16 {
-            block[i] ^= previous_plaintext[i];
-        }
-        output.extend_from_slice(&block);
+        xor_block(&mut block, &previous_plaintext);
+        block_slice.copy_from_slice(&block);
         previous_ciphertext = block;
-        previous_plaintext.copy_from_slice(plaintext);
+        previous_plaintext = current_plaintext;
     }
+    Ok(())
+}
+
+/// Decrypt complete blocks in place using AES-256-IGE.
+pub fn aes_ige_decrypt_in_place(payload: &mut [u8], key: &[u8], iv: &[u8]) -> Result<(), Error> {
+    validate_ige(payload, iv)?;
+    let cipher = aes(key)?;
+    let mut previous_ciphertext = <[u8; 16]>::try_from(&iv[..16]).expect("validated IV");
+    let mut previous_plaintext = <[u8; 16]>::try_from(&iv[16..]).expect("validated IV");
+    for block_slice in payload.chunks_exact_mut(16) {
+        let current_ciphertext = <[u8; 16]>::try_from(&*block_slice).expect("16-byte chunk");
+        let mut block = current_ciphertext;
+        xor_block(&mut block, &previous_plaintext);
+        let mut aes_block = Block::<Aes256>::from(block);
+        cipher.decrypt_block(&mut aes_block);
+        block = aes_block.into();
+        xor_block(&mut block, &previous_ciphertext);
+        block_slice.copy_from_slice(&block);
+        previous_plaintext = block;
+        previous_ciphertext = current_ciphertext;
+    }
+    Ok(())
+}
+
+/// Encrypt complete blocks using AES-256-IGE.
+pub fn aes_ige_encrypt(payload: &[u8], key: &[u8], iv: &[u8]) -> Result<Vec<u8>, Error> {
+    validate_ige(payload, iv)?;
+    let mut output = payload.to_vec();
+    aes_ige_encrypt_in_place(&mut output, key, iv)?;
     Ok(output)
 }
 
 /// Decrypt complete blocks using AES-256-IGE.
 pub fn aes_ige_decrypt(payload: &[u8], key: &[u8], iv: &[u8]) -> Result<Vec<u8>, Error> {
     validate_ige(payload, iv)?;
-    let cipher = aes(key)?;
-    let mut previous_ciphertext = <[u8; 16]>::try_from(&iv[..16]).expect("validated IV");
-    let mut previous_plaintext = <[u8; 16]>::try_from(&iv[16..]).expect("validated IV");
-    let mut output = Vec::with_capacity(payload.len());
-    for ciphertext in payload.as_chunks::<16>().0 {
-        let mut block = [0_u8; 16];
-        for i in 0..16 {
-            block[i] = ciphertext[i] ^ previous_plaintext[i];
-        }
-        let mut aes_block = Block::<Aes256>::from(block);
-        cipher.decrypt_block(&mut aes_block);
-        block = aes_block.into();
-        for i in 0..16 {
-            block[i] ^= previous_ciphertext[i];
-        }
-        output.extend_from_slice(&block);
-        previous_plaintext = block;
-        previous_ciphertext.copy_from_slice(ciphertext);
-    }
+    let mut output = payload.to_vec();
+    aes_ige_decrypt_in_place(&mut output, key, iv)?;
     Ok(output)
 }
 

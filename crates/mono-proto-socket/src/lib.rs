@@ -482,7 +482,11 @@ impl TcpConnection {
             mono_proto_crypto::fill_random(nonce)
                 .map_err(|error| ProxyError::Transport(error.to_string()))
         })?;
-        let mut result = ObfuscatedTcp { inner: self, obf };
+        let mut result = ObfuscatedTcp {
+            inner: self,
+            obf,
+            tx_buf: Vec::new(),
+        };
         let header = *result.obf.header();
         result.inner.stream.write_all(&header)?;
         Ok(result)
@@ -627,6 +631,7 @@ impl Connection for TcpConnection {
 pub struct ObfuscatedTcp {
     inner: TcpConnection,
     obf: ObfuscatedStream,
+    tx_buf: Vec<u8>,
 }
 
 impl ObfuscatedTcp {
@@ -643,9 +648,10 @@ impl ObfuscatedTcp {
 
 impl Connection for ObfuscatedTcp {
     fn send(&mut self, packet: &[u8]) -> Result<(), TransportError> {
-        let mut encrypted = packet.to_vec();
-        self.obf.encrypt(&mut encrypted);
-        self.inner.send(&encrypted)
+        self.tx_buf.clear();
+        self.tx_buf.extend_from_slice(packet);
+        self.obf.encrypt(&mut self.tx_buf);
+        self.inner.send(&self.tx_buf)
     }
     fn receive(&mut self, output: &mut [u8]) -> Result<usize, TransportError> {
         let count = self.inner.receive(output)?;

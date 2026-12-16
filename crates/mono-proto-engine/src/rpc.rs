@@ -112,18 +112,26 @@ pub struct Engine<P> {
     pending: HashMap<i64, Pending>,
     outbound: VecDeque<OutboundMessage>,
     responses: HashMap<i64, Vec<u8>>,
+    cached_key_id: Option<([u8; 256], i64)>,
+}
+
+fn cache_key_id(auth_key: Option<&[u8]>) -> Option<([u8; 256], i64)> {
+    let key: [u8; 256] = auth_key?.try_into().ok()?;
+    Some((key, mono_proto_crypto::auth_key_id(&key)))
 }
 
 impl<P: RetryPolicy> Engine<P> {
     /// Create an engine around validated session state.
     pub fn new(session: Snapshot, policy: P) -> Result<Self, Error> {
         session.validate()?;
+        let cached_key_id = cache_key_id(session.auth_key.as_deref());
         Ok(Self {
             session,
             policy,
             pending: HashMap::new(),
             outbound: VecDeque::new(),
             responses: HashMap::new(),
+            cached_key_id,
         })
     }
 
@@ -174,8 +182,13 @@ impl<P: RetryPolicy> Engine<P> {
             .auth_key
             .as_deref()
             .ok_or_else(|| Error::Authorization("session has no authorization key".into()))?;
-        mono_proto_crypto::encrypt_message(
+        let key_id = match self.cached_key_id {
+            Some((ref cached, id)) if cached.as_slice() == auth_key => id,
+            _ => mono_proto_crypto::auth_key_id(auth_key),
+        };
+        mono_proto_crypto::encrypt_message_with_key_id(
             auth_key,
+            key_id,
             mono_proto_crypto::MessageToEncrypt {
                 server_salt: self.session.server_salt,
                 session_id: self.session.session_id,
@@ -202,12 +215,24 @@ impl<P: RetryPolicy> Engine<P> {
             .auth_key
             .as_deref()
             .ok_or_else(|| Error::Authorization("session has no authorization key".into()))?;
-        let message = mono_proto_crypto::decrypt_message(
+        let key_id = match self.cached_key_id {
+            Some((ref cached, id)) if cached.as_slice() == auth_key => id,
+            _ => {
+                let id = mono_proto_crypto::auth_key_id(auth_key);
+                if let Ok(arr) = <[u8; 256]>::try_from(auth_key) {
+                    self.cached_key_id = Some((arr, id));
+                }
+                id
+            }
+        };
+        let message = mono_proto_crypto::decrypt_message_with_key_id(
             auth_key,
+            key_id,
             packet,
             mono_proto_crypto::Direction::ServerToClient,
             self.session.session_id,
             max_body_length,
+            false,
         )?;
         let disposition = self.session.register_received_message(
             message.message_id,

@@ -44,15 +44,31 @@ pub fn invoke_parallel_media_batches<Req: Send, Res: Send + Clone>(
     + Send,
     on_chunk: &mut dyn FnMut(usize, Result<Res, MtprotoError>) -> Option<Req>,
 ) -> Result<Vec<Result<Res, MtprotoError>>, MtprotoError> {
-    use std::sync::mpsc::{Sender, sync_channel};
+    invoke_parallel_media_batches_with(batches, invoke_a, invoke_b, on_chunk, Clone::clone)
+}
+
+fn invoke_parallel_media_batches_with<Req: Send, Res: Send>(
+    batches: [Vec<(usize, Req)>; 2],
+    invoke_a: impl FnOnce(
+        Vec<Req>,
+        &mut dyn FnMut(usize, Result<Res, MtprotoError>) -> Option<Req>,
+    ) -> Result<Vec<Result<Res, MtprotoError>>, MtprotoError>
+    + Send,
+    invoke_b: impl FnOnce(
+        Vec<Req>,
+        &mut dyn FnMut(usize, Result<Res, MtprotoError>) -> Option<Req>,
+    ) -> Result<Vec<Result<Res, MtprotoError>>, MtprotoError>
+    + Send,
+    on_chunk: &mut dyn FnMut(usize, Result<Res, MtprotoError>) -> Option<Req>,
+    mut retain_shell: impl FnMut(&Res) -> Res,
+) -> Result<Vec<Result<Res, MtprotoError>>, MtprotoError> {
+    use std::sync::mpsc::{Receiver, Sender, SyncSender, sync_channel};
 
     fn run_lane<Req, Res>(
+        lane: usize,
         batch: Vec<(usize, Req)>,
-        completed: Sender<(
-            usize,
-            Result<Res, MtprotoError>,
-            std::sync::mpsc::SyncSender<Option<(usize, Req)>>,
-        )>,
+        completed: Sender<(usize, usize, Result<Res, MtprotoError>)>,
+        refill: Receiver<Option<(usize, Req)>>,
         invoke: impl FnOnce(
             Vec<Req>,
             &mut dyn FnMut(usize, Result<Res, MtprotoError>) -> Option<Req>,
@@ -61,8 +77,7 @@ pub fn invoke_parallel_media_batches<Req: Send, Res: Send + Clone>(
         let (mut indices, requests): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
         invoke(requests, &mut |index, result| {
             let global_index = *indices.get(index)?;
-            let (reply, refill) = sync_channel(0);
-            completed.send((global_index, result, reply)).ok()?;
+            completed.send((lane, global_index, result)).ok()?;
             let (next_index, request) = refill.recv().ok()??;
             indices.push(next_index);
             Some(request)
@@ -79,33 +94,40 @@ pub fn invoke_parallel_media_batches<Req: Send, Res: Send + Clone>(
         let failed_ref = &failed;
         let (completed, chunks) = std::sync::mpsc::channel();
         let completed_b = completed.clone();
+        let (reply_a, refill_a): (SyncSender<_>, Receiver<_>) = sync_channel(1);
+        let (reply_b, refill_b): (SyncSender<_>, Receiver<_>) = sync_channel(1);
         let even = scope.spawn(move || {
-            let result = run_lane(a, completed, invoke_a);
+            let result = run_lane(0, a, completed, refill_a, invoke_a);
             if result.is_err() {
                 failed_ref.store(true, Ordering::Release);
             }
             result
         });
         let odd = scope.spawn(move || {
-            let result = run_lane(b, completed_b, invoke_b);
+            let result = run_lane(1, b, completed_b, refill_b, invoke_b);
             if result.is_err() {
                 failed_ref.store(true, Ordering::Release);
             }
             result
         });
-        for (index, result, reply) in chunks {
-            if result.is_err() {
-                failed.store(true, Ordering::Release);
-            }
-            let refill = on_chunk(index, result.clone())
+        for (lane, index, result) in chunks {
+            let shell = match &result {
+                Ok(value) => Ok(retain_shell(value)),
+                Err(err) => {
+                    failed.store(true, Ordering::Release);
+                    Err(err.clone())
+                }
+            };
+            let refill = on_chunk(index, result)
                 .filter(|_| !failed.load(Ordering::Acquire))
                 .map(|request| {
                     let next_index = results.len();
                     results.push(None);
                     (next_index, request)
                 });
-            results[index] = Some(result);
-            let _ = reply.send(refill);
+            results[index] = Some(shell);
+            let target = if lane == 0 { &reply_a } else { &reply_b };
+            let _ = target.send(refill);
         }
         even.join()
             .map_err(|_| MtprotoError::Message("even media lane".into()))??;
@@ -163,7 +185,7 @@ fn invoke_media_batch_even_odd(
             })
         })
     };
-    let result = invoke_parallel_media_batches(
+    let result = invoke_parallel_media_batches_with(
         [
             even_idx.into_iter().zip(even_reqs).collect(),
             odd_idx.into_iter().zip(odd_reqs).collect(),
@@ -171,7 +193,27 @@ fn invoke_media_batch_even_odd(
         |requests, on_chunk| run(snap_a, slot_a, requests, on_chunk),
         |requests, on_chunk| run(snap_b, slot_b, requests, on_chunk),
         on_chunk,
+        |file| match file {
+            mono_proto::latest::api::UploadFile::UploadFile(ctor) => {
+                mono_proto::latest::api::UploadFile::UploadFile(
+                    mono_proto::latest::api::UploadFileConstructor {
+                        type_: ctor.type_.clone(),
+                        mtime: ctor.mtime,
+                        bytes: Vec::new(),
+                    },
+                )
+            }
+            mono_proto::latest::api::UploadFile::UploadFileCdnRedirect(ctor) => {
+                mono_proto::latest::api::UploadFile::UploadFileCdnRedirect(ctor.clone())
+            }
+        },
     );
+    if let Some(transport) = slot_a.as_ref() {
+        let _ = transport.conn.detach_request();
+    }
+    if let Some(transport) = slot_b.as_ref() {
+        let _ = transport.conn.detach_request();
+    }
     mono_proto_runtime::request_control::detach_sockets();
     result
 }

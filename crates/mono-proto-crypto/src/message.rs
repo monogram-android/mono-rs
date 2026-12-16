@@ -1,6 +1,8 @@
 //! MTProto authorization and encrypted-message key operations.
 
-use crate::{Error, aes_ige_decrypt, aes_ige_encrypt, constant_time_eq, sha1, sha256};
+use crate::{
+    Error, aes_ige_decrypt_in_place, aes_ige_encrypt_in_place, constant_time_eq, sha1, sha256,
+};
 use sha2::{Digest, Sha256};
 
 /// Direction used by the MTProto 2.0 message-key KDF.
@@ -192,27 +194,42 @@ pub fn encrypt_message(
     message: MessageToEncrypt<'_>,
     direction: Direction,
 ) -> Result<Vec<u8>, Error> {
-    validate_message_parts(auth_key, message.body, message.padding)?;
-    let mut plaintext = Vec::with_capacity(32 + message.body.len() + message.padding.len());
-    plaintext.extend_from_slice(&message.server_salt.to_le_bytes());
-    plaintext.extend_from_slice(&message.session_id.to_le_bytes());
-    plaintext.extend_from_slice(&message.message_id.to_le_bytes());
-    plaintext.extend_from_slice(&message.sequence.to_le_bytes());
-    plaintext.extend_from_slice(
-        &u32::try_from(message.body.len())
-            .map_err(|_| Error::InvalidEnvelope("message body exceeds 32-bit length"))?
-            .to_le_bytes(),
-    );
-    plaintext.extend_from_slice(message.body);
-    plaintext.extend_from_slice(message.padding);
+    if auth_key.len() != 256 {
+        return Err(Error::InvalidLength {
+            kind: "auth key",
+            actual: auth_key.len(),
+            expected: 256,
+        });
+    }
+    encrypt_message_with_key_id(auth_key, auth_key_id(auth_key), message, direction)
+}
 
-    let msg_key = message_key(auth_key, &plaintext, direction)?;
+/// Encrypt a complete MTProto 2.0 message using a precomputed `auth_key_id`.
+pub fn encrypt_message_with_key_id(
+    auth_key: &[u8],
+    expected_key_id: i64,
+    message: MessageToEncrypt<'_>,
+    direction: Direction,
+) -> Result<Vec<u8>, Error> {
+    validate_message_parts(auth_key, message.body, message.padding)?;
+    let body_len = u32::try_from(message.body.len())
+        .map_err(|_| Error::InvalidEnvelope("message body exceeds 32-bit length"))?;
+    let total_len = 24 + 32 + message.body.len() + message.padding.len();
+    let mut packet = Vec::with_capacity(total_len);
+    packet.extend_from_slice(&expected_key_id.to_le_bytes());
+    packet.extend_from_slice(&[0_u8; 16]);
+    packet.extend_from_slice(&message.server_salt.to_le_bytes());
+    packet.extend_from_slice(&message.session_id.to_le_bytes());
+    packet.extend_from_slice(&message.message_id.to_le_bytes());
+    packet.extend_from_slice(&message.sequence.to_le_bytes());
+    packet.extend_from_slice(&body_len.to_le_bytes());
+    packet.extend_from_slice(message.body);
+    packet.extend_from_slice(message.padding);
+
+    let msg_key = message_key(auth_key, &packet[24..], direction)?;
+    packet[8..24].copy_from_slice(&msg_key);
     let (aes_key, aes_iv) = message_aes_key_iv(auth_key, &msg_key, direction)?;
-    let encrypted = aes_ige_encrypt(&plaintext, &aes_key, &aes_iv)?;
-    let mut packet = Vec::with_capacity(24 + encrypted.len());
-    packet.extend_from_slice(&auth_key_id(auth_key).to_le_bytes());
-    packet.extend_from_slice(&msg_key);
-    packet.extend_from_slice(&encrypted);
+    aes_ige_encrypt_in_place(&mut packet[24..], &aes_key, &aes_iv)?;
     Ok(packet)
 }
 
@@ -255,19 +272,51 @@ pub fn decrypt_message(
             expected: 256,
         });
     }
+    decrypt_message_with_key_id(
+        auth_key,
+        auth_key_id(auth_key),
+        packet,
+        direction,
+        expected_session_id,
+        max_body_length,
+        true,
+    )
+}
+
+/// Decrypt and authenticate an MTProto 2.0 message using a precomputed `auth_key_id`.
+///
+/// Checks `auth_key_id` before decrypting and skips allocating `padding` when
+/// `include_padding` is false.
+pub fn decrypt_message_with_key_id(
+    auth_key: &[u8],
+    expected_key_id: i64,
+    packet: &[u8],
+    direction: Direction,
+    expected_session_id: i64,
+    max_body_length: usize,
+    include_padding: bool,
+) -> Result<DecryptedMessage, Error> {
+    if auth_key.len() != 256 {
+        return Err(Error::InvalidLength {
+            kind: "auth key",
+            actual: auth_key.len(),
+            expected: 256,
+        });
+    }
     if packet.len() < 24 + 48 || !(packet.len() - 24).is_multiple_of(16) {
         return Err(Error::InvalidEnvelope("invalid ciphertext length"));
     }
     let encoded_key_id = i64::from_le_bytes(packet[..8].try_into().expect("fixed header"));
+    if encoded_key_id != expected_key_id {
+        return Err(Error::AuthKeyMismatch);
+    }
     let msg_key: [u8; 16] = packet[8..24].try_into().expect("fixed header");
     let (aes_key, aes_iv) = message_aes_key_iv(auth_key, &msg_key, direction)?;
-    let plaintext = aes_ige_decrypt(&packet[24..], &aes_key, &aes_iv)?;
+    let mut plaintext = packet[24..].to_vec();
+    aes_ige_decrypt_in_place(&mut plaintext, &aes_key, &aes_iv)?;
     let calculated = message_key(auth_key, &plaintext, direction)?;
     if !constant_time_eq(&msg_key, &calculated) {
         return Err(Error::MessageKeyMismatch);
-    }
-    if encoded_key_id != auth_key_id(auth_key) {
-        return Err(Error::AuthKeyMismatch);
     }
 
     let server_salt = i64::from_le_bytes(plaintext[..8].try_into().expect("validated minimum"));
@@ -306,12 +355,19 @@ pub fn decrypt_message(
     if message_id & 1 != expected_parity {
         return Err(Error::InvalidEnvelope("invalid message-id parity"));
     }
+    let padding = if include_padding {
+        plaintext[body_end..].to_vec()
+    } else {
+        Vec::new()
+    };
+    plaintext.copy_within(32..body_end, 0);
+    plaintext.truncate(body_length);
     Ok(DecryptedMessage {
         server_salt,
         session_id,
         message_id,
         sequence,
-        body: plaintext[32..body_end].to_vec(),
-        padding: plaintext[body_end..].to_vec(),
+        body: plaintext,
+        padding,
     })
 }

@@ -193,6 +193,9 @@ pub struct ObfuscatedTcp {
     stream: Arc<TcpStream>,
     connection_id: u64,
     read_timeout: Duration,
+    last_timeout_ms: Option<u64>,
+    last_read_timeout: Option<Duration>,
+    registered_request_id: AtomicU64,
 }
 
 impl ObfuscatedTcp {
@@ -202,7 +205,20 @@ impl ObfuscatedTcp {
 
     /// Release this socket from a finished request before returning it to its lane.
     pub fn detach_request(&self) -> Result<(), TransportError> {
+        self.registered_request_id.store(u64::MAX, Ordering::Release);
         crate::request_control::detach_socket(&self.stream)
+    }
+
+    fn ensure_registered(&self) -> Result<(), TransportError> {
+        let current = crate::request_control::current_id();
+        if current == 0 {
+            return Ok(());
+        }
+        if self.registered_request_id.load(Ordering::Acquire) != current {
+            crate::request_control::register(&self.stream)?;
+            self.registered_request_id.store(current, Ordering::Release);
+        }
+        Ok(())
     }
 
     /// Shares the parked streaming socket for readiness observation only.
@@ -215,20 +231,36 @@ impl ObfuscatedTcp {
     }
 
     pub fn set_io_timeout_ms(&mut self, ms: u64) {
-        self.read_timeout = Duration::from_millis(ms.max(50));
+        let clamped = ms.max(50);
+        if self.last_timeout_ms == Some(clamped) {
+            return;
+        }
+        self.last_timeout_ms = Some(clamped);
+        self.read_timeout = Duration::from_millis(clamped);
         let read = self.read_timeout;
         // Shutdown of a cloned socket can leave a Windows reader blocked.
         #[cfg(windows)]
         let read = read.min(Duration::from_millis(250));
         let _ = match &mut self.inner {
-            NativeTransportConnection::Obfuscated(connection) => connection.set_io_timeout_ms(ms),
-            NativeTransportConnection::Http(connection) => connection.set_io_timeout_ms(ms),
+            NativeTransportConnection::Obfuscated(connection) => {
+                connection.set_io_timeout_ms(clamped)
+            }
+            NativeTransportConnection::Http(connection) => connection.set_io_timeout_ms(clamped),
         };
-        let _ = match &mut self.inner {
-            NativeTransportConnection::Obfuscated(connection) => connection.set_read_timeout(read),
-            NativeTransportConnection::Http(connection) => connection.set_read_timeout(read),
-        };
-        let _ = self.stream.set_read_timeout(Some(read));
+        if self.last_read_timeout != Some(read) {
+            self.last_read_timeout = Some(read);
+            // `set_io_timeout_ms` already applied `Duration::from_millis(clamped)` to both
+            // read and write timeouts, so only re-apply when Windows clamped `read` further.
+            if read != self.read_timeout {
+                let _ = match &mut self.inner {
+                    NativeTransportConnection::Obfuscated(connection) => {
+                        connection.set_read_timeout(read)
+                    }
+                    NativeTransportConnection::Http(connection) => connection.set_read_timeout(read),
+                };
+                let _ = self.stream.set_read_timeout(Some(read));
+            }
+        }
     }
 }
 
@@ -240,7 +272,7 @@ impl Connection for ObfuscatedTcp {
             self.set_io_timeout_ms(ms);
         }
         check_open()?;
-        crate::request_control::register(&self.stream)?;
+        self.ensure_registered()?;
         match &mut self.inner {
             NativeTransportConnection::Obfuscated(connection) => connection.send(packet),
             NativeTransportConnection::Http(connection) => connection.send(packet),
@@ -249,7 +281,7 @@ impl Connection for ObfuscatedTcp {
     }
 
     fn receive(&mut self, output: &mut [u8]) -> Result<usize, TransportError> {
-        crate::request_control::register(&self.stream)?;
+        self.ensure_registered()?;
         let deadline = std::time::Instant::now() + self.read_timeout;
         loop {
             check_open()?;
@@ -352,6 +384,9 @@ pub fn connect_obfuscated_timeout_obf(
         stream,
         connection_id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
         read_timeout: Duration::from_secs(connect_secs.max(1)),
+        last_timeout_ms: None,
+        last_read_timeout: None,
+        registered_request_id: AtomicU64::new(crate::request_control::current_id()),
     };
     connection.set_io_timeout(connect_secs.max(1));
     Ok(connection)

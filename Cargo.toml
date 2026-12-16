@@ -45,3 +45,8 @@ missing_panics_doc = "allow"
 comparison_chain = "allow"
 items_after_statements = "allow"
 format_collect = "allow"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

@@ -37,25 +37,28 @@ impl Clock for SystemClock {
 #[derive(Default)]
 pub struct FramedInput {
     bytes: Vec<u8>,
+    read_pos: usize,
     first_observed_at: Option<std::time::Instant>,
     last_observed_at: Option<std::time::Instant>,
 }
 
 impl FramedInput {
     pub(super) fn as_slice(&self) -> &[u8] {
-        &self.bytes
+        &self.bytes[self.read_pos..]
     }
 
     pub(super) fn len(&self) -> usize {
-        self.bytes.len()
+        self.bytes.len().saturating_sub(self.read_pos)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
+        self.read_pos >= self.bytes.len()
     }
 
     pub(super) fn record_read(&mut self, bytes: &[u8], observed_at: std::time::Instant) {
         if self.is_empty() {
+            self.bytes.clear();
+            self.read_pos = 0;
             self.first_observed_at = Some(observed_at);
         }
         self.last_observed_at = Some(observed_at);
@@ -64,14 +67,20 @@ impl FramedInput {
 
     fn consume(&mut self, count: usize) -> Option<std::time::Instant> {
         let first = self.first_observed_at;
-        self.bytes.drain(..count);
-        // Reads only occur while the first frame is incomplete. Anything
-        // left after that frame came entirely from the last successful read.
-        self.first_observed_at = if self.is_empty() {
-            None
+        self.read_pos = self.read_pos.saturating_add(count).min(self.bytes.len());
+        if self.read_pos >= self.bytes.len() {
+            self.bytes.clear();
+            self.read_pos = 0;
+            self.first_observed_at = None;
         } else {
-            self.last_observed_at
-        };
+            if self.read_pos >= 32 * 1024 {
+                self.bytes.drain(..self.read_pos);
+                self.read_pos = 0;
+            }
+            // Reads only occur while the first frame is incomplete. Anything
+            // left after that frame came entirely from the last successful read.
+            self.first_observed_at = self.last_observed_at;
+        }
         first
     }
 }
@@ -120,7 +129,7 @@ pub fn try_decode_complete(
     input: &mut FramedInput,
 ) -> Result<Option<ReceivedFrame>, MtprotoError> {
     for _ in 0..256 {
-        match framing.decode(&input.bytes) {
+        match framing.decode(input.as_slice()) {
             Ok(packet) => {
                 let consumed = packet.consumed;
                 let payload = packet.payload;
@@ -155,7 +164,7 @@ pub fn recv_framed(
         // Decode before the deadline check. A blocking recv can return a complete
         // padded-intermediate frame after the attempt clock; timing out first is
         // `recv=2880 needed=4 prefix=488 last_ctor=0x0` (never decrypted).
-        match framing.decode(&input.bytes) {
+        match framing.decode(input.as_slice()) {
             Ok(packet) => {
                 let consumed = packet.consumed;
                 let payload = packet.payload;
@@ -183,7 +192,7 @@ pub fn recv_framed(
                 {
                     return Err(MtprotoError::Message(rpc_timeout_message(
                         *received,
-                        &input.bytes,
+                        input.as_slice(),
                         needed,
                         available,
                     )));
@@ -214,7 +223,7 @@ pub fn recv_framed(
                         {
                             return Err(MtprotoError::Message(rpc_timeout_message(
                                 *received,
-                                &input.bytes,
+                                input.as_slice(),
                                 needed,
                                 available,
                             )));
@@ -498,19 +507,36 @@ struct StoredPlain {
     body: Vec<u8>,
 }
 
-static PLAINTEXT_SENT: std::sync::LazyLock<
-    std::sync::Mutex<
-        std::collections::HashMap<i64, std::collections::VecDeque<(i64, StoredPlain)>>,
-    >,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+struct PlaintextCache {
+    sessions: std::collections::HashMap<i64, std::collections::VecDeque<(i64, StoredPlain)>>,
+    order: std::collections::VecDeque<i64>,
+}
+
+static PLAINTEXT_SENT: std::sync::LazyLock<std::sync::Mutex<PlaintextCache>> =
+    std::sync::LazyLock::new(|| {
+        std::sync::Mutex::new(PlaintextCache {
+            sessions: std::collections::HashMap::new(),
+            order: std::collections::VecDeque::new(),
+        })
+    });
 
 const PLAINTEXT_CAP: usize = 64;
+const MAX_PLAINTEXT_SESSIONS: usize = 32;
 
 pub fn remember_plaintext(session_id: i64, message_id: i64, content_related: bool, body: Vec<u8>) {
-    let mut sent = PLAINTEXT_SENT
+    let mut cache = PLAINTEXT_SENT
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
-    let queue = sent.entry(session_id).or_default();
+    let is_new = !cache.sessions.contains_key(&session_id);
+    if is_new {
+        while cache.order.len() >= MAX_PLAINTEXT_SESSIONS {
+            if let Some(evicted) = cache.order.pop_front() {
+                cache.sessions.remove(&evicted);
+            }
+        }
+        cache.order.push_back(session_id);
+    }
+    let queue = cache.sessions.entry(session_id).or_default();
     queue.push_back((
         message_id,
         StoredPlain {
@@ -523,10 +549,20 @@ pub fn remember_plaintext(session_id: i64, message_id: i64, content_related: boo
     }
 }
 
+pub fn forget_plaintext_session(session_id: i64) {
+    let mut cache = PLAINTEXT_SENT
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if cache.sessions.remove(&session_id).is_some() {
+        cache.order.retain(|id| *id != session_id);
+    }
+}
+
 pub fn replay_plaintext(session_id: i64, message_id: i64) -> Option<(bool, Vec<u8>)> {
     PLAINTEXT_SENT
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
+        .sessions
         .get(&session_id)?
         .iter()
         .find(|(id, _)| *id == message_id)
@@ -664,6 +700,7 @@ pub fn bad_msg_should_reconnect(error_code: i32) -> bool {
 }
 
 pub fn recreate_session_after_bad_message(snapshot: &mut Snapshot) -> Result<(), MtprotoError> {
+    forget_plaintext_session(snapshot.session_id);
     let fresh = Snapshot::new(snapshot.dc_id, &mut OsRandom)
         .map_err(|e| MtprotoError::Message(e.to_string()))?;
     snapshot.session_id = fresh.session_id;

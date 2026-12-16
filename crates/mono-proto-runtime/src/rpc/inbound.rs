@@ -46,13 +46,13 @@ impl<T: Boxed> mono_proto::codec::TlEncode for BoxedQuery<T> {
 pub const MAX_UNPACKED_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_WRAPPER_DEPTH: usize = 8;
 
-pub fn ungzip_if_needed(bytes: &[u8]) -> Result<Vec<u8>, MtprotoError> {
+pub fn ungzip_if_needed_cow(bytes: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, MtprotoError> {
     if bytes.len() < 4 {
-        return Ok(bytes.to_vec());
+        return Ok(std::borrow::Cow::Borrowed(bytes));
     }
     let ctor = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
     if ctor != GZIP_PACKED {
-        return Ok(bytes.to_vec());
+        return Ok(std::borrow::Cow::Borrowed(bytes));
     }
     let mut decoder =
         Decoder::new(bytes, Limits::default()).map_err(|e| MtprotoError::Message(e.to_string()))?;
@@ -68,7 +68,11 @@ pub fn ungzip_if_needed(bytes: &[u8]) -> Result<Vec<u8>, MtprotoError> {
     if out.len() > MAX_UNPACKED_BYTES {
         return Err(MtprotoError::Message("gzip output limit exceeded".into()));
     }
-    Ok(out)
+    Ok(std::borrow::Cow::Owned(out))
+}
+
+pub fn ungzip_if_needed(bytes: &[u8]) -> Result<Vec<u8>, MtprotoError> {
+    ungzip_if_needed_cow(bytes).map(std::borrow::Cow::into_owned)
 }
 
 /// Gzip an API body when the wrapper is smaller. Bodies under 256 bytes stay plain.
@@ -174,6 +178,12 @@ pub fn parse_authenticated(
     snapshot: &mut Snapshot,
     clock: &impl Clock,
 ) -> Result<Vec<InboundEvent>, MtprotoError> {
+    if body.len() >= 4 {
+        let ctor = u32::from_le_bytes(body[0..4].try_into().unwrap());
+        if ctor != MSG_CONTAINER && ctor != MSG_COPY && ctor != GZIP_PACKED {
+            return parse_service_at_depth(body, 0);
+        }
+    }
     let mut validated = snapshot.clone();
     let events = parse_authenticated_inner(body, outer_id, &mut validated, clock, 0, false)?;
     *snapshot = validated;
@@ -195,7 +205,7 @@ pub fn parse_authenticated_inner(
     let constructor = peek_u32(body, 0).ok_or_else(invalid)?;
     if constructor == GZIP_PACKED {
         return parse_authenticated_inner(
-            &ungzip_if_needed(body)?,
+            &ungzip_if_needed_cow(body)?,
             outer_id,
             snapshot,
             clock,
@@ -281,7 +291,7 @@ pub fn parse_service_at_depth(
     match ctor {
         MSG_CONTAINER => parse_container(body, depth),
         GZIP_PACKED => {
-            let inner = ungzip_if_needed(body)?;
+            let inner = ungzip_if_needed_cow(body)?;
             parse_service_at_depth(&inner, depth + 1)
         }
         RPC_RESULT => {

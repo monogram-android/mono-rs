@@ -13,6 +13,7 @@ pub(crate) struct FakeTlsStream {
     inner: TcpStream,
     pending: Vec<u8>,
     pending_at: usize,
+    write_buf: Vec<u8>,
     sent_change_cipher_spec: bool,
 }
 
@@ -22,6 +23,7 @@ impl FakeTlsStream {
             inner,
             pending: Vec::new(),
             pending_at: 0,
+            write_buf: Vec::new(),
             sent_change_cipher_spec: false,
         }
     }
@@ -211,21 +213,24 @@ impl Read for FakeTlsStream {
 
 impl Write for FakeTlsStream {
     fn write(&mut self, input: &[u8]) -> std::io::Result<usize> {
-        if !self.sent_change_cipher_spec {
-            self.inner
-                .write_all(&[RECORD_CHANGE_CIPHER_SPEC, 3, 3, 0, 1, 1])?;
-            self.sent_change_cipher_spec = true;
-        }
         let count = input.len().min(16 * 1024);
-        let header = [
+        let ccs_len = if self.sent_change_cipher_spec { 0 } else { 6 };
+        self.write_buf.clear();
+        self.write_buf.reserve(ccs_len + 5 + count);
+        if !self.sent_change_cipher_spec {
+            self.write_buf
+                .extend_from_slice(&[RECORD_CHANGE_CIPHER_SPEC, 3, 3, 0, 1, 1]);
+        }
+        self.write_buf.extend_from_slice(&[
             RECORD_APPLICATION_DATA,
             3,
             3,
             (count >> 8) as u8,
             count as u8,
-        ];
-        self.inner.write_all(&header)?;
-        self.inner.write_all(&input[..count])?;
+        ]);
+        self.write_buf.extend_from_slice(&input[..count]);
+        self.inner.write_all(&self.write_buf)?;
+        self.sent_change_cipher_spec = true;
         Ok(count)
     }
 
@@ -252,16 +257,21 @@ impl FakeTlsStream {
                     "TLS record is too large",
                 ));
             }
-            let mut payload = vec![0_u8; length];
-            self.inner.read_exact(&mut payload)?;
+            self.pending.resize(length, 0);
+            if let Err(err) = self.inner.read_exact(&mut self.pending) {
+                self.pending.clear();
+                return Err(err);
+            }
             match header[0] {
-                RECORD_CHANGE_CIPHER_SPEC if payload == [1] => {}
-                RECORD_APPLICATION_DATA if payload.is_empty() => {}
+                RECORD_CHANGE_CIPHER_SPEC if self.pending == [1] => {
+                    self.pending.clear();
+                }
+                RECORD_APPLICATION_DATA if self.pending.is_empty() => {}
                 RECORD_APPLICATION_DATA => {
-                    self.pending = payload;
                     return Ok(());
                 }
                 _ => {
+                    self.pending.clear();
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         "unexpected TLS record",

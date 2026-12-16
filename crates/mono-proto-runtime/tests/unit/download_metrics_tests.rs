@@ -218,3 +218,18 @@ fn origin_payload_scope_tracks_lanes_retries_cancellation_and_recording_epochs()
     assert_eq!(op["max_us"], 1);
     crate::perf::set_enabled(false);
 }
+
+#[test]
+fn totals_release_ignores_missing_connection_and_saturates_underflow() {
+    let mut totals = Totals::default();
+    totals.current = 64;
+    totals.pending_by_connection.insert(7, 1);
+
+    totals.release(999, 3, 256);
+    assert_eq!(totals.current, 0);
+    assert_eq!(totals.pending_by_connection.get(&7), Some(&1));
+
+    totals.release(7, 5, 100);
+    assert_eq!(totals.current, 0);
+    assert!(!totals.pending_by_connection.contains_key(&7));
+}

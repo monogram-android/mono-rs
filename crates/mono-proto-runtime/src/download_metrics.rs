@@ -28,11 +28,12 @@ struct Totals {
 
 impl Totals {
     fn release(&mut self, connection_id: u64, requests: usize, bytes: u64) {
-        self.current -= bytes;
-        let pending = self.pending_by_connection.get_mut(&connection_id).unwrap();
-        *pending -= requests;
-        if *pending == 0 {
-            self.pending_by_connection.remove(&connection_id);
+        self.current = self.current.saturating_sub(bytes);
+        if let Some(pending) = self.pending_by_connection.get_mut(&connection_id) {
+            *pending = pending.saturating_sub(requests);
+            if *pending == 0 {
+                self.pending_by_connection.remove(&connection_id);
+            }
         }
     }
 }

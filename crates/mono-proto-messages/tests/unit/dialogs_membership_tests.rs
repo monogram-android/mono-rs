@@ -480,6 +480,17 @@ fn short_raw_dialog_slice_is_terminal_even_without_a_cursor() {
     get_dialogs::finish_short_dialogs_slice(&mut page, 40);
     assert!(page.is_slice);
     assert_eq!(page.next_cursor, None);
+
+    page.is_slice = true;
+    page.raw_count = 39;
+    page.next_cursor = Some(crate::DialogsCursorDto {
+        offset_date: 100,
+        offset_id: 20,
+        offset_peer_id: 30,
+    });
+    get_dialogs::finish_short_dialogs_slice(&mut page, 40);
+    assert!(!page.is_slice);
+    assert_eq!(page.next_cursor, None);
 }
 
 #[test]

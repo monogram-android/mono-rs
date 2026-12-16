@@ -649,7 +649,7 @@ pub fn get_newer_replies_page(
     limit: i32,
     offset_id: i32,
 ) -> Result<HistoryPageDto, MtprotoError> {
-    with_client_mut(handle, |state| {
+    with_read_lane(handle, |state| {
         mono_proto_runtime::rpc::with_rpc_timeout_secs(20, || {
             call_with_migrate(state, |state| {
                 with_peer_refresh(state, chat_id, |state| {

@@ -644,30 +644,17 @@ where
         .zip(initial.bytes)
         .map(|(index, bytes)| make(index, bytes))
         .collect();
-    let mut failure = None;
-    let results = api_invoke::invoke_api_batch_without_updates_streaming::<_, Bool>(
+    api_invoke::invoke_api_batch_without_updates_consuming::<_, Bool>(
         snapshot,
         api_id,
         requests,
         &mut |_, response| {
-            if failure.is_some() {
-                return None;
-            }
-            match refill_upload_part(staging, &mut check, &refill, response) {
-                Ok(Some((index, bytes))) => Some(make(index, bytes)),
-                Ok(None) => None,
-                Err(error) => {
-                    failure = Some(error);
-                    None
-                }
-            }
+            Ok(
+                refill_upload_part(staging, &mut check, &refill, response)?
+                    .map(|(index, bytes)| make(index, bytes)),
+            )
         },
-    );
-    if let Some(error) = failure {
-        return Err(error);
-    }
-    results?;
-    Ok(())
+    )
 }
 
 fn refill_upload_part(

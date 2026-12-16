@@ -50,7 +50,7 @@ fn trusted_clock_correction(
         })
 }
 
-fn take_salt_resend<P: mono_proto_engine::RetryPolicy>(
+pub(super) fn take_salt_resend<P: mono_proto_engine::RetryPolicy>(
     engine: &mut Engine<P>,
     message_id: i64,
     clock: &SystemClock,
@@ -81,10 +81,10 @@ fn remember_future_salts(snapshot: &mut Snapshot, windows: &[SaltWindow], clock:
 
 use super::dc::{extra_reconnect_same_host, reconnect_backoff, resolved_same_ip_endpoints};
 use super::framing::{
-    ReceivedFrame, SystemClock, bad_msg_should_reconnect, flush_acks, make_padding, open_live,
-    open_live_addr, queue_authenticated_update, recover_detailed_answer,
-    recreate_session_after_bad_message, recv_framed, repair_clock_from_server_msg_id, send_framed,
-    send_ping, send_state_probe, try_decode_complete,
+    ReceivedFrame, SystemClock, bad_msg_should_reconnect, flush_acks, flush_outbound_with_acks,
+    make_padding, make_ping_outbound, open_live, open_live_addr, queue_authenticated_update,
+    recover_detailed_answer, recreate_session_after_bad_message, recv_framed,
+    repair_clock_from_server_msg_id, send_framed, send_ping, send_state_probe, try_decode_complete,
 };
 use super::inbound::{
     BAD_MSG_NOTIFICATION, InboundEvent, MAX_UNPACKED_BYTES, apply_new_session_salt, map_rpc_error,
@@ -249,6 +249,32 @@ where
     if reuse_deadline.is_some() && !super::live::has_live(snapshot.dc_id) {
         return Err(MtprotoError::Message("optional read requires a live transport".into()));
     }
+    if reuse_deadline.is_none()
+        && !crate::connection::dc::has_dc_override(snapshot.dc_id)
+        && let Some(mux) = super::mux::current_session_mux()
+        && !mux.is_dead()
+        && mux.dc_id() == snapshot.dc_id
+        && mux.auth_key() == snapshot.auth_key.as_deref()
+    {
+        let body = request_body(false)?;
+        match mux.invoke(body, std::time::Duration::from_secs(timeout_secs), media_rpc) {
+            Ok((response, next_snap)) => {
+                *snapshot = next_snap;
+                return Ok(response);
+            }
+            Err(err) if is_transport_error(&err) => {
+                *snapshot = mux.snapshot();
+                mux.shutdown();
+                if !replay_safe {
+                    return Err(err);
+                }
+            }
+            Err(err) => {
+                *snapshot = mux.snapshot();
+                return Err(err);
+            }
+        }
+    }
     let mut last_error: Option<MtprotoError> = None;
     let mut reconnect_attempts = 0;
     let started = std::time::Instant::now();
@@ -350,6 +376,7 @@ where
             overall_deadline,
             hard_cap,
             reused,
+            replay_safe,
             &mut send_started,
             media_rpc,
         );
@@ -589,6 +616,7 @@ fn invoke_batch_raw(
             overall_deadline,
             hard_cap,
             reused,
+            replay_safe,
             &mut send_started,
             &mut completion,
         );
@@ -676,6 +704,7 @@ pub fn invoke_batch_until_results_streaming<P: mono_proto_engine::RetryPolicy>(
         overall_deadline,
         hard_cap,
         reused,
+        true,
         send_started,
         &mut BatchCompletion::Collect(&mut on_chunk),
     )
@@ -694,6 +723,7 @@ fn pump_batch<P: mono_proto_engine::RetryPolicy>(
     mut overall_deadline: std::time::Instant,
     mut hard_cap: std::time::Instant,
     reused: bool,
+    replay_safe: bool,
     send_started: &mut bool,
     completion: &mut BatchCompletion<'_>,
 ) -> Result<Vec<RawBatchResult>, BatchError> {
@@ -720,8 +750,9 @@ fn pump_batch<P: mono_proto_engine::RetryPolicy>(
     let mut received = 0usize;
     let mut leftover_grace = false;
     let mut ping_inflight: Option<i64> = None;
-    let mut wait_for_keepalive =
-        reused && live_transport_stale(transport.last_io, std::time::Instant::now());
+    let stale = reused && live_transport_stale(transport.last_io, std::time::Instant::now());
+    let mut wait_for_keepalive = stale && !replay_safe;
+    let mut prequeued_ping: Option<mono_proto_engine::OutboundMessage> = None;
     if wait_for_keepalive {
         ping_inflight = Some(send_ping(
             engine,
@@ -730,6 +761,10 @@ fn pump_batch<P: mono_proto_engine::RetryPolicy>(
             clock,
         )?);
         transport.last_io = std::time::Instant::now();
+    } else if stale && !crate::connection::dc::has_dc_override(engine.session.dc_id) {
+        let (ping_id, ping_msg) = make_ping_outbound(engine, clock)?;
+        ping_inflight = Some(ping_id);
+        prequeued_ping = Some(ping_msg);
     }
     loop {
         check_silent_requests(
@@ -782,23 +817,36 @@ fn pump_batch<P: mono_proto_engine::RetryPolicy>(
             }
         }
 
-        flush_acks(engine, &mut transport.conn, &mut transport.framing, clock)?;
-
         if !wait_for_keepalive {
+            let mut batch = Vec::new();
             while let Some(outbound) = engine.next_outbound() {
-                let padding = make_padding(outbound.body.len())?;
-                let sealed = engine
-                    .seal_outbound(&outbound, &padding)
-                    .map_err(|e| MtprotoError::Message(e.to_string()))?;
-                *send_started = true;
-                send_framed(&mut transport.conn, &mut transport.framing, &sealed)?;
-                payload.sent(outbound.message_id, &outbound.body);
-                if pending_ids.contains(&outbound.message_id) {
-                    sent_for_clock
-                        .entry(outbound.message_id)
-                        .or_insert_with(std::time::Instant::now);
+                batch.push(outbound);
+            }
+            if let Some(ping_msg) = prequeued_ping.take() {
+                batch.push(ping_msg);
+            }
+            let pack_container = !crate::connection::dc::has_dc_override(engine.session.dc_id);
+            if !batch.is_empty() || engine.session.pending_acknowledgements.len() >= 16 {
+                if batch.iter().any(|m| pending_ids.contains(&m.message_id)) {
+                    *send_started = true;
                 }
-                transport.last_io = std::time::Instant::now();
+                let sent = flush_outbound_with_acks(
+                    engine,
+                    &mut transport.conn,
+                    &mut transport.framing,
+                    clock,
+                    batch,
+                    pack_container,
+                    false,
+                )?;
+                let now = std::time::Instant::now();
+                for (message_id, body) in sent {
+                    payload.sent(message_id, &body);
+                    if pending_ids.contains(&message_id) {
+                        sent_for_clock.entry(message_id).or_insert(now);
+                    }
+                }
+                transport.last_io = now;
             }
 
             let pending_before = pending.len();
@@ -1024,7 +1072,9 @@ fn pump_batch<P: mono_proto_engine::RetryPolicy>(
                 InboundEvent::Ignored => {}
             }
         }
-        flush_acks(engine, &mut transport.conn, &mut transport.framing, clock)?;
+        if engine.session.pending_acknowledgements.len() >= 16 {
+            flush_acks(engine, &mut transport.conn, &mut transport.framing, clock)?;
+        }
     }
 }
 
@@ -1316,6 +1366,7 @@ fn invoke_until_result<P: mono_proto_engine::RetryPolicy>(
     mut overall_deadline: std::time::Instant,
     hard_cap: std::time::Instant,
     reused: bool,
+    replay_safe: bool,
     send_started: &mut bool,
     media_rpc: Option<u32>,
 ) -> Result<Vec<u8>, MtprotoError> {
@@ -1333,8 +1384,9 @@ fn invoke_until_result<P: mono_proto_engine::RetryPolicy>(
     let mut received = 0usize;
     let mut leftover_grace = false;
     let mut ping_inflight: Option<i64> = None;
-    let mut wait_for_keepalive =
-        reused && live_transport_stale(transport.last_io, std::time::Instant::now());
+    let stale = reused && live_transport_stale(transport.last_io, std::time::Instant::now());
+    let mut wait_for_keepalive = stale && !replay_safe;
+    let mut prequeued_ping: Option<mono_proto_engine::OutboundMessage> = None;
     if wait_for_keepalive {
         ping_inflight = Some(send_ping(
             engine,
@@ -1343,6 +1395,10 @@ fn invoke_until_result<P: mono_proto_engine::RetryPolicy>(
             clock,
         )?);
         transport.last_io = std::time::Instant::now();
+    } else if stale && !crate::connection::dc::has_dc_override(engine.session.dc_id) {
+        let (ping_id, ping_msg) = make_ping_outbound(engine, clock)?;
+        ping_inflight = Some(ping_id);
+        prequeued_ping = Some(ping_msg);
     }
     loop {
         crate::rpc_timeout::reuse_remaining_ms()?;
@@ -1394,25 +1450,38 @@ fn invoke_until_result<P: mono_proto_engine::RetryPolicy>(
             }
         }
 
-        flush_acks(engine, &mut transport.conn, &mut transport.framing, clock)?;
-
         if !wait_for_keepalive {
+            let mut batch = Vec::new();
             while let Some(outbound) = engine.next_outbound() {
-                let padding = make_padding(outbound.body.len())?;
-                let sealed = engine
-                    .seal_outbound(&outbound, &padding)
-                    .map_err(|e| MtprotoError::Message(e.to_string()))?;
-                // write_all can fail after sending a prefix. The result is then
-                // unknown, even when the transport reports an error.
-                *send_started = true;
-                send_framed(&mut transport.conn, &mut transport.framing, &sealed)?;
-                payload.sent(outbound.message_id, &outbound.body);
-                if handle.message_id() == outbound.message_id {
-                    sent_for_clock
-                        .entry(outbound.message_id)
-                        .or_insert_with(std::time::Instant::now);
+                batch.push(outbound);
+            }
+            if let Some(ping_msg) = prequeued_ping.take() {
+                batch.push(ping_msg);
+            }
+            let pack_container = !crate::connection::dc::has_dc_override(engine.session.dc_id);
+            if !batch.is_empty() || engine.session.pending_acknowledgements.len() >= 16 {
+                if batch.iter().any(|m| m.message_id == handle.message_id()) {
+                    // write_all can fail after sending a prefix. The result is then
+                    // unknown, even when the transport reports an error.
+                    *send_started = true;
                 }
-                transport.last_io = std::time::Instant::now();
+                let sent = flush_outbound_with_acks(
+                    engine,
+                    &mut transport.conn,
+                    &mut transport.framing,
+                    clock,
+                    batch,
+                    pack_container,
+                    false,
+                )?;
+                let now = std::time::Instant::now();
+                for (message_id, body) in sent {
+                    payload.sent(message_id, &body);
+                    if handle.message_id() == message_id {
+                        sent_for_clock.entry(message_id).or_insert(now);
+                    }
+                }
+                transport.last_io = now;
             }
 
             if let Some(response) = engine
@@ -1578,6 +1647,8 @@ fn invoke_until_result<P: mono_proto_engine::RetryPolicy>(
                 InboundEvent::Ignored => {}
             }
         }
-        flush_acks(engine, &mut transport.conn, &mut transport.framing, clock)?;
+        if engine.session.pending_acknowledgements.len() >= 16 {
+            flush_acks(engine, &mut transport.conn, &mut transport.framing, clock)?;
+        }
     }
 }

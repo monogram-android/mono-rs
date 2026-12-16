@@ -146,6 +146,20 @@ std::thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn has_dc_override(dc_id: i32) -> bool {
+    TEST_ENDPOINTS.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .is_some_and(|(id, _)| *id == dc_id)
+    })
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+pub(crate) fn has_dc_override(_dc_id: i32) -> bool {
+    false
+}
+
 /// Scope thread-local synthetic DC endpoints for reconnect and catch-up tests.
 #[cfg(any(test, feature = "test-support"))]
 pub fn with_dc_endpoints_override<T>(

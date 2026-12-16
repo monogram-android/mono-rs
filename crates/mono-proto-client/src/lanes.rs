@@ -9,6 +9,7 @@ pub struct SessionIo {
     pub pending_push: mono_proto_storage::update_buffer::PushBuffer,
     pub snapshot: Snapshot,
     pub transport: Option<mono_proto_runtime::rpc::LiveTransport>,
+    pub mux: Option<mono_proto_runtime::rpc::SessionMux>,
     /// Unix time when this lane's temporary auth key expires. Zero means none.
     pub temp_expires_at: i32,
     /// Key this lane's temp key was bound from. Not the key on the wire.

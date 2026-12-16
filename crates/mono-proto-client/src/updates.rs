@@ -347,7 +347,11 @@ pub fn updates_ready(handle: u64, open_chat: Option<i64>) -> bool {
     let buffered = io
         .transport
         .as_ref()
-        .is_some_and(|transport| !transport.updates.is_empty());
+        .is_some_and(|transport| !transport.updates.is_empty())
+        || io
+            .mux
+            .as_ref()
+            .is_some_and(|mux| mux.has_buffered_updates());
     let global_due = io.pending_push.recovery_due(Instant::now());
     if !buffered && !global_due && open_chat.and_then(channel_id_from_chat_id).is_none() {
         return false;
@@ -370,12 +374,19 @@ pub fn update_readiness_socket(handle: u64) -> Option<std::sync::Arc<std::net::T
         return None;
     }
     let io = client.main.try_lock()?;
-    let transport = io.transport.as_ref()?;
     let data = client.data.try_lock()?;
     if !update_wake_allowed(&data) || data.journal.has_undelivered() {
         return None;
     }
-    transport.conn.update_readiness_socket()
+    io.transport
+        .as_ref()
+        .and_then(|transport| transport.conn.update_readiness_socket())
+        .or_else(|| {
+            io.mux
+                .as_ref()
+                .filter(|mux| !mux.is_dead())
+                .map(|mux| mux.readiness_socket())
+        })
 }
 
 /// The current authenticated connection's settled recovery boundary.
@@ -386,7 +397,11 @@ pub fn notification_recovery_boundary(handle: u64) -> Option<Instant> {
         return None;
     }
     let io = client.main.try_lock()?;
-    let boundary = io.transport.as_ref()?.updates_caught_up_at?;
+    let boundary = io
+        .transport
+        .as_ref()
+        .and_then(|transport| transport.updates_caught_up_at)
+        .or_else(|| io.mux.as_ref().and_then(|mux| mux.updates_caught_up_at()))?;
     let data = client.data.try_lock()?;
     (update_wake_allowed(&data)
         && !data.is_syncing
@@ -861,6 +876,15 @@ pub fn drain_updates(handle: u64) -> Result<UpdateDrainDto, MtprotoError> {
         |snapshot, needs_difference| {
             if needs_difference {
                 Ok(None)
+            } else if let Some(mux) = mono_proto_runtime::rpc::current_session_mux()
+                && !mux.is_dead()
+                && mux.dc_id() == snapshot.dc_id
+                && mux.auth_key() == snapshot.auth_key.as_deref()
+            {
+                let _span = mono_proto_media::perf::span("updates.receive");
+                let (packets, next_snap) = mux.take_updates(Duration::ZERO)?;
+                *snapshot = next_snap;
+                Ok(Some(packets))
             } else {
                 let _span = mono_proto_media::perf::span("updates.receive");
                 mono_proto_runtime::rpc::receive_update_packets(snapshot).map(Some)
@@ -1191,30 +1215,50 @@ fn drain_updates_with_lazy(
             home_off,
         );
     }
+    if io.mux.as_ref().is_some_and(|mux| {
+        mux.is_dead()
+            || mux.dc_id() != io.snapshot.dc_id
+            || mux.auth_key() != io.snapshot.auth_key.as_deref()
+    }) && let Some(old) = io.mux.take()
+    {
+        old.shutdown();
+    }
+    if io.mux.is_some() {
+        io.transport = None;
+    }
     let previous_catch_up = io
         .transport
         .as_ref()
-        .and_then(|transport| transport.updates_caught_up_at);
+        .and_then(|transport| transport.updates_caught_up_at)
+        .or_else(|| io.mux.as_ref().and_then(|mux| mux.updates_caught_up_at()));
     let mut needs_difference =
         previous_catch_up.is_none_or(|last| last.elapsed() >= std::time::Duration::from_secs(60));
+    let mux_handle = io.mux.clone();
     let record_flood_wait = |io: &mut SessionIo, error: &MtprotoError| {
         if let Some(wait) = mono_proto_media::download::flood_wait_secs(error) {
             client.data.lock().difference_flood_wait =
                 Some((monotonic_now(), Duration::from_secs(wait)));
             // An interactive RPC can reopen the transport before the next drain.
             mono_proto_runtime::rpc::set_update_catch_up(io.snapshot.dc_id, None);
+            if let Some(mux) = io.mux.as_ref() {
+                mux.set_updates_caught_up_at(None);
+            }
         }
     };
     let mut slot = io.transport.take();
     mono_proto_runtime::rpc::clear_new_session_metadata();
     let mut received_channel_wait = false;
-    let drained = with_client_transport(&client, &mut slot, || {
-        // Receive stays on the idle budget; recovery RPCs use their own 8s scope
-        // so a waiting interactive caller can take the lane between pages.
-        trace_update_stage("ensure home auth", || ensure_auth_key_on(&mut io.snapshot))?;
-        if needs_difference && reserved_candidate.is_none() {
-            mono_proto_runtime::rpc::set_update_catch_up(io.snapshot.dc_id, None);
-        }
+    let drained = mono_proto_runtime::rpc::with_session_mux(mux_handle.as_ref(), || {
+        with_client_transport(&client, &mut slot, || {
+            // Receive stays on the idle budget; recovery RPCs use their own 8s scope
+            // so a waiting interactive caller can take the lane between pages.
+            trace_update_stage("ensure home auth", || ensure_auth_key_on(&mut io.snapshot))?;
+            if needs_difference && reserved_candidate.is_none() {
+                mono_proto_runtime::rpc::set_update_catch_up(io.snapshot.dc_id, None);
+                if let Some(mux) = mux_handle.as_ref() {
+                    mux.set_updates_caught_up_at(None);
+                }
+            }
         let cursor = match previous.clone() {
             Some(cursor) => cursor,
             None => trace_update_stage("initial cursor", || {
@@ -1392,6 +1436,9 @@ fn drain_updates_with_lazy(
                                 .start_global(monotonic_now());
                         }
                         mono_proto_runtime::rpc::set_update_catch_up(io.snapshot.dc_id, None);
+                        if let Some(mux) = mux_handle.as_ref() {
+                            mux.set_updates_caught_up_at(None);
+                        }
                     } else if recording.is_some() && io.pending_push.is_empty() {
                         let started = client.data.lock().recovery_ages.global.take();
                         RecoveryAges::finish(
@@ -1502,10 +1549,11 @@ fn drain_updates_with_lazy(
                     "updates.recovery.global.completed_age",
                 );
             }
-            mono_proto_runtime::rpc::set_update_catch_up(
-                io.snapshot.dc_id,
-                (!has_more).then(&monotonic_now),
-            );
+            let caught_up_val = (!has_more).then(&monotonic_now);
+            mono_proto_runtime::rpc::set_update_catch_up(io.snapshot.dc_id, caught_up_val);
+            if let Some(mux) = mux_handle.as_ref() {
+                mux.set_updates_caught_up_at(caught_up_val);
+            }
         }
         let now = wall_now();
         let pending_channels = route_lazy_channels(
@@ -1880,15 +1928,41 @@ fn drain_updates_with_lazy(
                 gap_page,
             }),
         ))
+        })
     });
     let (mut events, applied) = match drained {
         Ok(pair) => {
-            io.transport = slot;
+            if io.mux.as_ref().is_some_and(|mux| mux.is_dead())
+                && let Some(dead_mux) = io.mux.take()
+            {
+                dead_mux.shutdown();
+            }
+            if io.mux.is_none() {
+                if let Some(t) = slot {
+                    if user_id.is_some()
+                        && !t.endpoint.starts_with("127.0.0.1:")
+                        && !t.endpoint.starts_with("[::1]:")
+                    {
+                        match mono_proto_runtime::rpc::SessionMux::try_from_live(t, &io.snapshot) {
+                            Ok(mux) => io.mux = Some(mux),
+                            Err(restored) => io.transport = *restored,
+                        }
+                    } else {
+                        io.transport = Some(t);
+                    }
+                }
+            }
             pair
         }
         Err(err) => {
             let temporary = expire_temporary_lane(&client, &mut io, &err);
             io.transport = None;
+            if (io.mux.as_ref().is_some_and(|m| m.is_dead())
+                || mono_proto_runtime::rpc::is_transport_error(&err))
+                && let Some(dead_mux) = io.mux.take()
+            {
+                dead_mux.shutdown();
+            }
             drop(io);
             drop(gate);
             if received_channel_wait {
@@ -1955,7 +2029,8 @@ fn drain_updates_with_lazy(
         let current_catch_up = io
             .transport
             .as_ref()
-            .and_then(|transport| transport.updates_caught_up_at);
+            .and_then(|transport| transport.updates_caught_up_at)
+            .or_else(|| io.mux.as_ref().and_then(|mux| mux.updates_caught_up_at()));
         let is_syncing_now = catch_up_active(
             current_catch_up.is_some(),
             visible_gap_recovery_pending(

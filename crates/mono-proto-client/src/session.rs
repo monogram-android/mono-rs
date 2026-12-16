@@ -403,6 +403,9 @@ pub fn drop_updates_transport(handle: u64) {
     if let Ok(client) = get_client(handle) {
         let mut main = client.main.lock();
         main.transport = None;
+        if let Some(mux) = main.mux.take() {
+            mux.shutdown();
+        }
         main.pending_push = Default::default();
     }
 }
@@ -411,15 +414,21 @@ pub fn drop_all_transports(handle: u64) {
     mono_proto_runtime::rpc::drop_live_transport();
     if let Ok(client) = get_client(handle) {
         client.connections.refresh_config();
-        client.main.lock().transport = None;
+        let clear_lane = |io: &mut crate::lanes::SessionIo| {
+            io.transport = None;
+            if let Some(mux) = io.mux.take() {
+                mux.shutdown();
+            }
+        };
+        clear_lane(&mut client.main.lock());
         for lane in client.rpc.iter() {
-            lane.io.lock().transport = None;
+            clear_lane(&mut lane.io.lock());
         }
         for lane in client.media.iter() {
-            lane.io.lock().transport = None;
+            clear_lane(&mut lane.io.lock());
         }
         for lane in &client.upload {
-            lane.io.lock().transport = None;
+            clear_lane(&mut lane.io.lock());
         }
     }
 }

@@ -9,6 +9,7 @@ mod inbound;
 mod invoke;
 mod live;
 mod main_policy;
+mod mux;
 pub use crate::salts;
 mod supervisor;
 use crate::rpc_timeout as timeout;
@@ -25,6 +26,7 @@ pub(crate) use invoke::invoke_api_raw_with_retry_factory;
 pub use invoke::invoke_raw;
 pub use live::queue_rpc_updates;
 pub use live::{LiveTransport, drop_live_transport, set_update_catch_up, with_live_transport};
+pub use mux::{SessionMux, current_session_mux, with_session_mux};
 
 pub fn enqueue_response(
     dc_id: i32,

@@ -439,17 +439,41 @@ pub fn recover_detailed_answer<P: mono_proto_engine::RetryPolicy>(
     Ok(())
 }
 
-pub fn send_ping<P: mono_proto_engine::RetryPolicy>(
+pub fn build_msgs_ack_body(ids: Vec<i64>) -> Result<Vec<u8>, MtprotoError> {
+    let count = ids.len() as u32;
+    let ack = MsgsAckConstructor {
+        msg_ids: Box::new(Vector::Vector(VectorConstructor {
+            field_0: count,
+            field_1: ids,
+        })),
+    };
+    encode_boxed_bytes(&ack)
+}
+
+pub fn encode_msg_container(messages: &[OutboundMessage]) -> Result<Vec<u8>, MtprotoError> {
+    let total_payload: usize = messages.iter().map(|m| 16 + m.body.len()).sum();
+    let mut buf = Vec::with_capacity(8 + total_payload);
+    buf.extend_from_slice(&super::inbound::MSG_CONTAINER.to_le_bytes());
+    buf.extend_from_slice(&(messages.len() as i32).to_le_bytes());
+    for msg in messages {
+        let len = i32::try_from(msg.body.len())
+            .map_err(|_| MtprotoError::Message("msg_container item too large".into()))?;
+        buf.extend_from_slice(&msg.message_id.to_le_bytes());
+        buf.extend_from_slice(&msg.sequence.to_le_bytes());
+        buf.extend_from_slice(&len.to_le_bytes());
+        buf.extend_from_slice(&msg.body);
+    }
+    Ok(buf)
+}
+
+pub fn make_ping_outbound<P: mono_proto_engine::RetryPolicy>(
     engine: &mut Engine<P>,
-    conn: &mut dyn Connection,
-    framing: &mut PaddedIntermediate,
     clock: &SystemClock,
-) -> Result<i64, MtprotoError> {
+) -> Result<(i64, OutboundMessage), MtprotoError> {
     let mut raw = [0_u8; 8];
     fill_random(&mut raw).map_err(|e| MtprotoError::Message(e.to_string()))?;
     let ping_id = i64::from_le_bytes(raw);
-    let ping = PingRequest { ping_id };
-    let body = encode_boxed_bytes(&ping)?;
+    let body = encode_boxed_bytes(&PingRequest { ping_id })?;
     let message_id = engine
         .session
         .next_message_id(clock)
@@ -459,11 +483,87 @@ pub fn send_ping<P: mono_proto_engine::RetryPolicy>(
         .session
         .next_sequence(false)
         .map_err(|e| MtprotoError::Message(e.to_string()))?;
-    let outbound = OutboundMessage {
-        message_id,
-        sequence,
-        body,
-    };
+    Ok((
+        ping_id,
+        OutboundMessage {
+            message_id,
+            sequence,
+            body,
+        },
+    ))
+}
+
+pub fn make_ping_delay_disconnect_outbound<P: mono_proto_engine::RetryPolicy>(
+    engine: &mut Engine<P>,
+    clock: &SystemClock,
+    disconnect_delay: i32,
+) -> Result<(i64, OutboundMessage), MtprotoError> {
+    let mut raw = [0_u8; 8];
+    fill_random(&mut raw).map_err(|e| MtprotoError::Message(e.to_string()))?;
+    let ping_id = i64::from_le_bytes(raw);
+    let body = encode_boxed_bytes(&mono_proto::transport::PingDelayDisconnectRequest {
+        ping_id,
+        disconnect_delay,
+    })?;
+    let message_id = engine
+        .session
+        .next_message_id(clock)
+        .map_err(|e| MtprotoError::Message(e.to_string()))?;
+    remember_plaintext(engine.session.session_id, message_id, false, body.clone());
+    let sequence = engine
+        .session
+        .next_sequence(false)
+        .map_err(|e| MtprotoError::Message(e.to_string()))?;
+    Ok((
+        ping_id,
+        OutboundMessage {
+            message_id,
+            sequence,
+            body,
+        },
+    ))
+}
+
+pub fn seal_outbound_batch<P: mono_proto_engine::RetryPolicy>(
+    engine: &mut Engine<P>,
+    messages: &[OutboundMessage],
+    clock: &SystemClock,
+) -> Result<Vec<u8>, MtprotoError> {
+    if messages.len() == 1 {
+        let padding = make_padding(messages[0].body.len())?;
+        return engine
+            .seal_outbound(&messages[0], &padding)
+            .map_err(|e| MtprotoError::Message(e.to_string()));
+    }
+    let container_body = encode_msg_container(messages)?;
+    let message_id = engine
+        .session
+        .next_message_id(clock)
+        .map_err(|e| MtprotoError::Message(e.to_string()))?;
+    let sequence = engine
+        .session
+        .next_sequence(false)
+        .map_err(|e| MtprotoError::Message(e.to_string()))?;
+    let padding = make_padding(container_body.len())?;
+    engine
+        .seal_outbound(
+            &OutboundMessage {
+                message_id,
+                sequence,
+                body: container_body,
+            },
+            &padding,
+        )
+        .map_err(|e| MtprotoError::Message(e.to_string()))
+}
+
+pub fn send_ping<P: mono_proto_engine::RetryPolicy>(
+    engine: &mut Engine<P>,
+    conn: &mut dyn Connection,
+    framing: &mut PaddedIntermediate,
+    clock: &SystemClock,
+) -> Result<i64, MtprotoError> {
+    let (ping_id, outbound) = make_ping_outbound(engine, clock)?;
     let padding = make_padding(outbound.body.len())?;
     let sealed = engine
         .seal_outbound(&outbound, &padding)
@@ -649,15 +749,8 @@ pub fn flush_acks<P: mono_proto_engine::RetryPolicy>(
         if ids.is_empty() {
             return Ok(());
         }
-        let count = ids.len() as u32;
         let retry_ids = ids.clone();
-        let ack = MsgsAckConstructor {
-            msg_ids: Box::new(Vector::Vector(VectorConstructor {
-                field_0: count,
-                field_1: ids,
-            })),
-        };
-        let body = encode_boxed_bytes(&ack)?;
+        let body = build_msgs_ack_body(ids)?;
         let message_id = engine
             .session
             .next_message_id(clock)
@@ -683,6 +776,87 @@ pub fn flush_acks<P: mono_proto_engine::RetryPolicy>(
             return Err(error);
         }
     }
+}
+
+pub fn flush_outbound_with_acks<P: mono_proto_engine::RetryPolicy>(
+    engine: &mut Engine<P>,
+    conn: &mut dyn Connection,
+    framing: &mut PaddedIntermediate,
+    clock: &SystemClock,
+    mut messages: Vec<OutboundMessage>,
+    pack_container: bool,
+    force_acks: bool,
+) -> Result<Vec<(i64, Vec<u8>)>, MtprotoError> {
+    prefetch_future_salts(engine, conn, framing, clock)?;
+    let should_attach_acks = !messages.is_empty()
+        || force_acks
+        || engine.session.pending_acknowledgements.len() >= 16;
+    let mut ack_retry_ids = Vec::new();
+    if should_attach_acks && !engine.session.pending_acknowledgements.is_empty() {
+        let ids = engine.session.take_acknowledgements(64);
+        if !ids.is_empty() {
+            ack_retry_ids = ids.clone();
+            let ack_body = build_msgs_ack_body(ids)?;
+            let message_id = engine
+                .session
+                .next_message_id(clock)
+                .map_err(|e| MtprotoError::Message(e.to_string()))?;
+            remember_plaintext(engine.session.session_id, message_id, false, ack_body.clone());
+            let sequence = engine
+                .session
+                .next_sequence(false)
+                .map_err(|e| MtprotoError::Message(e.to_string()))?;
+            messages.push(OutboundMessage {
+                message_id,
+                sequence,
+                body: ack_body,
+            });
+        }
+    }
+    if messages.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut sent_records = Vec::with_capacity(messages.len());
+    if pack_container && messages.len() > 1 {
+        let mut idx = 0;
+        while idx < messages.len() {
+            let mut batch_bytes = 0usize;
+            let start = idx;
+            while idx < messages.len()
+                && (idx - start) < 64
+                && (idx == start || batch_bytes + 16 + messages[idx].body.len() <= 512 * 1024)
+            {
+                batch_bytes += 16 + messages[idx].body.len();
+                idx += 1;
+            }
+            let slice = &messages[start..idx];
+            let sealed = seal_outbound_batch(engine, slice, clock)?;
+            if let Err(error) = send_framed(conn, framing, &sealed) {
+                for id in ack_retry_ids {
+                    let _ = engine.session.acknowledge(id);
+                }
+                return Err(error);
+            }
+            for m in slice {
+                sent_records.push((m.message_id, m.body.clone()));
+            }
+        }
+    } else {
+        for m in messages {
+            let padding = make_padding(m.body.len())?;
+            let sealed = engine
+                .seal_outbound(&m, &padding)
+                .map_err(|e| MtprotoError::Message(e.to_string()))?;
+            if let Err(error) = send_framed(conn, framing, &sealed) {
+                for id in ack_retry_ids {
+                    let _ = engine.session.acknowledge(id);
+                }
+                return Err(error);
+            }
+            sent_records.push((m.message_id, m.body));
+        }
+    }
+    Ok(sent_records)
 }
 
 fn prefetch_future_salts<P: mono_proto_engine::RetryPolicy>(

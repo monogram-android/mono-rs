@@ -226,6 +226,35 @@ impl ObfuscatedTcp {
         matches!(self.inner, NativeTransportConnection::Obfuscated(_)).then(|| self.stream.clone())
     }
 
+    pub(crate) fn try_into_mux_parts(
+        self,
+    ) -> Result<(TcpStream, Arc<TcpStream>, mono_proto_transport::ObfuscatedStream, u64), Self>
+    {
+        match self.inner {
+            NativeTransportConnection::Obfuscated(obf_conn) => match obf_conn.into_mux_parts() {
+                Ok((plain, _guard, obf)) => Ok((plain, self.stream, obf, self.connection_id)),
+                Err(obf_conn) => Err(Self {
+                    inner: NativeTransportConnection::Obfuscated(obf_conn),
+                    stream: self.stream,
+                    connection_id: self.connection_id,
+                    read_timeout: self.read_timeout,
+                    last_timeout_ms: self.last_timeout_ms,
+                    last_read_timeout: self.last_read_timeout,
+                    registered_request_id: self.registered_request_id,
+                }),
+            },
+            NativeTransportConnection::Http(http) => Err(Self {
+                inner: NativeTransportConnection::Http(http),
+                stream: self.stream,
+                connection_id: self.connection_id,
+                read_timeout: self.read_timeout,
+                last_timeout_ms: self.last_timeout_ms,
+                last_read_timeout: self.last_read_timeout,
+                registered_request_id: self.registered_request_id,
+            }),
+        }
+    }
+
     pub fn set_io_timeout(&mut self, secs: u64) {
         self.set_io_timeout_ms(secs.saturating_mul(1000));
     }

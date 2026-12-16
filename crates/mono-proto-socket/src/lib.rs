@@ -791,6 +791,23 @@ impl ObfuscatedTcp {
     pub fn set_io_timeout_ms(&mut self, timeout: u64) -> Result<(), ProxyError> {
         self.set_timeout(Duration::from_millis(timeout.max(50)))
     }
+
+    pub fn into_mux_parts(
+        self,
+    ) -> Result<(TcpStream, std::sync::Arc<TcpStream>, ObfuscatedStream), Self> {
+        match self.inner.stream {
+            ProxyStream::Plain(stream) => Ok((stream, self.inner.socket, self.obf)),
+            other => Err(Self {
+                inner: TcpConnection {
+                    stream: other,
+                    socket: self.inner.socket,
+                    timeout: self.inner.timeout,
+                },
+                obf: self.obf,
+                tx_buf: self.tx_buf,
+            }),
+        }
+    }
 }
 
 impl Connection for ObfuscatedTcp {

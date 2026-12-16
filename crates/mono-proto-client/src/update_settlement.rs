@@ -44,6 +44,9 @@ pub fn request_background_update_difference(handle: u64) -> bool {
         if let Some(transport) = io.transport.as_mut() {
             transport.updates_caught_up_at = None;
         }
+        if let Some(mux) = io.mux.as_ref() {
+            mux.set_updates_caught_up_at(None);
+        }
         Some(())
     })
     .is_some()
@@ -75,7 +78,6 @@ fn with_idle_updates<T>(
 }
 
 fn settled_age(data: &ClientData, io: &SessionIo, now: Instant) -> Option<u64> {
-    let transport = io.transport.as_ref()?;
     let home_key = data.home_auth_key.as_ref()?;
     let same_home = match &io.perm_key {
         Some(bound_from) => {
@@ -87,14 +89,26 @@ fn settled_age(data: &ClientData, io: &SessionIo, now: Instant) -> Option<u64> {
                 && io.snapshot.auth_key.as_ref() == Some(home_key)
         }
     };
-    if transport.dc_id != data.home_dc
-        || !same_home
-        || !transport.updates.is_empty()
-        || !transport.input.is_empty()
-    {
+    if !same_home {
         return None;
     }
-    completed_difference_age(data, io, transport.updates_caught_up_at?, now)
+    let boundary = if let Some(transport) = io.transport.as_ref() {
+        if transport.dc_id != data.home_dc
+            || !transport.updates.is_empty()
+            || !transport.input.is_empty()
+        {
+            return None;
+        }
+        transport.updates_caught_up_at?
+    } else if let Some(mux) = io.mux.as_ref() {
+        if mux.is_dead() || mux.dc_id() != data.home_dc || mux.has_buffered_updates() {
+            return None;
+        }
+        mux.updates_caught_up_at()?
+    } else {
+        return None;
+    };
+    completed_difference_age(data, io, boundary, now)
 }
 
 fn completed_difference_age(

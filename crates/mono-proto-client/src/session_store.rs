@@ -1,4 +1,5 @@
 use mono_proto_session::Error as SessionError;
+use mono_proto_storage::binary::IndexedMediaVec;
 use mono_proto_storage::client_session::ClientSession;
 use std::path::PathBuf;
 
@@ -14,6 +15,13 @@ impl FileSessionStore {
     pub fn load(&self) -> Result<Option<ClientSession>, SessionError> {
         self.inner()
             .load_with_migration(|session| self.save(session))
+    }
+
+    pub fn load_indexed(
+        &self,
+    ) -> Result<Option<(ClientSession, Option<IndexedMediaVec>)>, SessionError> {
+        self.inner()
+            .load_indexed_with_migration(|session| self.save(session))
     }
 
     pub fn save(&self, session: &ClientSession) -> Result<(), SessionError> {

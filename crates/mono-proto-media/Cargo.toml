@@ -11,6 +11,7 @@ hotpath = ["hotpath/hotpath"]
 hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc"]
 
 [dependencies]
+itoa = "1"
 tempfile = "3"
 aes = "0.9"
 cipher = "0.5"

@@ -35,7 +35,7 @@ pub fn create_encrypted_client(
             })?;
     let path = PathBuf::from(session_path);
     let loaded = FileSessionStore::new(&path)
-        .load()
+        .load_indexed()
         .map_err(|_| mono_proto_types::MtprotoError::Message("session restore failed".into()))?;
     let handle = build_client(api_id, api_hash, path, loaded, false);
     drop(guard);
@@ -45,7 +45,7 @@ pub fn create_encrypted_client(
 pub fn create_client(api_id: i32, api_hash: String, session_path: String) -> u64 {
     let path = PathBuf::from(session_path);
     let store = FileSessionStore::new(&path);
-    let (loaded, load_failed) = match store.load() {
+    let (loaded, load_failed) = match store.load_indexed() {
         Ok(session) => (session, false),
         Err(_) => (None, true),
     };
@@ -56,18 +56,21 @@ fn build_client(
     api_id: i32,
     api_hash: String,
     path: PathBuf,
-    loaded: Option<ClientSession>,
+    loaded: Option<(
+        ClientSession,
+        Option<mono_proto_storage::binary::IndexedMediaVec>,
+    )>,
     load_failed: bool,
 ) -> u64 {
     let connections = Arc::new(tcp::ConnectionControl::default());
     let channel_flood_until = loaded
         .as_ref()
-        .filter(|s| s.user_id.is_some())
-        .map(|s| s.channel_flood_until.clone())
+        .filter(|(s, _)| s.user_id.is_some())
+        .map(|(s, _)| s.channel_flood_until.clone())
         .unwrap_or_default();
     let channel_recovery = loaded
         .as_ref()
-        .map(|s| s.channel_recovery.clone())
+        .map(|(s, _)| s.channel_recovery.clone())
         .unwrap_or_default();
     let (
         snapshot,
@@ -84,21 +87,28 @@ fn build_client(
         dc_auth_keys,
         journal,
     ) = match loaded {
-        Some(session) => (
-            session.snapshot,
-            session.user_id,
-            session.peers,
-            session.updates,
-            media_to_index(&session.media, &session.media_order),
-            session.channel_pts,
-            session.seen_messages,
-            session.logout_tokens,
-            session.new_session,
-            session.session_dead,
-            session.test_dc,
-            session.dc_auth_keys,
-            session.journal,
-        ),
+        Some((session, indexed)) => {
+            let mut media = match indexed {
+                Some(entries) => entries.into_iter().collect::<MediaIndex>(),
+                None => media_to_index(&session.media, &session.media_order),
+            };
+            mono_proto_media::media::bound_media_index(&mut media);
+            (
+                session.snapshot,
+                session.user_id,
+                session.peers,
+                session.updates,
+                media,
+                session.channel_pts,
+                session.seen_messages,
+                session.logout_tokens,
+                session.new_session,
+                session.session_dead,
+                session.test_dc,
+                session.dc_auth_keys,
+                session.journal,
+            )
+        }
         None => (
             Snapshot::new(DEFAULT_DC_ID, &mut OsRandom).expect("snapshot"),
             None,

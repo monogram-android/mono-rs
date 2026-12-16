@@ -42,14 +42,14 @@ const ACK_COALESCE_THRESHOLD: usize = 16;
 
 struct ReplySlot {
     result: Mutex<Option<Result<(Vec<u8>, Snapshot), MtprotoError>>>,
-    wake: Condvar,
+    wake: Arc<Condvar>,
 }
 
 impl ReplySlot {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             result: Mutex::new(None),
-            wake: Condvar::new(),
+            wake: Arc::new(Condvar::new()),
         })
     }
 
@@ -62,23 +62,17 @@ impl ReplySlot {
     }
 
     fn wait(&self, deadline: Instant) -> Result<(Vec<u8>, Snapshot), MtprotoError> {
+        let _cancel_wake = crate::request_control::wake_condvar_on_request_change(&self.wake);
         let mut guard = self.result.lock();
         loop {
             if let Some(outcome) = guard.take() {
                 return outcome;
             }
-            drop(guard);
             crate::request_control::check().map_err(|e| MtprotoError::Message(e.to_string()))?;
-            let now = Instant::now();
-            if now >= deadline {
+            if Instant::now() >= deadline {
                 return Err(MtprotoError::Message("RPC timeout".into()));
             }
-            guard = self.result.lock();
-            if guard.is_some() {
-                continue;
-            }
-            let slice = (deadline - now).min(Duration::from_millis(50));
-            let _ = self.wake.wait_for(&mut guard, slice);
+            let _ = self.wake.wait_until(&mut guard, deadline);
         }
     }
 }
@@ -112,7 +106,7 @@ struct MuxUpdatesInner {
 
 struct MuxUpdatesShared {
     inner: Mutex<MuxUpdatesInner>,
-    wake: Condvar,
+    wake: Arc<Condvar>,
 }
 
 struct MuxInner {
@@ -208,7 +202,7 @@ impl SessionMux {
                 updates_caught_up_at,
                 closed_error: None,
             }),
-            wake: Condvar::new(),
+            wake: Arc::new(Condvar::new()),
         });
         let mux = Self {
             inner: Arc::new(MuxInner {
@@ -330,6 +324,8 @@ impl SessionMux {
     }
 
     pub fn take_updates(&self, wait: Duration) -> Result<(Vec<UpdatePacket>, Snapshot), MtprotoError> {
+        let _cancel_wake =
+            crate::request_control::wake_condvar_on_request_change(&self.inner.updates.wake);
         let deadline = Instant::now() + wait;
         let mut guard = self.inner.updates.inner.lock();
         loop {
@@ -342,15 +338,10 @@ impl SessionMux {
             if let Some(err) = &guard.closed_error {
                 return Err(MtprotoError::Message(err.clone()));
             }
-            let now = Instant::now();
-            if now >= deadline {
+            if crate::request_control::check().is_err() || Instant::now() >= deadline {
                 return Ok((Vec::new(), guard.snapshot.clone()));
             }
-            let slice = (deadline - now).min(Duration::from_millis(50));
-            let _ = self.inner.updates.wake.wait_for(&mut guard, slice);
-            if crate::request_control::check().is_err() {
-                return Ok((Vec::new(), guard.snapshot.clone()));
-            }
+            let _ = self.inner.updates.wake.wait_until(&mut guard, deadline);
         }
     }
 
@@ -600,11 +591,12 @@ impl MuxActor {
                     if let Some((id, err)) = media_err {
                         crate::api_invoke::record_media_rpc_response(id, err.as_ref());
                     }
-                    self.sync_snapshot();
                     let snap = self.engine.session.clone();
                     if let Some(err) = map_rpc_error(&body) {
+                        self.updates.inner.lock().snapshot = snap;
                         pending.reply.resolve(Err(err));
                     } else {
+                        self.updates.inner.lock().snapshot = snap.clone();
                         crate::connection::route_hints::record_success(self.dc_id, &self.endpoint);
                         pending.reply.resolve(Ok((body, snap)));
                     }
@@ -834,7 +826,7 @@ fn run_mux_loop(
     };
     let mut events = Events::with_capacity(16);
     let mut current_interest = Interest::READABLE;
-    let mut close_reason;
+    let close_reason;
 
     if !actor.input.is_empty()
         && let Err(err) = actor.process_frames()
@@ -919,15 +911,9 @@ fn run_mux_loop(
             Interest::READABLE | Interest::WRITABLE
         };
         if desired_interest != current_interest {
-            if actor
-                .socket
-                .reregister(&poll.registry(), SOCKET_TOKEN, desired_interest)
-                .is_err()
-            {
-                let _ = poll
-                    .registry()
-                    .reregister(&mut actor.socket, SOCKET_TOKEN, desired_interest);
-            }
+            let _ = poll
+                .registry()
+                .reregister(&mut actor.socket, SOCKET_TOKEN, desired_interest);
             current_interest = desired_interest;
         }
 
@@ -983,26 +969,6 @@ fn run_mux_loop(
     forget_plaintext_session(actor.engine.session.session_id);
     dead.store(true, Ordering::Release);
     actor.fail_all(&close_reason);
-}
-
-trait RegistryCompat {
-    fn reregister(
-        &mut self,
-        registry: &mio::Registry,
-        token: Token,
-        interest: Interest,
-    ) -> std::io::Result<()>;
-}
-
-impl RegistryCompat for MioTcpStream {
-    fn reregister(
-        &mut self,
-        registry: &mio::Registry,
-        token: Token,
-        interest: Interest,
-    ) -> std::io::Result<()> {
-        registry.reregister(self, token, interest)
-    }
 }
 
 #[cfg(test)]

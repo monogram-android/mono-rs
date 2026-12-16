@@ -222,3 +222,94 @@ fn encryption_reads_legacy_magic_and_rewrites_current() {
             .starts_with(crate::session_crypto::MAGIC)
     );
 }
+
+#[test]
+fn binary_round_trip_media_and_journal_and_rejects_truncation() {
+    use crate::media_types::{AvatarVideoPreview, MediaLocation, MediaRef, MediaRefreshSource};
+    use crate::peers::{CachedPeer, PeerKind};
+
+    let dir = TestDir::new();
+    let store = dir.store();
+    let _key = crate::session_crypto::register(&store.path, &[0x2a; 32]).unwrap();
+    let mut session = seed(&store);
+    session.user_id = Some(99);
+    session.peers.insert(
+        -1000000000007,
+        CachedPeer {
+            kind: PeerKind::Channel,
+            id: 7,
+            access_hash: 123456789,
+            min_hash: true,
+        },
+    );
+    session.media_order.push("-1000000000007:42".into());
+    session.media.insert(
+        "-1000000000007:42".into(),
+        MediaRef {
+            file_size: Some(2048),
+            kind: "video".into(),
+            cache_key: "vid_7_42".into(),
+            location: MediaLocation::Document {
+                id: 555,
+                access_hash: 777,
+                file_reference: vec![1, 2, 3, 4],
+                thumb_size: String::new(),
+                dc_id: 2,
+                mime_type: "video/mp4".into(),
+            },
+            thumb_cache_key: Some("th_7_42".into()),
+            thumb_location: Some(MediaLocation::Inline {
+                bytes: vec![9, 8],
+                extension: "jpg".into(),
+            }),
+            display_cache_key: None,
+            display_location: None,
+            sticker_set_id: Some(10),
+            sticker_set_access_hash: Some(20),
+            source_url: Some("https://example.org".into()),
+            refresh_source: Some(MediaRefreshSource::SavedGifs),
+            webpage_id: Some(33),
+            video_start_ms: Some(150),
+            avatar_video_preview: Some(AvatarVideoPreview {
+                file_size: 512,
+                start_ms: Some(25),
+            }),
+        },
+    );
+    store.save(&session).unwrap();
+    let (_, indexed) = store.load_indexed_with_migration(|_| Ok(())).unwrap().unwrap();
+    let indexed = indexed.expect("binary store preserves numeric indexed media");
+    assert_eq!(indexed.len(), 1);
+    assert_eq!(indexed[0].0, (-1000000000007, 42));
+    assert_eq!(indexed[0].1, session.media["-1000000000007:42"]);
+
+    let loaded = store.load().unwrap().unwrap();
+    assert_eq!(loaded.peers, session.peers);
+    assert_eq!(loaded.media, session.media);
+    assert_eq!(loaded.media_order, session.media_order);
+
+    let mut plain = Vec::new();
+    let borrowed = crate::binary::BorrowedClientSession {
+        snapshot: &session.snapshot,
+        user_id: session.user_id,
+        peers: &session.peers,
+        updates: session.updates.as_ref(),
+        media: vec![(
+            crate::binary::MediaKeyRef::Pair(-1000000000007, 42),
+            std::borrow::Cow::Borrowed(&session.media["-1000000000007:42"]),
+        )],
+        channel_pts: &session.channel_pts,
+        channel_recovery: &session.channel_recovery,
+        channel_flood_until: &session.channel_flood_until,
+        seen_messages: &session.seen_messages,
+        session_dead: session.session_dead,
+        logout_tokens: &session.logout_tokens,
+        new_session: session.new_session.as_ref(),
+        test_dc: session.test_dc,
+        dc_auth_keys: &session.dc_auth_keys,
+        journal: &session.journal,
+    };
+    crate::binary::encode_borrowed_into(&borrowed, &mut plain).unwrap();
+    assert!(crate::binary::decode_session(&plain[..plain.len() - 1], true).is_err());
+    assert!(crate::binary::decode_session(&plain[..12], true).is_err());
+}

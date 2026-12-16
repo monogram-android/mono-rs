@@ -17,6 +17,8 @@ static REQUESTS: LazyLock<Mutex<HashMap<u64, Arc<ConnectionControl>>>> =
 static PROMOTIONS: LazyLock<Mutex<HashMap<u64, u8>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static GATE_WAKES: LazyLock<Mutex<HashMap<u64, Vec<Arc<GateQueue>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+static CONDVAR_WAKES: LazyLock<Mutex<HashMap<u64, Vec<Arc<parking_lot::Condvar>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 thread_local! {
     static CURRENT: RefCell<(u64, Option<Arc<ConnectionControl>>)> = const { RefCell::new((0, None)) };
     static SHARED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -122,10 +124,51 @@ impl Drop for GateWakeRegistration {
     }
 }
 
+pub struct CondvarWakeRegistration {
+    id: u64,
+    wake: Arc<parking_lot::Condvar>,
+}
+
+pub(crate) fn wake_condvar_on_request_change(
+    wake: &Arc<parking_lot::Condvar>,
+) -> Option<CondvarWakeRegistration> {
+    let id = current_id();
+    if id == 0 {
+        return None;
+    }
+    CONDVAR_WAKES
+        .lock()
+        .entry(id)
+        .or_default()
+        .push(Arc::clone(wake));
+    Some(CondvarWakeRegistration {
+        id,
+        wake: Arc::clone(wake),
+    })
+}
+
+impl Drop for CondvarWakeRegistration {
+    fn drop(&mut self) {
+        let mut registrations = CONDVAR_WAKES.lock();
+        if let Some(list) = registrations.get_mut(&self.id) {
+            if let Some(index) = list.iter().position(|cv| Arc::ptr_eq(cv, &self.wake)) {
+                list.swap_remove(index);
+            }
+            if list.is_empty() {
+                registrations.remove(&self.id);
+            }
+        }
+    }
+}
+
 fn wake_gates(id: u64) {
     let gates = GATE_WAKES.lock().get(&id).cloned().unwrap_or_default();
     for gate in gates {
         gate.request_changed();
+    }
+    let wakes = CONDVAR_WAKES.lock().get(&id).cloned().unwrap_or_default();
+    for wake in wakes {
+        wake.notify_all();
     }
 }
 

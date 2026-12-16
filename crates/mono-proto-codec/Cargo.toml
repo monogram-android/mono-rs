@@ -13,6 +13,7 @@ dangerous-unredacted-logging = ["tracing"]
 
 [dependencies]
 bnum = "0.14"
+simdutf8 = "0.1"
 tracing = { version = "0.1", optional = true }
 thiserror.workspace = true
 [dev-dependencies]

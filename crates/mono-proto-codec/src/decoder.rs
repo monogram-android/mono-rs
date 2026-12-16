@@ -41,11 +41,13 @@ impl<'a> Decoder<'a> {
     }
 
     /// Current absolute byte offset.
+    #[inline]
     pub fn offset(&self) -> usize {
         self.offset
     }
 
     /// Bytes not yet consumed.
+    #[inline]
     pub fn remaining(&self) -> usize {
         self.input.len() - self.offset
     }
@@ -62,6 +64,7 @@ impl<'a> Decoder<'a> {
     }
 
     /// Read exactly `length` uninterpreted bytes.
+    #[inline]
     pub fn read_raw(&mut self, length: usize) -> Result<&'a [u8], Error> {
         let end = self
             .offset
@@ -84,13 +87,15 @@ impl<'a> Decoder<'a> {
     }
 
     /// Read a little-endian word.
+    #[inline]
     pub fn read_u32(&mut self) -> Result<u32, Error> {
         let bytes: [u8; 4] = self.read_raw(4)?.try_into().expect("exact length");
         Ok(u32::from_le_bytes(bytes))
     }
 
-    /// Read canonical TL bytes and validate zero alignment padding.
-    pub fn read_bytes(&mut self) -> Result<Vec<u8>, Error> {
+    /// Borrow canonical TL bytes without copying and validate zero alignment padding.
+    #[inline]
+    pub fn read_bytes_slice(&mut self) -> Result<&'a [u8], Error> {
         let marker_offset = self.offset;
         let marker = self.read_raw(1)?[0];
         let (length, prefix) = match marker {
@@ -120,7 +125,7 @@ impl<'a> Decoder<'a> {
                 limit: self.limits.max_bytes,
             });
         }
-        let payload = self.read_raw(length)?.to_vec();
+        let payload = self.read_raw(length)?;
         let padding = (4 - ((prefix + length) % 4)) % 4;
         let padding_offset = self.offset;
         if let Some(index) = self.read_raw(padding)?.iter().position(|byte| *byte != 0) {
@@ -131,7 +136,13 @@ impl<'a> Decoder<'a> {
         Ok(payload)
     }
 
+    /// Read canonical TL bytes and validate zero alignment padding.
+    pub fn read_bytes(&mut self) -> Result<Vec<u8>, Error> {
+        self.read_bytes_slice().map(<[u8]>::to_vec)
+    }
+
     /// Decode a nested value while enforcing the recursion limit.
+    #[inline]
     pub fn nested<T>(
         &mut self,
         decode: impl FnOnce(&mut Self) -> Result<T, Error>,
@@ -148,6 +159,7 @@ impl<'a> Decoder<'a> {
     }
 
     /// Read a vector element count and validate it before allocation.
+    #[inline]
     pub fn read_vector_len(&mut self) -> Result<usize, Error> {
         let actual = usize::try_from(self.read_u32()?).unwrap_or(usize::MAX);
         self.validate_vector_len(actual)?;

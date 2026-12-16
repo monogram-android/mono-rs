@@ -7,12 +7,14 @@ use crate::{
 macro_rules! fixed {
     ($type:ty, $write:ident, $read:ident, $size:literal) => {
         impl TlEncode for $type {
+            #[inline]
             fn encode(&self, encoder: &mut Encoder) -> Result<(), Error> {
                 encoder.write_raw(&self.to_le_bytes());
                 Ok(())
             }
         }
         impl TlDecode for $type {
+            #[inline]
             fn decode(decoder: &mut Decoder<'_>) -> Result<Self, Error> {
                 let bytes: [u8; $size] = decoder.read_raw($size)?.try_into().expect("exact length");
                 Ok(<$type>::from_le_bytes(bytes))
@@ -105,7 +107,10 @@ impl TlEncode for String {
 impl TlDecode for String {
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, Error> {
         let offset = decoder.offset();
-        String::from_utf8(decoder.read_bytes()?).map_err(|_| Error::InvalidUtf8 { offset })
+        let raw = decoder.read_bytes_slice()?;
+        simdutf8::basic::from_utf8(raw)
+            .map(str::to_owned)
+            .map_err(|_| Error::InvalidUtf8 { offset })
     }
 }
 
@@ -190,6 +195,7 @@ impl<T: TlDecode, const N: usize> TlDecode for [T; N] {
 }
 
 /// Return whether a conditional field controlled by `flags.bit` is present.
+#[inline]
 pub fn flag_is_set(flags: u32, bit: u32) -> bool {
     bit < 32 && flags & (1_u32 << bit) != 0
 }
@@ -205,7 +211,7 @@ pub fn validate_dependent_len(declared: usize, actual: usize) -> Result<(), Erro
 
 /// Encode one complete bare value.
 pub fn to_bytes<T: TlEncode + ?Sized>(value: &T) -> Result<Vec<u8>, Error> {
-    let mut encoder = Encoder::new();
+    let mut encoder = Encoder::with_capacity(64);
     value.encode(&mut encoder)?;
     Ok(encoder.into_bytes())
 }

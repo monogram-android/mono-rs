@@ -2,7 +2,15 @@ use crate::collections::{HashMap, HashMapExt, HashSet, HashSetExt};
 use crate::media::{MediaIndex, MediaRef};
 
 pub fn media_key(chat_id: i64, message_id: i32) -> String {
-    format!("{chat_id}:{message_id}")
+    let mut c_buf = itoa::Buffer::new();
+    let mut m_buf = itoa::Buffer::new();
+    let c = c_buf.format(chat_id);
+    let m = m_buf.format(message_id);
+    let mut out = String::with_capacity(c.len() + 1 + m.len());
+    out.push_str(c);
+    out.push(':');
+    out.push_str(m);
+    out
 }
 
 #[hotpath::measure]

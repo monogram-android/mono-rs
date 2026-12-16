@@ -249,95 +249,99 @@ pub fn entity_json_text(
     }
 }
 
+fn map_entity_to_json(entity: &MessageEntity, draft: bool) -> Option<EntityJson> {
+    match entity {
+        MessageEntity::MessageEntityBold(e) => Some(entity_json("bold", e.offset, e.length, None)),
+        MessageEntity::MessageEntityItalic(e) => {
+            Some(entity_json("italic", e.offset, e.length, None))
+        }
+        MessageEntity::MessageEntityUnderline(e) => {
+            Some(entity_json("underline", e.offset, e.length, None))
+        }
+        MessageEntity::MessageEntityStrike(e) => {
+            Some(entity_json("strike", e.offset, e.length, None))
+        }
+        MessageEntity::MessageEntityCode(e) => Some(entity_json("code", e.offset, e.length, None)),
+        MessageEntity::MessageEntityPre(e) => Some(entity_json(
+            "pre",
+            e.offset,
+            e.length,
+            Some(e.language.clone()).filter(|s| !s.is_empty()),
+        )),
+        MessageEntity::MessageEntitySpoiler(e) => {
+            Some(entity_json("spoiler", e.offset, e.length, None))
+        }
+        MessageEntity::MessageEntityBlockquote(e) => Some(entity_json(
+            "blockquote",
+            e.offset,
+            e.length,
+            (draft && e.collapsed.is_some()).then(|| "collapsed".to_string()),
+        )),
+        MessageEntity::MessageEntityUrl(e) => Some(entity_json("url", e.offset, e.length, None)),
+        MessageEntity::MessageEntityTextUrl(e) => Some(entity_json(
+            "text_url",
+            e.offset,
+            e.length,
+            Some(e.url.clone()),
+        )),
+        MessageEntity::MessageEntityMention(e) => {
+            Some(entity_json("mention", e.offset, e.length, None))
+        }
+        MessageEntity::MessageEntityMentionName(e) => Some(entity_json(
+            if draft { "mention_name" } else { "mention" },
+            e.offset,
+            e.length,
+            draft.then(|| e.user_id.to_string()),
+        )),
+        MessageEntity::MessageEntityHashtag(e) => {
+            Some(entity_json("hashtag", e.offset, e.length, None))
+        }
+        MessageEntity::MessageEntityBotCommand(e) => {
+            Some(entity_json("bot_command", e.offset, e.length, None))
+        }
+        MessageEntity::MessageEntityEmail(e) => {
+            Some(entity_json("email", e.offset, e.length, None))
+        }
+        MessageEntity::MessageEntityPhone(e) => {
+            Some(entity_json("phone", e.offset, e.length, None))
+        }
+        MessageEntity::MessageEntityCashtag(e) => {
+            Some(entity_json("cashtag", e.offset, e.length, None))
+        }
+        MessageEntity::MessageEntityBankCard(e) => {
+            Some(entity_json("bank_card", e.offset, e.length, None))
+        }
+        MessageEntity::MessageEntityCustomEmoji(e) => Some(entity_json(
+            "custom_emoji",
+            e.offset,
+            e.length,
+            Some(e.document_id.to_string()),
+        )),
+        MessageEntity::MessageEntityFormattedDate(e) => {
+            Some(entity_json("date", e.offset, e.length, None))
+        }
+        // AI proofread diffs: `<https://core.telegram.org/api/ai>`.
+        MessageEntity::MessageEntityDiffInsert(e) => {
+            Some(entity_json("diff_insert", e.offset, e.length, None))
+        }
+        MessageEntity::MessageEntityDiffReplace(e) => Some(entity_json_text(
+            "diff_replace",
+            e.offset,
+            e.length,
+            None,
+            Some(e.old_text.clone()),
+        )),
+        MessageEntity::MessageEntityDiffDelete(e) => {
+            Some(entity_json("diff_delete", e.offset, e.length, None))
+        }
+        _ => None,
+    }
+}
+
 pub fn entities_to_json(entities: Option<&Vector<Box<MessageEntity>>>) -> Option<String> {
     let items = entities?;
     let mapped: Vec<EntityJson> = vector_boxed_items(items)
-        .filter_map(|entity| match entity {
-            MessageEntity::MessageEntityBold(e) => {
-                Some(entity_json("bold", e.offset, e.length, None))
-            }
-            MessageEntity::MessageEntityItalic(e) => {
-                Some(entity_json("italic", e.offset, e.length, None))
-            }
-            MessageEntity::MessageEntityUnderline(e) => {
-                Some(entity_json("underline", e.offset, e.length, None))
-            }
-            MessageEntity::MessageEntityStrike(e) => {
-                Some(entity_json("strike", e.offset, e.length, None))
-            }
-            MessageEntity::MessageEntityCode(e) => {
-                Some(entity_json("code", e.offset, e.length, None))
-            }
-            MessageEntity::MessageEntityPre(e) => Some(entity_json(
-                "pre",
-                e.offset,
-                e.length,
-                Some(e.language.clone()).filter(|s| !s.is_empty()),
-            )),
-            MessageEntity::MessageEntitySpoiler(e) => {
-                Some(entity_json("spoiler", e.offset, e.length, None))
-            }
-            MessageEntity::MessageEntityBlockquote(e) => {
-                Some(entity_json("blockquote", e.offset, e.length, None))
-            }
-            MessageEntity::MessageEntityUrl(e) => {
-                Some(entity_json("url", e.offset, e.length, None))
-            }
-            MessageEntity::MessageEntityTextUrl(e) => Some(entity_json(
-                "text_url",
-                e.offset,
-                e.length,
-                Some(e.url.clone()),
-            )),
-            MessageEntity::MessageEntityMention(e) => {
-                Some(entity_json("mention", e.offset, e.length, None))
-            }
-            MessageEntity::MessageEntityMentionName(e) => {
-                Some(entity_json("mention", e.offset, e.length, None))
-            }
-            MessageEntity::MessageEntityHashtag(e) => {
-                Some(entity_json("hashtag", e.offset, e.length, None))
-            }
-            MessageEntity::MessageEntityBotCommand(e) => {
-                Some(entity_json("bot_command", e.offset, e.length, None))
-            }
-            MessageEntity::MessageEntityEmail(e) => {
-                Some(entity_json("email", e.offset, e.length, None))
-            }
-            MessageEntity::MessageEntityPhone(e) => {
-                Some(entity_json("phone", e.offset, e.length, None))
-            }
-            MessageEntity::MessageEntityCashtag(e) => {
-                Some(entity_json("cashtag", e.offset, e.length, None))
-            }
-            MessageEntity::MessageEntityBankCard(e) => {
-                Some(entity_json("bank_card", e.offset, e.length, None))
-            }
-            MessageEntity::MessageEntityCustomEmoji(e) => Some(entity_json(
-                "custom_emoji",
-                e.offset,
-                e.length,
-                Some(e.document_id.to_string()),
-            )),
-            MessageEntity::MessageEntityFormattedDate(e) => {
-                Some(entity_json("date", e.offset, e.length, None))
-            }
-            // AI proofread diffs: `<https://core.telegram.org/api/ai>`.
-            MessageEntity::MessageEntityDiffInsert(e) => {
-                Some(entity_json("diff_insert", e.offset, e.length, None))
-            }
-            MessageEntity::MessageEntityDiffReplace(e) => Some(entity_json_text(
-                "diff_replace",
-                e.offset,
-                e.length,
-                None,
-                Some(e.old_text.clone()),
-            )),
-            MessageEntity::MessageEntityDiffDelete(e) => {
-                Some(entity_json("diff_delete", e.offset, e.length, None))
-            }
-            _ => None,
-        })
+        .filter_map(|entity| map_entity_to_json(entity, false))
         .collect();
     if mapped.is_empty() {
         None
@@ -347,23 +351,13 @@ pub fn entities_to_json(entities: Option<&Vector<Box<MessageEntity>>>) -> Option
 }
 
 pub fn draft_entities_json(entities: Option<&Vector<Box<MessageEntity>>>) -> Option<String> {
-    let entities = entities?;
-    let raw = entities_to_json(Some(entities))?;
-    let mut mapped: Vec<serde_json::Value> = serde_json::from_str(&raw).ok()?;
-    if mapped.len() != crate::peers::vector_items(entities).len() {
+    let items = entities?;
+    let total = crate::peers::vector_items(items).len();
+    let mapped: Vec<EntityJson> = vector_boxed_items(items)
+        .filter_map(|entity| map_entity_to_json(entity, true))
+        .collect();
+    if mapped.is_empty() || mapped.len() != total {
         return None;
-    }
-    for (entity, json) in vector_boxed_items(entities).zip(&mut mapped) {
-        match entity {
-            MessageEntity::MessageEntityMentionName(mention) => {
-                json["kind"] = "mention_name".into();
-                json["url"] = mention.user_id.to_string().into();
-            }
-            MessageEntity::MessageEntityBlockquote(quote) if quote.collapsed.is_some() => {
-                json["url"] = "collapsed".into();
-            }
-            _ => {}
-        }
     }
     serde_json::to_string(&mapped).ok()
 }

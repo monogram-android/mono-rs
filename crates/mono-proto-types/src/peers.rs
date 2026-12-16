@@ -58,6 +58,32 @@ pub fn channel_id_from_chat_id(chat_id: i64) -> Option<i64> {
     }
 }
 
+/// Return true when applying this peer would update `peers`.
+pub fn peer_needs_upsert(
+    peers: &crate::collections::HashMap<i64, CachedPeer>,
+    chat_id: i64,
+    kind: PeerKind,
+    raw_id: i64,
+    access_hash: i64,
+    min: bool,
+) -> bool {
+    if kind != PeerKind::Chat && (min || access_hash == 0) {
+        let Some(existing) = peers.get(&chat_id) else {
+            return false;
+        };
+        if (existing.access_hash != 0 && !existing.min_hash) || min {
+            return false;
+        }
+    }
+    peers.get(&chat_id)
+        != Some(&CachedPeer {
+            kind,
+            id: raw_id,
+            access_hash,
+            min_hash: min,
+        })
+}
+
 /// Apply a peer from TL. Never replace a full hash with a `*Min` hash.
 /// https://core.telegram.org/api/min
 pub fn upsert_cached_peer(
@@ -80,15 +106,16 @@ pub fn upsert_cached_peer(
             return;
         }
     }
-    peers.insert(
-        chat_id,
-        CachedPeer {
-            kind,
-            id: raw_id,
-            access_hash,
-            min_hash: min,
-        },
-    );
+    let next = CachedPeer {
+        kind,
+        id: raw_id,
+        access_hash,
+        min_hash: min,
+    };
+    if peers.get(&chat_id) == Some(&next) {
+        return;
+    }
+    peers.insert(chat_id, next);
 }
 
 /// User/channel `InputPeer` needs a full access hash. Basic chats do not.

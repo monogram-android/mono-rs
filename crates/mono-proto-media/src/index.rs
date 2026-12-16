@@ -76,36 +76,37 @@ pub fn duration_secs(duration: f64) -> i32 {
 }
 
 pub fn document_kind(doc: &mono_proto::latest::api::DocumentConstructor) -> String {
-    let attrs: Vec<&DocumentAttribute> = vector_boxed_items(&doc.attributes).collect();
-    let is_voice = attrs.iter().any(
-        |a| matches!(a, DocumentAttribute::DocumentAttributeAudio(audio) if audio.voice.is_some()),
-    );
-    if is_voice {
-        return "voice".into();
+    let mut is_round = false;
+    let mut is_audio = false;
+    let mut is_sticker = false;
+    let mut is_animated =
+        doc.mime_type.contains("tgsticker") || doc.mime_type.contains("tgs");
+    let mut is_video = false;
+    for attr in vector_boxed_items(&doc.attributes) {
+        match attr {
+            DocumentAttribute::DocumentAttributeAudio(audio) => {
+                if audio.voice.is_some() {
+                    return "voice".into();
+                }
+                is_audio = true;
+            }
+            DocumentAttribute::DocumentAttributeVideo(v) => {
+                if v.round_message.is_some() {
+                    is_round = true;
+                }
+                is_video = true;
+            }
+            DocumentAttribute::DocumentAttributeSticker(_) => is_sticker = true,
+            DocumentAttribute::DocumentAttributeAnimated(_) => is_animated = true,
+            _ => {}
+        }
     }
-    let is_round = attrs.iter().any(
-        |a| matches!(a, DocumentAttribute::DocumentAttributeVideo(v) if v.round_message.is_some()),
-    );
     if is_round {
         return "video_note".into();
     }
-    let is_audio = attrs
-        .iter()
-        .any(|a| matches!(a, DocumentAttribute::DocumentAttributeAudio(_)));
     if is_audio {
         return "audio".into();
     }
-    let is_sticker = attrs
-        .iter()
-        .any(|a| matches!(a, DocumentAttribute::DocumentAttributeSticker(_)));
-    let is_animated = attrs
-        .iter()
-        .any(|a| matches!(a, DocumentAttribute::DocumentAttributeAnimated(_)))
-        || doc.mime_type.contains("tgsticker")
-        || doc.mime_type.contains("tgs");
-    let is_video = attrs
-        .iter()
-        .any(|a| matches!(a, DocumentAttribute::DocumentAttributeVideo(_)));
     classify_document(&doc.mime_type, is_sticker, is_animated, is_video).into()
 }
 
@@ -474,11 +475,22 @@ pub fn session_media_kept(message_id: i32, media: &MediaRef) -> bool {
 
 /// Keep instant-view `source_url` without storing large inline preview bytes.
 pub fn persisted_media_entry(message_id: i32, media: &MediaRef) -> Option<MediaRef> {
+    persisted_media_entry_cow(message_id, media).map(std::borrow::Cow::into_owned)
+}
+
+pub fn persisted_media_entry_cow(
+    message_id: i32,
+    media: &MediaRef,
+) -> Option<std::borrow::Cow<'_, MediaRef>> {
     if !session_media_kept(message_id, media) {
         return None;
     }
-    let mut copy = media.clone();
-    if message_id == INSTANT_VIEW_MEDIA_MSG {
+    if message_id == INSTANT_VIEW_MEDIA_MSG
+        && (large_inline(&media.location)
+            || media.thumb_location.as_ref().is_some_and(large_inline)
+            || media.display_location.as_ref().is_some_and(large_inline))
+    {
+        let mut copy = media.clone();
         strip_large_inline(&mut copy.location);
         if let Some(location) = copy.thumb_location.as_mut() {
             strip_large_inline(location);
@@ -486,8 +498,13 @@ pub fn persisted_media_entry(message_id: i32, media: &MediaRef) -> Option<MediaR
         if let Some(location) = copy.display_location.as_mut() {
             strip_large_inline(location);
         }
+        return Some(std::borrow::Cow::Owned(copy));
     }
-    Some(copy)
+    Some(std::borrow::Cow::Borrowed(media))
+}
+
+fn large_inline(location: &MediaLocation) -> bool {
+    matches!(location, MediaLocation::Inline { bytes, .. } if bytes.len() > PERSISTED_INLINE_BYTE_CAP)
 }
 
 fn strip_large_inline(location: &mut MediaLocation) {

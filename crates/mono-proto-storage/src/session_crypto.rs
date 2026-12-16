@@ -1,9 +1,6 @@
 //! Authenticated session storage; Android supplies a Keystore-wrapped data key.
-use aes_gcm::{
-    Aes256Gcm, KeyInit, Nonce,
-    aead::{Aead, Payload},
-};
 use parking_lot::Mutex;
+use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Weak},
@@ -19,7 +16,8 @@ pub const LEGACY_MAGIC: &[u8] = b"MONORE_SESSION\x01";
 const BRANDED_MAGIC: &[u8] = b"MONOGRAM_SESSION\x01";
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 12;
-const GCM_TAG_LEN: usize = 16;
+pub const GCM_TAG_LEN: usize = 16;
+pub const ENCRYPTED_HEADER_LEN: usize = MAGIC.len() + SALT_LEN + NONCE_LEN;
 pub type SessionKey = Zeroizing<[u8; 32]>;
 static KEYS: LazyLock<Mutex<HashMap<PathBuf, Weak<SessionKey>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -66,46 +64,91 @@ pub fn header(bytes: &[u8]) -> Option<usize> {
 }
 
 pub fn encrypt(bytes: &[u8], key: &SessionKey) -> Result<Vec<u8>, Error> {
-    let mut salt = [0u8; SALT_LEN];
-    mono_proto_crypto::fill_random(&mut salt).map_err(|_| error())?;
-    let mut aad = Vec::with_capacity(MAGIC.len() + SALT_LEN);
-    aad.extend_from_slice(MAGIC);
-    aad.extend_from_slice(&salt);
-    encrypt_with(bytes, key, &aad)
+    let mut result = Vec::with_capacity(ENCRYPTED_HEADER_LEN + bytes.len() + GCM_TAG_LEN);
+    result.resize(ENCRYPTED_HEADER_LEN, 0);
+    result.extend_from_slice(bytes);
+    encrypt_prefixed_in_place(&mut result, key)?;
+    Ok(result)
+}
+
+/// Seal plaintext stored after `ENCRYPTED_HEADER_LEN` leading bytes in `buf`
+/// directly in place and append the 16-byte AES-256-GCM tag.
+pub fn encrypt_prefixed_in_place(buf: &mut Vec<u8>, key: &SessionKey) -> Result<(), Error> {
+    if buf.len() < ENCRYPTED_HEADER_LEN {
+        return Err(error());
+    }
+    let unbound = UnboundKey::new(&AES_256_GCM, key.as_ref()).map_err(|_| error())?;
+    let cipher = LessSafeKey::new(unbound);
+    let mut header_bytes = [0_u8; ENCRYPTED_HEADER_LEN];
+    header_bytes[..MAGIC.len()].copy_from_slice(MAGIC);
+    mono_proto_crypto::fill_random(&mut header_bytes[MAGIC.len()..]).map_err(|_| error())?;
+    buf[..ENCRYPTED_HEADER_LEN].copy_from_slice(&header_bytes);
+    let aad_len = MAGIC.len() + SALT_LEN;
+    let nonce_bytes: [u8; NONCE_LEN] = header_bytes[aad_len..]
+        .try_into()
+        .map_err(|_| error())?;
+    let tag = cipher
+        .seal_in_place_separate_tag(
+            Nonce::assume_unique_for_key(nonce_bytes),
+            Aad::from(&header_bytes[..aad_len]),
+            &mut buf[ENCRYPTED_HEADER_LEN..],
+        )
+        .map_err(|_| error())?;
+    buf.extend_from_slice(tag.as_ref());
+    Ok(())
 }
 
 #[cfg(any(test, feature = "test-support"))]
 pub fn encrypt_legacy(bytes: &[u8], key: &SessionKey) -> Result<Vec<u8>, Error> {
-    encrypt_with(bytes, key, LEGACY_MAGIC)
-}
-
-fn encrypt_with(bytes: &[u8], key: &SessionKey, aad: &[u8]) -> Result<Vec<u8>, Error> {
-    let cipher = Aes256Gcm::new_from_slice(key.as_ref()).map_err(|_| error())?;
-    let mut nonce = [0u8; NONCE_LEN];
-    mono_proto_crypto::fill_random(&mut nonce).map_err(|_| error())?;
-    let nonce = Nonce::try_from(nonce.as_slice()).map_err(|_| error())?;
-    let ciphertext = cipher
-        .encrypt(&nonce, Payload { msg: bytes, aad })
+    let unbound = UnboundKey::new(&AES_256_GCM, key.as_ref()).map_err(|_| error())?;
+    let cipher = LessSafeKey::new(unbound);
+    let mut nonce_bytes = [0_u8; NONCE_LEN];
+    mono_proto_crypto::fill_random(&mut nonce_bytes).map_err(|_| error())?;
+    let mut result = Vec::with_capacity(LEGACY_MAGIC.len() + NONCE_LEN + bytes.len() + GCM_TAG_LEN);
+    result.extend_from_slice(LEGACY_MAGIC);
+    result.extend_from_slice(&nonce_bytes);
+    result.extend_from_slice(bytes);
+    let pt_start = LEGACY_MAGIC.len() + NONCE_LEN;
+    let tag = cipher
+        .seal_in_place_separate_tag(
+            Nonce::assume_unique_for_key(nonce_bytes),
+            Aad::from(LEGACY_MAGIC),
+            &mut result[pt_start..],
+        )
         .map_err(|_| error())?;
-    let mut result = Vec::with_capacity(aad.len() + nonce.len() + ciphertext.len());
-    result.extend_from_slice(aad);
-    result.extend_from_slice(&nonce);
-    result.extend_from_slice(&ciphertext);
+    result.extend_from_slice(tag.as_ref());
     Ok(result)
 }
 
-pub fn decrypt(bytes: &[u8], key: &SessionKey) -> Result<Zeroizing<Vec<u8>>, Error> {
-    let aad_len = header(bytes).ok_or_else(error)?;
-    let cipher = Aes256Gcm::new_from_slice(key.as_ref()).map_err(|_| error())?;
-    let nonce = Nonce::try_from(&bytes[aad_len..aad_len + NONCE_LEN]).map_err(|_| error())?;
-    cipher
-        .decrypt(
-            &nonce,
-            Payload {
-                msg: &bytes[aad_len + NONCE_LEN..],
-                aad: &bytes[..aad_len],
-            },
+/// Authenticate and decrypt an encrypted session buffer in place, returning the
+/// `(start, len)` slice bounds of the plaintext inside `buf`.
+pub fn decrypt_in_place(buf: &mut [u8], key: &SessionKey) -> Result<(usize, usize), Error> {
+    let aad_len = header(buf).ok_or_else(error)?;
+    let unbound = UnboundKey::new(&AES_256_GCM, key.as_ref()).map_err(|_| error())?;
+    let cipher = LessSafeKey::new(unbound);
+    let mut aad = [0_u8; 32];
+    if aad_len > aad.len() {
+        return Err(error());
+    }
+    aad[..aad_len].copy_from_slice(&buf[..aad_len]);
+    let nonce_bytes: [u8; NONCE_LEN] = buf[aad_len..aad_len + NONCE_LEN]
+        .try_into()
+        .map_err(|_| error())?;
+    let ct_start = aad_len + NONCE_LEN;
+    let plaintext = cipher
+        .open_in_place(
+            Nonce::assume_unique_for_key(nonce_bytes),
+            Aad::from(&aad[..aad_len]),
+            &mut buf[ct_start..],
         )
-        .map(Zeroizing::new)
-        .map_err(|_| error())
+        .map_err(|_| error())?;
+    Ok((ct_start, plaintext.len()))
+}
+
+pub fn decrypt(bytes: &[u8], key: &SessionKey) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let mut buf = Zeroizing::new(bytes.to_vec());
+    let (start, len) = decrypt_in_place(&mut buf, key)?;
+    buf.copy_within(start..start + len, 0);
+    buf.truncate(len);
+    Ok(buf)
 }

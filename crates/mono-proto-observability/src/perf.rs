@@ -38,7 +38,7 @@ static GAUGES: Mutex<Vec<(&'static str, i64)>> = Mutex::new(Vec::new());
 
 pub fn set_enabled(enabled: bool) {
     let _ops = OPS.lock();
-    let _ = RECORDING.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
+    let _ = RECORDING.try_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
         ((state & 1 != 0) != enabled).then(|| state.wrapping_add(1))
     });
 }
@@ -60,7 +60,7 @@ pub fn span(op: &'static str) -> Span {
         };
     }
     Span {
-        op: Some(op.to_owned()),
+        op: Some(std::borrow::Cow::Borrowed(op)),
         start: Some(Instant::now()),
     }
 }
@@ -73,7 +73,7 @@ pub fn span_dyn(op: impl FnOnce() -> String) -> Span {
         };
     }
     Span {
-        op: Some(op()),
+        op: Some(std::borrow::Cow::Owned(op())),
         start: Some(Instant::now()),
     }
 }
@@ -225,7 +225,7 @@ pub fn snapshot_json(reset: bool) -> String {
 mod tests;
 
 pub struct Span {
-    op: Option<String>,
+    op: Option<std::borrow::Cow<'static, str>>,
     start: Option<Instant>,
 }
 

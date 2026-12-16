@@ -15,13 +15,13 @@ cipher = "0.5"
 crc32fast = "1.4"
 ctr = "0.10"
 getrandom = "0.4"
-flate2 = "1"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 hotpath = "0.32"
 num-bigint = "0.5"
 num-integer = "0.1"
 num-traits = "0.2"
 proptest = "1.6"
-rsa = { version = "0.9", features = ["sha1", "sha2"] }
+rsa = { version = "0.9", default-features = false, features = ["std", "pem"] }
 serde = { version = "1", features = ["derive"] }
 sha1 = "0.11"
 sha2 = "0.11"

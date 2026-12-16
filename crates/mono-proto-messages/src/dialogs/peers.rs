@@ -16,10 +16,13 @@ pub fn display_name(user: &User) -> crate::CompactString {
         User::User(u) => {
             let first = u.first_name.as_deref().unwrap_or("");
             let last = u.last_name.as_deref().unwrap_or("");
-            let full = format!("{first} {last}");
-            let full = full.trim();
-            if !full.is_empty() {
-                crate::CompactString::from(full)
+            let mut full = crate::CompactString::default();
+            full.push_str(first);
+            full.push(' ');
+            full.push_str(last);
+            let trimmed = full.trim();
+            if !trimmed.is_empty() {
+                crate::CompactString::from(trimmed)
             } else {
                 u.username
                     .as_deref()
@@ -38,23 +41,29 @@ pub fn cache_from_users_chats(
     users: impl Iterator<Item = User>,
     chats: impl Iterator<Item = TlChat>,
 ) {
+    let mut hash_repairs = crate::SmallVec::<[i64; 16]>::new();
     for user in users {
         if let User::User(u) = user {
             let chat_id = chat_id_for_user(u.id);
-            peers::upsert_cached_peer(
-                peers,
-                chat_id,
-                PeerKind::User,
-                u.id,
-                u.access_hash.unwrap_or(0),
-                u.min.is_some(),
-            );
+            let hash = u.access_hash.unwrap_or(0);
+            let is_min = u.min.is_some();
+            peers::upsert_cached_peer(peers, chat_id, PeerKind::User, u.id, hash, is_min);
+            if !is_min
+                && hash != 0
+                && media_index
+                    .get(&(chat_id, 0))
+                    .is_some_and(media::peer_photo_needs_hash)
+            {
+                hash_repairs.push(chat_id);
+            }
             if u.min.is_none()
                 && u.photo
                     .as_deref()
                     .is_none_or(|photo| matches!(photo, UserProfilePhoto::UserProfilePhotoEmpty(_)))
             {
-                media_index.remove(&(chat_id, 0));
+                if media_index.contains_key(&(chat_id, 0)) {
+                    media_index.remove(&(chat_id, 0));
+                }
             }
             if let Some(photo) = u.photo.as_ref()
                 && let UserProfilePhoto::UserProfilePhoto(p) = photo.as_ref()
@@ -80,7 +89,9 @@ pub fn cache_from_users_chats(
             TlChat::Chat(c) => {
                 let chat_id = chat_id_for_chat(c.id);
                 peers::upsert_cached_peer(peers, chat_id, PeerKind::Chat, c.id, 0, false);
-                if matches!(c.photo.as_ref(), ChatPhoto::ChatPhotoEmpty(_)) {
+                if matches!(c.photo.as_ref(), ChatPhoto::ChatPhotoEmpty(_))
+                    && media_index.contains_key(&(chat_id, 0))
+                {
                     media_index.remove(&(chat_id, 0));
                 }
                 if let ChatPhoto::ChatPhoto(p) = &*c.photo {
@@ -99,15 +110,21 @@ pub fn cache_from_users_chats(
             }
             TlChat::Channel(c) => {
                 let chat_id = chat_id_for_channel(c.id);
-                peers::upsert_cached_peer(
-                    peers,
-                    chat_id,
-                    PeerKind::Channel,
-                    c.id,
-                    c.access_hash.unwrap_or(0),
-                    c.min.is_some(),
-                );
-                if c.min.is_none() && matches!(c.photo.as_ref(), ChatPhoto::ChatPhotoEmpty(_)) {
+                let hash = c.access_hash.unwrap_or(0);
+                let is_min = c.min.is_some();
+                peers::upsert_cached_peer(peers, chat_id, PeerKind::Channel, c.id, hash, is_min);
+                if !is_min
+                    && hash != 0
+                    && media_index
+                        .get(&(chat_id, 0))
+                        .is_some_and(media::peer_photo_needs_hash)
+                {
+                    hash_repairs.push(chat_id);
+                }
+                if c.min.is_none()
+                    && matches!(c.photo.as_ref(), ChatPhoto::ChatPhotoEmpty(_))
+                    && media_index.contains_key(&(chat_id, 0))
+                {
                     media_index.remove(&(chat_id, 0));
                 }
                 if let ChatPhoto::ChatPhoto(p) = &*c.photo
@@ -130,7 +147,9 @@ pub fn cache_from_users_chats(
             _ => {}
         }
     }
-    media::fill_zero_peer_photo_hashes(media_index, peers);
+    for chat_id in hash_repairs {
+        media::fill_zero_peer_photo_hash(media_index, peers, chat_id, 0);
+    }
 }
 
 pub fn index_dialog_avatar(

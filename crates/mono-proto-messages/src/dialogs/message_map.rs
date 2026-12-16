@@ -84,6 +84,10 @@ pub fn message_to_dto_named(
                 _ => indexed.kind.clone(),
             };
             let reply = mapped_reply_meta(m.reply_to.as_deref(), chat_id);
+            let sender_id = m.from_id.as_ref().map(|p| peer_chat_id(p));
+            let (fwd_from_id, fwd_date) = fwd_origin(m.fwd_from.as_deref());
+            let (replies_count, discussion_peer_id) =
+                crate::message_reactions::replies_meta(m.replies.as_deref());
             Some(MessageDto {
                 safe_to_retain: None,
                 photo_candidate: None,
@@ -94,7 +98,7 @@ pub fn message_to_dto_named(
                 chat_id,
                 id: m.id,
                 is_rich: Some(m.rich_message.is_some()),
-                sender_id: m.from_id.as_ref().map(|p| peer_chat_id(p)),
+                sender_id,
                 text,
                 date: i64::from(m.date),
                 edit_date: if m.edit_hide.is_some() {
@@ -125,17 +129,13 @@ pub fn message_to_dto_named(
                 reply_to_msg_id: reply.local_id,
                 reply_to_top_id: reply.top_id,
                 fwd_from: fwd_from_label(m.fwd_from.as_deref(), titles),
-                fwd_from_id: fwd_origin(m.fwd_from.as_deref()).0,
-                fwd_date: fwd_origin(m.fwd_from.as_deref()).1,
+                fwd_from_id,
+                fwd_date,
                 via_bot: via_bot_label(m.via_bot_id, usernames, titles),
-                sender_name: m
-                    .from_id
-                    .as_ref()
-                    .and_then(|peer| titles.get(&peer_chat_id(peer)).map(|name| name.to_string())),
-                sender_emoji_status_document_id: m
-                    .from_id
-                    .as_ref()
-                    .and_then(|peer| emoji_status.get(&peer_chat_id(peer)).copied()),
+                sender_name: sender_id
+                    .and_then(|id| titles.get(&id).map(|name| name.to_string())),
+                sender_emoji_status_document_id: sender_id
+                    .and_then(|id| emoji_status.get(&id).copied()),
                 grouped_id: m.grouped_id,
                 file_name: indexed.file_name,
                 file_size: indexed.file_size,
@@ -143,20 +143,11 @@ pub fn message_to_dto_named(
                 reactions_json: crate::message_reactions::reactions_to_json(
                     m.reactions.as_ref().map(|r| r.as_ref()),
                 ),
-                replies_count: crate::message_reactions::replies_meta(
-                    m.replies.as_ref().map(|r| r.as_ref()),
-                )
-                .0,
-                discussion_peer_id: crate::message_reactions::replies_meta(
-                    m.replies.as_ref().map(|r| r.as_ref()),
-                )
-                .1,
+                replies_count,
+                discussion_peer_id,
                 reply_markup_json: crate::reply_markup::to_json(m.reply_markup.as_deref()),
                 forum_topic: reply.forum_topic,
-                sender_photo_cache_key: sender_photo_cache_key(
-                    media_index,
-                    m.from_id.as_ref().map(|peer| peer_chat_id(peer)),
-                ),
+                sender_photo_cache_key: sender_photo_cache_key(media_index, sender_id),
 
                 summary_from_language: m.summary_from_language.clone(),
                 from_rank: m.from_rank.clone().filter(|s| !s.is_empty()),

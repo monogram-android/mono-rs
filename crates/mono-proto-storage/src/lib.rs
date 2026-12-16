@@ -1,3 +1,4 @@
+pub mod binary;
 pub mod client_session;
 pub mod session_crypto;
 pub mod session_store;

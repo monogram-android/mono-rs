@@ -8,10 +8,9 @@ use std::sync::{Arc, LazyLock};
 
 use parking_lot::Mutex;
 
-use crate::session_store::FileSessionStore;
+use mono_proto_media::media::persisted_media_entry_cow;
 use mono_proto_media::perf;
-use mono_proto_media::persistence::media_and_order_from_index;
-use mono_proto_storage::client_session::ClientSession;
+use mono_proto_storage::binary::{BorrowedClientSession, MediaKeyRef};
 use mono_proto_storage::session_store::{
     FileSessionStore as StorageSessionStore, SessionSaveOrigin,
 };
@@ -99,34 +98,45 @@ pub fn persist(state: &mut ClientState) -> Result<(), MtprotoError> {
         return Ok(());
     }
     mono_proto_media::media::bound_media_index(&mut state.media);
-    let (media, media_order) = media_and_order_from_index(&state.media);
-    let session = ClientSession {
-        snapshot: durable_snapshot(state),
+    let snapshot = durable_snapshot(state);
+    let journal = journal_to_save((*state.journal).clone(), live_journal(&state.session_path));
+    let empty_flood = Default::default();
+    let channel_flood_until = if state.user_id.is_some() && state.user_id == state.flood_wait_owner
+    {
+        &state.channel_flood_until
+    } else {
+        &empty_flood
+    };
+    let mut media = Vec::with_capacity(state.media.len());
+    for (&(chat_id, msg_id), entry) in &*state.media {
+        if let Some(cow) = persisted_media_entry_cow(msg_id, entry) {
+            media.push((MediaKeyRef::Pair(chat_id, msg_id), cow));
+        }
+    }
+    let borrowed = BorrowedClientSession {
+        snapshot: &snapshot,
         user_id: state.user_id,
-        peers: (*state.peers).clone(),
-        updates: state.updates.clone(),
+        peers: &state.peers,
+        updates: state.updates.as_ref(),
         media,
-        media_order,
-        channel_pts: (*state.channel_pts).clone(),
-        channel_recovery: (*state.channel_recovery).clone(),
-        channel_flood_until: if state.user_id.is_some() && state.user_id == state.flood_wait_owner {
-            state.channel_flood_until.clone()
-        } else {
-            Default::default()
-        },
-        seen_messages: (*state.seen_messages).clone(),
-        logout_tokens: state.logout_tokens.clone(),
-        new_session: state.new_session.clone(),
+        channel_pts: &state.channel_pts,
+        channel_recovery: &state.channel_recovery,
+        channel_flood_until,
+        seen_messages: &state.seen_messages,
         session_dead: state.session_dead,
+        logout_tokens: &state.logout_tokens,
+        new_session: state.new_session.as_ref(),
         test_dc: state.test_dc,
-        dc_auth_keys: (*state.dc_auth_keys).clone(),
-        journal: journal_to_save((*state.journal).clone(), live_journal(&state.session_path)),
+        dc_auth_keys: &state.dc_auth_keys,
+        journal: &journal,
     };
     let clock = persist_generation(&state.session_path);
     let _write = PERSIST_WRITE.lock();
-    FileSessionStore::new(&state.session_path)
-        .save(&session)
-        .map_err(|e| MtprotoError::Message(e.to_string()))?;
+    mono_proto_runtime::tcp::while_client_open(|| {
+        StorageSessionStore::new(&state.session_path).save_borrowed_with_origin(&borrowed, None)
+    })
+    .map_err(|_| MtprotoError::Message("client closed".into()))?
+    .map_err(|e| MtprotoError::Message(e.to_string()))?;
     bump_persist_clock(&clock);
     Ok(())
 }
@@ -272,28 +282,28 @@ fn persist_updates_data_inner(
     };
     let _ = &mut snapshot;
     mono_proto_media::media::bound_media_index(media_cow.make_mut());
-    let (media, media_order) = media_and_order_from_index(&media_cow);
-    let journal_cloned = {
-        let _clone = persist_metric!(origin, "journal_clone", perf::span);
-        (*journal).clone()
-    };
-    let session = ClientSession {
-        snapshot,
+    let mut media = Vec::with_capacity(media_cow.len());
+    for (&(chat_id, msg_id), entry) in &*media_cow {
+        if let Some(cow) = persisted_media_entry_cow(msg_id, entry) {
+            media.push((MediaKeyRef::Pair(chat_id, msg_id), cow));
+        }
+    }
+    let borrowed = BorrowedClientSession {
+        snapshot: &snapshot,
         user_id,
-        peers: peers.into_owned(),
-        updates,
+        peers: &peers,
+        updates: updates.as_ref(),
         media,
-        media_order,
-        channel_pts: channel_pts.into_owned(),
-        channel_recovery: channel_recovery.into_owned(),
-        channel_flood_until,
-        seen_messages: seen_messages.into_owned(),
-        logout_tokens,
-        new_session,
+        channel_pts: &channel_pts,
+        channel_recovery: &channel_recovery,
+        channel_flood_until: &channel_flood_until,
+        seen_messages: &seen_messages,
         session_dead,
+        logout_tokens: &logout_tokens,
+        new_session: new_session.as_ref(),
         test_dc,
-        dc_auth_keys: dc_auth_keys.into_owned(),
-        journal: journal_cloned,
+        dc_auth_keys: &dc_auth_keys,
+        journal: &journal,
     };
     let clock = persist_generation(&path);
     let write_wait = persist_metric!(origin, "write_wait", perf::span);
@@ -319,7 +329,7 @@ fn persist_updates_data_inner(
     }
     #[cfg(any(test, feature = "test-support"))]
     if FORCE_STALE_SAVES
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
             left.checked_sub(1)
         })
         .is_ok()
@@ -331,7 +341,7 @@ fn persist_updates_data_inner(
     let saved = client.connections.while_persisting(|| {
         drop(connection_wait.take());
         let _save = persist_metric!(origin, "save", perf::span);
-        store.save_open_with_origin(&session, origin)
+        store.save_borrowed_with_origin(&borrowed, origin)
     });
     drop(connection_wait);
     saved
@@ -349,7 +359,7 @@ fn persist_updates_data_inner(
         && let Some(trace) = d.global_gap_trace(gap_scope)
     {
         // A concurrent ack may be newer than the snapshot that reached disk.
-        trace.saved(epoch, &session.journal, saved_at);
+        trace.saved(epoch, &journal, saved_at);
     }
     Ok(true)
 }

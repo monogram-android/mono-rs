@@ -42,6 +42,57 @@ fn is_probable_prime(value: &BigUint) -> bool {
     true
 }
 
+#[inline]
+fn mul_mod_u64(a: u64, b: u64, m: u64) -> u64 {
+    ((u128::from(a) * u128::from(b)) % u128::from(m)) as u64
+}
+
+fn pow_mod_u64(mut base: u64, mut exp: u64, m: u64) -> u64 {
+    let mut acc = 1_u64;
+    base %= m;
+    while exp > 0 {
+        if exp & 1 != 0 {
+            acc = mul_mod_u64(acc, base, m);
+        }
+        base = mul_mod_u64(base, base, m);
+        exp >>= 1;
+    }
+    acc
+}
+
+fn is_prime_u64(n: u64) -> bool {
+    if n < 2 {
+        return false;
+    }
+    for prime in [2_u64, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37] {
+        if n == prime {
+            return true;
+        }
+        if n.is_multiple_of(prime) {
+            return false;
+        }
+    }
+    let s = (n - 1).trailing_zeros();
+    let d = (n - 1) >> s;
+    'witness: for base in [2_u64, 325, 9375, 28178, 450_775, 9_780_504, 1_795_265_022] {
+        if base.is_multiple_of(n) {
+            continue;
+        }
+        let mut x = pow_mod_u64(base, d, n);
+        if x == 1 || x == n - 1 {
+            continue;
+        }
+        for _ in 1..s {
+            x = mul_mod_u64(x, x, n);
+            if x == n - 1 {
+                continue 'witness;
+            }
+        }
+        return false;
+    }
+    true
+}
+
 fn gcd_u64(mut left: u64, mut right: u64) -> u64 {
     while right != 0 {
         (left, right) = (right, left % right);
@@ -49,6 +100,7 @@ fn gcd_u64(mut left: u64, mut right: u64) -> u64 {
     left
 }
 
+#[inline]
 fn rho_step(value: u64, constant: u64, modulus: u64) -> u64 {
     u64::try_from(
         (u128::from(value) * u128::from(value) + u128::from(constant)) % u128::from(modulus),
@@ -59,7 +111,7 @@ fn rho_step(value: u64, constant: u64, modulus: u64) -> u64 {
 /// Factor Telegram's authorization `pq` proof-of-work value into `p < q`.
 ///
 /// Telegram constrains `pq` to a positive signed 64-bit semiprime. The bounded
-/// deterministic Pollard-rho search avoids attacker-controlled unbounded work.
+/// deterministic Brent-rho search with batched GCD avoids attacker-controlled unbounded work.
 pub fn factor_pq(pq: u64) -> Result<(u64, u64), Error> {
     if pq < 6 || pq > i64::MAX as u64 {
         return Err(Error::InvalidPq(
@@ -69,37 +121,63 @@ pub fn factor_pq(pq: u64) -> Result<(u64, u64), Error> {
     for divisor in [2_u64, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37] {
         if pq.is_multiple_of(divisor) {
             let other = pq / divisor;
-            if other == divisor || !is_probable_prime(&BigUint::from(other)) {
+            if other == divisor || !is_prime_u64(other) {
                 return Err(Error::InvalidPq("factors are not distinct primes"));
             }
             return Ok((divisor.min(other), divisor.max(other)));
         }
     }
-    if is_probable_prime(&BigUint::from(pq)) {
+    if is_prime_u64(pq) {
         return Err(Error::InvalidPq("value is prime"));
     }
     for constant in 1_u64..=64 {
-        let mut slow = 2_u64;
-        let mut fast = 2_u64;
-        for _ in 0..2_000_000 {
-            slow = rho_step(slow, constant, pq);
-            fast = rho_step(rho_step(fast, constant, pq), constant, pq);
-            let divisor = gcd_u64(slow.abs_diff(fast), pq);
-            if divisor == 1 {
-                continue;
+        let mut y = 2_u64;
+        let mut r = 1_usize;
+        let mut q = 1_u64;
+        let mut divisor = 1_u64;
+        let mut x = 2_u64;
+        let mut ys = 2_u64;
+        let mut steps = 0_usize;
+        while divisor == 1 && steps < 2_000_000 {
+            x = y;
+            for _ in 0..r {
+                y = rho_step(y, constant, pq);
+                steps += 1;
             }
-            if divisor == pq {
-                break;
+            let mut k = 0_usize;
+            while k < r && divisor == 1 && steps < 2_000_000 {
+                ys = y;
+                let batch = (r - k).min(128);
+                for _ in 0..batch {
+                    y = rho_step(y, constant, pq);
+                    steps += 1;
+                    q = mul_mod_u64(q, x.abs_diff(y), pq);
+                }
+                divisor = gcd_u64(q, pq);
+                k += batch;
             }
-            let other = pq / divisor;
-            if divisor == other
-                || !is_probable_prime(&BigUint::from(divisor))
-                || !is_probable_prime(&BigUint::from(other))
-            {
-                return Err(Error::InvalidPq("factors are not distinct primes"));
-            }
-            return Ok((divisor.min(other), divisor.max(other)));
+            r <<= 1;
         }
+        if divisor == 1 {
+            continue;
+        }
+        if divisor == pq {
+            loop {
+                ys = rho_step(ys, constant, pq);
+                divisor = gcd_u64(x.abs_diff(ys), pq);
+                if divisor > 1 {
+                    break;
+                }
+            }
+        }
+        if divisor == pq {
+            continue;
+        }
+        let other = pq / divisor;
+        if divisor == other || !is_prime_u64(divisor) || !is_prime_u64(other) {
+            return Err(Error::InvalidPq("factors are not distinct primes"));
+        }
+        return Ok((divisor.min(other), divisor.max(other)));
     }
     Err(Error::InvalidPq("bounded factorization search failed"))
 }

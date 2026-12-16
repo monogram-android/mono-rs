@@ -1,6 +1,12 @@
+use crate::binary::{
+    BINARY_MAGIC, BorrowedClientSession, IndexedMediaVec, MediaKeyRef, decode_session,
+    encode_borrowed_into,
+};
 use crate::client_session::ClientSession;
 use crate::collections::{HashMap, HashMapExt, HashSet, HashSetExt};
+use crate::media_types::MediaRef;
 use mono_proto_session::{Error as SessionError, Snapshot};
+use std::borrow::Cow;
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::PathBuf;
@@ -28,6 +34,45 @@ macro_rules! attributed_span {
     };
 }
 
+fn is_canonical_int(s: &str) -> bool {
+    if s == "0" {
+        return true;
+    }
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    matches!(digits.as_bytes().first(), Some(b'1'..=b'9'))
+}
+
+fn parse_media_key_ref(key: &str) -> MediaKeyRef<'_> {
+    if let Some((c_str, m_str)) = key.split_once(':')
+        && is_canonical_int(c_str)
+        && is_canonical_int(m_str)
+        && let (Ok(chat_id), Ok(msg_id)) = (c_str.parse::<i64>(), m_str.parse::<i32>())
+    {
+        return MediaKeyRef::Pair(chat_id, msg_id);
+    }
+    MediaKeyRef::Str(key)
+}
+
+fn collect_client_media<'a>(
+    session: &'a ClientSession,
+) -> Vec<(MediaKeyRef<'a>, Cow<'a, MediaRef>)> {
+    let mut out = Vec::with_capacity(session.media.len());
+    let mut seen = HashSet::with_capacity(session.media.len());
+    for key in &session.media_order {
+        if let Some(media) = session.media.get(key)
+            && seen.insert(key.as_str())
+        {
+            out.push((parse_media_key_ref(key), Cow::Borrowed(media)));
+        }
+    }
+    for (key, media) in &session.media {
+        if seen.insert(key.as_str()) {
+            out.push((parse_media_key_ref(key), Cow::Borrowed(media)));
+        }
+    }
+    out
+}
+
 impl FileSessionStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into() }
@@ -41,34 +86,59 @@ impl FileSessionStore {
         &self,
         save: impl Fn(&ClientSession) -> Result<(), SessionError>,
     ) -> Result<Option<ClientSession>, SessionError> {
-        let bytes = match fs::read(&self.path) {
-            Ok(bytes) => bytes,
+        Ok(self
+            .load_internal(false, save)?
+            .map(|(session, _)| session))
+    }
+
+    pub fn load_indexed_with_migration(
+        &self,
+        save: impl Fn(&ClientSession) -> Result<(), SessionError>,
+    ) -> Result<Option<(ClientSession, Option<IndexedMediaVec>)>, SessionError> {
+        self.load_internal(true, save)
+    }
+
+    fn load_internal(
+        &self,
+        preserve_indexed: bool,
+        save: impl Fn(&ClientSession) -> Result<(), SessionError>,
+    ) -> Result<Option<(ClientSession, Option<IndexedMediaVec>)>, SessionError> {
+        let mut raw = match fs::read(&self.path) {
+            Ok(bytes) => zeroize::Zeroizing::new(bytes),
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(SessionError::Persistence(error.to_string())),
         };
-        if bytes.is_empty() {
+        if raw.is_empty() {
             return Err(SessionError::Persistence("empty session file".into()));
         }
         let key = crate::session_crypto::key_for(&self.path);
-        let encrypted = crate::session_crypto::is_encrypted(&bytes);
-        let bytes = if encrypted {
-            crate::session_crypto::decrypt(
-                &bytes,
-                key.as_deref()
-                    .ok_or_else(|| SessionError::Persistence("session key unavailable".into()))?,
-            )?
+        let encrypted = crate::session_crypto::is_encrypted(&raw);
+        let slice = if encrypted {
+            let key_ref = key
+                .as_deref()
+                .ok_or_else(|| SessionError::Persistence("session key unavailable".into()))?;
+            let (start, len) = crate::session_crypto::decrypt_in_place(&mut raw, key_ref)?;
+            &raw[start..start + len]
         } else {
-            zeroize::Zeroizing::new(bytes)
+            &raw[..]
         };
-        if let Ok(session) = serde_json::from_slice::<ClientSession>(&bytes) {
+        if slice.starts_with(BINARY_MAGIC) {
+            let (session, indexed) = decode_session(slice, preserve_indexed)?;
             session.snapshot.validate()?;
             if !encrypted && key.is_some() {
                 save(&session)?;
             }
-            return Ok(Some(session));
+            return Ok(Some((session, indexed)));
+        }
+        if let Ok(session) = serde_json::from_slice::<ClientSession>(slice) {
+            session.snapshot.validate()?;
+            if !encrypted && key.is_some() {
+                save(&session)?;
+            }
+            return Ok(Some((session, None)));
         }
         let snapshot: Snapshot =
-            serde_json::from_slice(&bytes).map_err(|e| SessionError::Persistence(e.to_string()))?;
+            serde_json::from_slice(slice).map_err(|e| SessionError::Persistence(e.to_string()))?;
         snapshot.validate()?;
         let session = ClientSession {
             snapshot,
@@ -91,7 +161,7 @@ impl FileSessionStore {
         if !encrypted && key.is_some() {
             save(&session)?;
         }
-        Ok(Some(session))
+        Ok(Some((session, None)))
     }
 
     pub fn save(&self, session: &ClientSession) -> Result<(), SessionError> {
@@ -107,26 +177,60 @@ impl FileSessionStore {
         session: &ClientSession,
         origin: Option<SessionSaveOrigin>,
     ) -> Result<(), SessionError> {
+        let borrowed = BorrowedClientSession {
+            snapshot: &session.snapshot,
+            user_id: session.user_id,
+            peers: &session.peers,
+            updates: session.updates.as_ref(),
+            media: collect_client_media(session),
+            channel_pts: &session.channel_pts,
+            channel_recovery: &session.channel_recovery,
+            channel_flood_until: &session.channel_flood_until,
+            seen_messages: &session.seen_messages,
+            session_dead: session.session_dead,
+            logout_tokens: &session.logout_tokens,
+            new_session: session.new_session.as_ref(),
+            test_dc: session.test_dc,
+            dc_auth_keys: &session.dc_auth_keys,
+            journal: &session.journal,
+        };
+        self.save_borrowed_with_origin(&borrowed, origin)
+    }
+
+    pub fn save_borrowed_with_origin(
+        &self,
+        session: &BorrowedClientSession<'_>,
+        origin: Option<SessionSaveOrigin>,
+    ) -> Result<(), SessionError> {
         session.snapshot.validate()?;
         if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(|e| SessionError::Persistence(e.to_string()))?;
         }
-        let plaintext = {
+        let key = crate::session_crypto::key_for(&self.path);
+        let estimated_cap = 1024
+            + session.peers.len() * 25
+            + session.media.len() * 96
+            + session.channel_pts.len() * 12
+            + session.seen_messages.len() * 12
+            + if key.is_some() {
+                crate::session_crypto::ENCRYPTED_HEADER_LEN + crate::session_crypto::GCM_TAG_LEN
+            } else {
+                0
+            };
+        let mut buf = zeroize::Zeroizing::new(Vec::with_capacity(estimated_cap));
+        {
             let _span = crate::perf::span("session_save.encode");
             let _attributed = attributed_span!(origin, "encode");
-            zeroize::Zeroizing::new(
-                serde_json::to_vec(session)
-                    .map_err(|_| SessionError::Persistence("session encoding failed".into()))?,
-            )
-        };
-        let bytes = match crate::session_crypto::key_for(&self.path) {
-            Some(key) => {
-                let _span = crate::perf::span("session_save.encrypt");
-                let _attributed = attributed_span!(origin, "encrypt");
-                zeroize::Zeroizing::new(crate::session_crypto::encrypt(&plaintext, &key)?)
+            if key.is_some() {
+                buf.resize(crate::session_crypto::ENCRYPTED_HEADER_LEN, 0);
             }
-            None => plaintext,
-        };
+            encode_borrowed_into(session, &mut buf)?;
+        }
+        if let Some(key) = key {
+            let _span = crate::perf::span("session_save.encrypt");
+            let _attributed = attributed_span!(origin, "encrypt");
+            crate::session_crypto::encrypt_prefixed_in_place(&mut buf, &key)?;
+        }
         // Each writer owns its temporary file. Never truncate another writer's
         // snapshot, and flush its contents before the atomic replacement.
         let mut nonce = [0_u8; 16];
@@ -148,7 +252,7 @@ impl FileSessionStore {
             {
                 let _span = crate::perf::span("session_save.write");
                 let _attributed = attributed_span!(origin, "write");
-                file.write_all(&bytes)?;
+                file.write_all(&buf)?;
             }
             {
                 let _span = crate::perf::span("session_save.fsync");
@@ -173,7 +277,7 @@ impl FileSessionStore {
         if result.is_err() {
             let _ = fs::remove_file(&tmp);
         } else {
-            crate::perf::gauge("session_save.bytes", bytes.len() as i64);
+            crate::perf::gauge("session_save.bytes", buf.len() as i64);
         }
         result.map_err(|e| SessionError::Persistence(e.to_string()))
     }

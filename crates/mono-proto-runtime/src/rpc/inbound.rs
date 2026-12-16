@@ -28,7 +28,7 @@ pub const MSG_COPY: u32 = MsgCopyConstructor::ID;
 pub const PONG: u32 = PongConstructor::ID;
 
 pub fn encode_boxed_bytes<T: Boxed>(value: &T) -> Result<Vec<u8>, MtprotoError> {
-    let mut encoder = Encoder::new();
+    let mut encoder = Encoder::with_capacity(64);
     value
         .encode_boxed(&mut encoder)
         .map_err(|e| MtprotoError::Message(e.to_string()))?;
@@ -59,10 +59,20 @@ pub fn ungzip_if_needed_cow(bytes: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, 
     let _ = decoder
         .read_u32()
         .map_err(|e| MtprotoError::Message(e.to_string()))?;
-    let packed: Vec<u8> =
-        TlDecode::decode(&mut decoder).map_err(|e| MtprotoError::Message(e.to_string()))?;
-    let mut gz = GzDecoder::new(packed.as_slice()).take(MAX_UNPACKED_BYTES as u64 + 1);
-    let mut out = Vec::new();
+    let packed = decoder
+        .read_bytes_slice()
+        .map_err(|e| MtprotoError::Message(e.to_string()))?;
+    let packed_len = packed.len();
+    let isize_hint = if packed_len >= 18 {
+        u32::from_le_bytes(packed[packed_len - 4..].try_into().expect("checked tail")) as usize
+    } else {
+        0
+    };
+    let cap = isize_hint
+        .min(MAX_UNPACKED_BYTES)
+        .min(packed_len.saturating_mul(8).max(4096));
+    let mut gz = GzDecoder::new(packed).take(MAX_UNPACKED_BYTES as u64 + 1);
+    let mut out = Vec::with_capacity(cap);
     gz.read_to_end(&mut out)
         .map_err(|e| MtprotoError::Message(format!("gzip: {e}")))?;
     if out.len() > MAX_UNPACKED_BYTES {
@@ -87,7 +97,7 @@ pub fn gzip_if_smaller(body: &[u8]) -> Vec<u8> {
             return body.to_vec();
         }
     }
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    let mut encoder = GzEncoder::new(Vec::with_capacity(body.len() / 2), Compression::fast());
     if encoder.write_all(body).is_err() {
         return body.to_vec();
     }

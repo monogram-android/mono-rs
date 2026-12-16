@@ -247,27 +247,3 @@ pub(crate) fn resolved_endpoints(dc_id: i32) -> Vec<std::borrow::Cow<'static, st
         v4.chain(v6).collect()
     }
 }
-
-pub(crate) fn rotated_resolved_endpoints(
-    dc_id: i32,
-    skip: usize,
-) -> Vec<std::borrow::Cow<'static, str>> {
-    let all = resolved_endpoints(dc_id);
-    let n = all.len();
-    if n == 0 {
-        return Vec::new();
-    }
-    (0..n).map(|i| all[(i + skip) % n].clone()).collect()
-}
-
-pub(crate) fn rotated_resolved_same_ip(
-    dc_id: i32,
-    skip: usize,
-) -> Vec<std::borrow::Cow<'static, str>> {
-    let all = resolved_same_ip_endpoints(dc_id);
-    let n = all.len();
-    if n == 0 {
-        return Vec::new();
-    }
-    (0..n).map(|i| all[(i + skip) % n].clone()).collect()
-}

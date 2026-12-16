@@ -100,7 +100,8 @@ pub fn encode_container(messages: &[ContainerMessage]) -> Result<Vec<u8>, Error>
     if messages.len() > 1024 {
         return Err(Error::MalformedMessage("container count exceeds 1024"));
     }
-    let mut output = Vec::new();
+    let total_len = 8 + messages.iter().map(|m| 16 + m.body.len()).sum::<usize>();
+    let mut output = Vec::with_capacity(total_len);
     output.extend_from_slice(&MSG_CONTAINER_ID.to_le_bytes());
     output.extend_from_slice(
         &u32::try_from(messages.len())
@@ -236,16 +237,23 @@ pub fn unpack_gzip_packed(input: &[u8], max_output_length: usize) -> Result<Vec<
         ..mono_proto_codec::Limits::default()
     };
     let mut decoder = mono_proto_codec::Decoder::new(&input[4..], limits)?;
-    let packed = mono_proto_codec::decode_bytes(&mut decoder)?;
-    decoder.finish()?;
+    let packed = decoder.read_bytes_slice()?;
+    let packed_len = packed.len();
+    let isize_hint = if packed_len >= 18 {
+        u32::from_le_bytes(packed[packed_len - 4..].try_into().expect("checked tail")) as usize
+    } else {
+        0
+    };
+    let cap = isize_hint.min(max_output_length).min(packed_len.saturating_mul(8).max(4096));
 
     let read_limit = u64::try_from(max_output_length)
         .unwrap_or(u64::MAX)
         .saturating_add(1);
-    let mut gzip = flate2::read::GzDecoder::new(packed.as_slice()).take(read_limit);
-    let mut unpacked = Vec::new();
+    let mut gzip = flate2::read::GzDecoder::new(packed).take(read_limit);
+    let mut unpacked = Vec::with_capacity(cap);
     gzip.read_to_end(&mut unpacked)
         .map_err(|error| Error::Compression(error.to_string()))?;
+    decoder.finish()?;
     if unpacked.len() > max_output_length {
         return Err(Error::MalformedMessage(
             "gzip_packed output exceeds configured limit",

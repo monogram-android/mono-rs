@@ -14,6 +14,13 @@ impl Encoder {
         Self::default()
     }
 
+    /// Create an encoder with pre-allocated capacity.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            bytes: Vec::with_capacity(capacity),
+        }
+    }
+
     /// Finish encoding.
     pub fn into_bytes(self) -> Vec<u8> {
         self.bytes
@@ -25,12 +32,14 @@ impl Encoder {
     }
 
     /// Append raw bytes. This is intended for already-validated protocol envelopes.
+    #[inline]
     pub fn write_raw(&mut self, bytes: &[u8]) {
         trace_bytes("codec.write_raw", bytes);
         self.bytes.extend_from_slice(bytes);
     }
 
     /// Append a little-endian 32-bit word.
+    #[inline]
     pub fn write_u32(&mut self, value: u32) {
         self.bytes.extend_from_slice(&value.to_le_bytes());
     }
@@ -38,31 +47,24 @@ impl Encoder {
     /// Append a TL byte string, including canonical length prefix and zero padding.
     pub fn write_bytes(&mut self, value: &[u8]) -> Result<(), Error> {
         trace_bytes("codec.write_bytes", value);
-        let prefix = if value.len() < 254 {
-            self.bytes
-                .push(u8::try_from(value.len()).map_err(|_| Error::LimitExceeded {
-                    kind: "bytes",
-                    actual: value.len(),
-                    limit: 253,
-                })?);
-            1
-        } else {
-            if value.len() > 0x00ff_ffff {
-                return Err(Error::LimitExceeded {
-                    kind: "TL bytes",
-                    actual: value.len(),
-                    limit: 0x00ff_ffff,
-                });
-            }
-            self.bytes.push(254);
-            let len = u32::try_from(value.len())
-                .expect("24-bit length fits u32")
-                .to_le_bytes();
-            self.bytes.extend_from_slice(&len[..3]);
-            4
-        };
-        self.bytes.extend_from_slice(value);
+        if value.len() > 0x00ff_ffff {
+            return Err(Error::LimitExceeded {
+                kind: "TL bytes",
+                actual: value.len(),
+                limit: 0x00ff_ffff,
+            });
+        }
+        let prefix = if value.len() < 254 { 1 } else { 4 };
         let padding = (4 - ((prefix + value.len()) % 4)) % 4;
+        self.bytes.reserve(prefix + value.len() + padding);
+        if prefix == 1 {
+            self.bytes.push(value.len() as u8);
+        } else {
+            self.bytes.push(254);
+            let len = (value.len() as u32).to_le_bytes();
+            self.bytes.extend_from_slice(&len[..3]);
+        }
+        self.bytes.extend_from_slice(value);
         self.bytes.resize(self.bytes.len() + padding, 0);
         Ok(())
     }

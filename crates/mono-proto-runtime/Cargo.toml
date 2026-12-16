@@ -13,7 +13,7 @@ test-support = []
 aes = "0.9"
 bnum = "0.14"
 cipher = "0.5"
-flate2 = "1"
+flate2.workspace = true
 num-bigint = "0.5"
 num-traits = "0.2"
 mio = { version = "1", features = ["os-poll", "net"] }

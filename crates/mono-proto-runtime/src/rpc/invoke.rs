@@ -21,6 +21,12 @@ mod updates_salt_tests;
 #[path = "../../tests/unit/rpc_invalid_time_tests.rs"]
 mod invalid_time_tests;
 
+fn allow_batched_wire(dc_id: i32, endpoint: &str) -> bool {
+    !crate::connection::dc::has_dc_override(dc_id)
+        && !endpoint.starts_with("127.0.0.1:")
+        && !endpoint.starts_with("[::1]:")
+}
+
 fn reject_invalid_time(disposition: ReceivedMessageResult) -> Result<(), MtprotoError> {
     if disposition == ReceivedMessageResult::InvalidTime {
         Err(MtprotoError::Message(
@@ -761,7 +767,7 @@ fn pump_batch<P: mono_proto_engine::RetryPolicy>(
             clock,
         )?);
         transport.last_io = std::time::Instant::now();
-    } else if stale && !crate::connection::dc::has_dc_override(engine.session.dc_id) {
+    } else if stale && allow_batched_wire(engine.session.dc_id, &transport.endpoint) {
         let (ping_id, ping_msg) = make_ping_outbound(engine, clock)?;
         ping_inflight = Some(ping_id);
         prequeued_ping = Some(ping_msg);
@@ -825,7 +831,7 @@ fn pump_batch<P: mono_proto_engine::RetryPolicy>(
             if let Some(ping_msg) = prequeued_ping.take() {
                 batch.push(ping_msg);
             }
-            let pack_container = !crate::connection::dc::has_dc_override(engine.session.dc_id);
+            let pack_container = allow_batched_wire(engine.session.dc_id, &transport.endpoint);
             if !batch.is_empty() || engine.session.pending_acknowledgements.len() >= 16 {
                 if batch.iter().any(|m| pending_ids.contains(&m.message_id)) {
                     *send_started = true;
@@ -1395,7 +1401,7 @@ fn invoke_until_result<P: mono_proto_engine::RetryPolicy>(
             clock,
         )?);
         transport.last_io = std::time::Instant::now();
-    } else if stale && !crate::connection::dc::has_dc_override(engine.session.dc_id) {
+    } else if stale && allow_batched_wire(engine.session.dc_id, &transport.endpoint) {
         let (ping_id, ping_msg) = make_ping_outbound(engine, clock)?;
         ping_inflight = Some(ping_id);
         prequeued_ping = Some(ping_msg);
@@ -1458,7 +1464,7 @@ fn invoke_until_result<P: mono_proto_engine::RetryPolicy>(
             if let Some(ping_msg) = prequeued_ping.take() {
                 batch.push(ping_msg);
             }
-            let pack_container = !crate::connection::dc::has_dc_override(engine.session.dc_id);
+            let pack_container = allow_batched_wire(engine.session.dc_id, &transport.endpoint);
             if !batch.is_empty() || engine.session.pending_acknowledgements.len() >= 16 {
                 if batch.iter().any(|m| m.message_id == handle.message_id()) {
                     // write_all can fail after sending a prefix. The result is then

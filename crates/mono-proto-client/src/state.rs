@@ -99,6 +99,9 @@ pub struct ClientData {
     pub dc_temp_auth: HashMap<i32, DcTempAuth>,
     pub persist_epoch: u64,
     pub persisted_epoch: u64,
+    pub cache_epoch: u64,
+    pub persisted_cache_epoch: u64,
+    pub has_persisted_cache: bool,
     /// In-memory catch-up edge. Not written into the session file.
     pub is_syncing: bool,
     pub lazy_channel_updates: bool,

@@ -24,6 +24,13 @@ impl FileSessionStore {
             .load_indexed_with_migration(|session| self.save(session))
     }
 
+    pub fn load_indexed_split(
+        &self,
+    ) -> Result<Option<mono_proto_storage::session_store::LoadedSession>, SessionError> {
+        self.inner()
+            .load_split_with_migration(true, |session| self.save(session))
+    }
+
     pub fn save(&self, session: &ClientSession) -> Result<(), SessionError> {
         mono_proto_runtime::tcp::while_client_open(|| self.save_open(session))
             .map_err(|_| SessionError::Persistence("client closed".into()))?

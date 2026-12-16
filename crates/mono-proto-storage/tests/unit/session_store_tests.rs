@@ -313,3 +313,209 @@ fn binary_round_trip_media_and_journal_and_rejects_truncation() {
     assert!(crate::binary::decode_session(&plain[..plain.len() - 1], true).is_err());
     assert!(crate::binary::decode_session(&plain[..12], true).is_err());
 }
+
+#[test]
+fn split_hot_and_compressed_cold_cache_round_trip_and_migration() {
+    use crate::media_types::{MediaLocation, MediaRef};
+    use crate::peers::{CachedPeer, PeerKind};
+    use crate::stripped_jpeg::expand_stripped_jpeg;
+
+    let dir = TestDir::new();
+    let store = dir.store();
+    let key = crate::session_crypto::register(&store.path, &[0x3c; 32]).unwrap();
+    let mut session = seed(&store);
+    session.user_id = Some(99);
+    // Derived user + channel + custom-id/zero-access_hash peer variants.
+    session.peers.insert(
+        42,
+        CachedPeer {
+            kind: PeerKind::User,
+            id: 42,
+            access_hash: 0,
+            min_hash: true,
+        },
+    );
+    session.peers.insert(
+        -1_000_000_000_777,
+        CachedPeer {
+            kind: PeerKind::Channel,
+            id: 777,
+            access_hash: 987_654_321,
+            min_hash: false,
+        },
+    );
+    let stripped = expand_stripped_jpeg(&[1, 32, 32, 10, 20, 30, 40]).unwrap();
+    session.media_order.push("42:0".into());
+    session.media.insert(
+        "42:0".into(),
+        MediaRef {
+            file_size: None,
+            kind: "photo".into(),
+            cache_key: "avatar:42".into(),
+            location: MediaLocation::PeerPhoto {
+                peer_kind: PeerKind::User,
+                peer_id: 42,
+                access_hash: 111,
+                photo_id: 222,
+                big: true,
+                dc_id: 2,
+            },
+            thumb_cache_key: Some("avatar:42:thumb".into()),
+            thumb_location: Some(MediaLocation::Inline {
+                bytes: stripped,
+                extension: "jpg".into(),
+            }),
+            display_cache_key: Some("avatar:42:small".into()),
+            display_location: Some(MediaLocation::PeerPhoto {
+                peer_kind: PeerKind::User,
+                peer_id: 42,
+                access_hash: 111,
+                photo_id: 222,
+                big: false,
+                dc_id: 2,
+            }),
+            sticker_set_id: None,
+            sticker_set_access_hash: None,
+            source_url: None,
+            refresh_source: None,
+            webpage_id: None,
+            video_start_ms: None,
+            avatar_video_preview: None,
+        },
+    );
+    session.media_order.push("-1000000000777:5".into());
+    session.media.insert(
+        "-1000000000777:5".into(),
+        MediaRef {
+            file_size: Some(4096),
+            kind: "document".into(),
+            cache_key: "doc:5".into(),
+            location: MediaLocation::Document {
+                id: 50,
+                access_hash: 60,
+                file_reference: vec![5; 64],
+                thumb_size: String::new(),
+                dc_id: 2,
+                mime_type: "video/mp4".into(),
+            },
+            thumb_cache_key: Some("doc:5:thumb".into()),
+            thumb_location: Some(MediaLocation::Document {
+                id: 50,
+                access_hash: 60,
+                file_reference: vec![5; 64],
+                thumb_size: "m".into(),
+                dc_id: 2,
+                mime_type: "video/mp4".into(),
+            }),
+            display_cache_key: Some("doc:5:display".into()),
+            display_location: Some(MediaLocation::Document {
+                id: 50,
+                access_hash: 60,
+                file_reference: vec![5; 64],
+                thumb_size: "x".into(),
+                dc_id: 2,
+                mime_type: "video/mp4".into(),
+            }),
+            sticker_set_id: None,
+            sticker_set_access_hash: None,
+            source_url: None,
+            refresh_source: None,
+            webpage_id: None,
+            video_start_ms: None,
+            avatar_video_preview: None,
+        },
+    );
+
+    // 1. Save legacy MPB1 first and verify migration detection on load.
+    let mut mpb1_plain = Vec::new();
+    let media_refs = vec![
+        (
+            crate::binary::MediaKeyRef::Pair(42, 0),
+            std::borrow::Cow::Borrowed(&session.media["42:0"]),
+        ),
+        (
+            crate::binary::MediaKeyRef::Pair(-1_000_000_000_777, 5),
+            std::borrow::Cow::Borrowed(&session.media["-1000000000777:5"]),
+        ),
+    ];
+    let borrowed_v1 = crate::binary::BorrowedClientSession {
+        snapshot: &session.snapshot,
+        user_id: session.user_id,
+        peers: &session.peers,
+        updates: session.updates.as_ref(),
+        media: media_refs,
+        channel_pts: &session.channel_pts,
+        channel_recovery: &session.channel_recovery,
+        channel_flood_until: &session.channel_flood_until,
+        seen_messages: &session.seen_messages,
+        session_dead: session.session_dead,
+        logout_tokens: &session.logout_tokens,
+        new_session: session.new_session.as_ref(),
+        test_dc: session.test_dc,
+        dc_auth_keys: &session.dc_auth_keys,
+        journal: &session.journal,
+    };
+    crate::binary::encode_borrowed_into(&borrowed_v1, &mut mpb1_plain).unwrap();
+    let mpb1_enc = crate::session_crypto::encrypt(&mpb1_plain, &key).unwrap();
+    fs::write(&store.path, &mpb1_enc).unwrap();
+    let legacy_loaded = store
+        .load_split_with_migration(true, |_| Ok(()))
+        .unwrap()
+        .unwrap();
+    assert!(legacy_loaded.needs_cache_migration);
+    assert_eq!(legacy_loaded.indexed_media.as_ref().unwrap().len(), 2);
+
+    // 2. Save in split MPB2 + MPC1 format and verify both files + round-trip.
+    store.save(&session).unwrap();
+    let cache_file = cache_path(&store.path);
+    assert!(store.path.is_file());
+    assert!(cache_file.is_file());
+    assert!(fs::metadata(&store.path).unwrap().len() < mpb1_enc.len() as u64);
+
+    let split_loaded = store
+        .load_split_with_migration(true, |_| Ok(()))
+        .unwrap()
+        .unwrap();
+    assert!(!split_loaded.needs_cache_migration);
+    assert_eq!(split_loaded.session.peers, session.peers);
+    let indexed = split_loaded.indexed_media.unwrap();
+    assert_eq!(indexed.len(), 2);
+    assert_eq!(indexed[0], ((42, 0), session.media["42:0"].clone()));
+    assert_eq!(
+        indexed[1],
+        ((-1_000_000_000_777, 5), session.media["-1000000000777:5"].clone())
+    );
+
+    // 3. Corrupt cache file: hot session and login identity must still load cleanly.
+    let mut bad_cache = fs::read(&cache_file).unwrap();
+    let last = bad_cache.len() - 1;
+    bad_cache[last] ^= 1;
+    fs::write(&cache_file, &bad_cache).unwrap();
+    let degraded = store.load().unwrap().unwrap();
+    assert_eq!(degraded.user_id, Some(99));
+    assert_eq!(degraded.snapshot.auth_key, session.snapshot.auth_key);
+    assert!(degraded.peers.is_empty());
+    assert!(degraded.media.is_empty());
+
+    // 4. Account generation mismatch in encrypted cache is discarded gracefully.
+    let mut wrong_gen_plain = Vec::new();
+    let cold_wrong_gen = crate::binary::BorrowedColdCache {
+        account_generation: session.journal.account_generation + 1,
+        peers: &session.peers,
+        media: Vec::new(),
+    };
+    crate::binary::encode_cold_cache_into(&cold_wrong_gen, &mut wrong_gen_plain).unwrap();
+    fs::write(
+        &cache_file,
+        crate::session_crypto::encrypt(&wrong_gen_plain, &key).unwrap(),
+    )
+    .unwrap();
+    let degraded = store.load().unwrap().unwrap();
+    assert_eq!(degraded.user_id, Some(99));
+    assert!(degraded.peers.is_empty());
+
+    // 5. Clear deletes both hot and cache files.
+    store.clear().unwrap();
+    assert!(!store.path.exists());
+    assert!(!cache_file.exists());
+}

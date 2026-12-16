@@ -317,3 +317,72 @@ fn round_video_attribute_is_video_note_not_voice() {
         "document"
     );
 }
+
+#[test]
+fn avatars_catalog_and_webpage_owners_are_bounded_fifo() {
+    let mut index = MediaIndex::default();
+    for n in 1..=(AVATAR_MEDIA_CAP + 5) as i64 {
+        index.insert(
+            (n, 0),
+            media_ref_peer_photo(
+                crate::peers::PeerKind::User,
+                n,
+                5,
+                n,
+                2,
+                format!("avatar:{n}"),
+                false,
+                None,
+            ),
+        );
+    }
+    let mut catalog = media_ref_peer_photo(
+        crate::peers::PeerKind::User,
+        1,
+        1,
+        1,
+        2,
+        "doc:1".into(),
+        false,
+        None,
+    );
+    catalog.thumb_cache_key = None;
+    catalog.thumb_location = None;
+    catalog.display_cache_key = None;
+    catalog.display_location = None;
+    catalog.sticker_set_id = Some(1);
+    catalog.sticker_set_access_hash = Some(2);
+    catalog.location = MediaLocation::Document {
+        id: 1,
+        access_hash: 1,
+        file_reference: vec![1],
+        thumb_size: String::new(),
+        dc_id: 2,
+        mime_type: "image/webp".into(),
+    };
+    for n in 1..=(CATALOG_DOCUMENT_CAP + 3) as i64 {
+        let mut entry = catalog.clone();
+        entry.cache_key = format!("doc:{n}");
+        index.insert((n + 1_000_000, 0), entry);
+    }
+    for n in 1..=(WEBPAGE_OWNER_CAP + 4) as i64 {
+        index.insert((n, 1), webpage_owner(n));
+    }
+    assert!(media_index_needs_bounding(&index));
+    bound_media_index(&mut index);
+    assert!(!media_index_needs_bounding(&index));
+
+    assert!(!index.contains_key(&(1, 0)));
+    assert!(!index.contains_key(&(5, 0)));
+    assert!(index.contains_key(&(6, 0)));
+    assert!(!index.contains_key(&(1_000_001, 0)));
+    assert!(!index.contains_key(&(1_000_003, 0)));
+    assert!(index.contains_key(&(1_000_004, 0)));
+    assert!(!index.contains_key(&(1, 1)));
+    assert!(!index.contains_key(&(4, 1)));
+    assert!(index.contains_key(&(5, 1)));
+    assert_eq!(
+        index.len(),
+        AVATAR_MEDIA_CAP + CATALOG_DOCUMENT_CAP + WEBPAGE_OWNER_CAP
+    );
+}

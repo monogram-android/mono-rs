@@ -1292,6 +1292,7 @@ dependencies = [
 name = "mono-proto-storage"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "mono-proto-crypto",
  "mono-proto-observability",
  "mono-proto-session",

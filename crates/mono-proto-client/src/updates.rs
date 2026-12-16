@@ -2000,6 +2000,7 @@ fn drain_updates_with_lazy(
         });
     };
     let persist_needed;
+    let cache_dirty;
     let mut journal_batch = None;
     let mut journal_generation = 0;
     let mut traced_admission = None;
@@ -2119,6 +2120,10 @@ fn drain_updates_with_lazy(
         if persist_needed {
             d.persist_epoch = d.persist_epoch.saturating_add(1);
         }
+        if peers_changed || media_changed {
+            d.cache_epoch = d.cache_epoch.saturating_add(1);
+        }
+        cache_dirty = d.cache_epoch != d.persisted_cache_epoch || !d.has_persisted_cache;
         d.updates = next_cursor;
         if channel_pts_changed {
             d.channel_pts = applied.channel_pts;
@@ -2199,6 +2204,9 @@ fn drain_updates_with_lazy(
                 scope.count("updates.global_gap.admission_save_failed");
             }
         })?;
+    if cache_dirty {
+        schedule_persist(&client, session_id);
+    }
     let (admitted_push_messages, admitted_push_timing) = {
         let mut d = client.data.lock();
         let mut evidence = Vec::new();

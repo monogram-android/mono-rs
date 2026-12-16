@@ -306,7 +306,7 @@ pub fn with_client_mut_binding<T>(
             let persist_needed = {
                 let mut d = client.data.lock();
                 d.user_id = state.user_id;
-                let maps_changed = if captured.before_user_id != state.user_id {
+                let (maps_changed, cache_changed) = if identity_changed {
                     d.peers = std::mem::take(&mut state.peers);
                     d.media = std::mem::take(&mut state.media);
                     d.updates = state.updates.clone();
@@ -320,7 +320,7 @@ pub fn with_client_mut_binding<T>(
                     if captured.before_user_id.is_some() {
                         Arc::make_mut(&mut d.journal).reset_account();
                     }
-                    true
+                    (true, true)
                 } else {
                     let peers_changed = commit_cow_field(
                         &mut d.peers,
@@ -353,12 +353,15 @@ pub fn with_client_mut_binding<T>(
                     );
                     d.updates = prefer_newer_cursor(d.updates.clone(), state.updates.clone());
                     d.updates_started |= state.updates_started;
-                    peers_changed
-                        || media_changed
-                        || channels_changed
-                        || recovery_changed
-                        || seen_changed
-                        || updates_changed
+                    (
+                        peers_changed
+                            || media_changed
+                            || channels_changed
+                            || recovery_changed
+                            || seen_changed
+                            || updates_changed,
+                        peers_changed || media_changed,
+                    )
                 };
                 d.logout_tokens = std::mem::take(&mut state.logout_tokens);
                 d.new_session = state.new_session.clone();
@@ -387,6 +390,9 @@ pub fn with_client_mut_binding<T>(
                 }
                 if drop_dc_auth {
                     d.dc_temp_auth.clear();
+                }
+                if result.is_ok() && cache_changed {
+                    d.cache_epoch = d.cache_epoch.saturating_add(1);
                 }
                 let need = result.is_ok()
                     && (identity_changed
@@ -579,7 +585,7 @@ pub fn with_client_mut_binding<T>(
     {
         let mut d = client.data.lock();
         d.user_id = state.user_id;
-        let maps_changed = if before_user_id != state.user_id {
+        let (maps_changed, cache_changed) = if before_user_id != state.user_id {
             d.peers = state.peers;
             d.media = state.media;
             d.updates = state.updates;
@@ -593,7 +599,7 @@ pub fn with_client_mut_binding<T>(
             if before_user_id.is_some() {
                 Arc::make_mut(&mut d.journal).reset_account();
             }
-            true
+            (true, true)
         } else {
             let peers_changed = commit_cow_field(
                 &mut d.peers,
@@ -622,12 +628,15 @@ pub fn with_client_mut_binding<T>(
             let seen_changed = commit_cow_seen(&mut d.seen_messages, &before_seen, state.seen_messages);
             d.updates = prefer_newer_cursor(d.updates.clone(), state.updates);
             d.updates_started |= state.updates_started;
-            peers_changed
-                || media_changed
-                || channels_changed
-                || recovery_changed
-                || seen_changed
-                || updates_changed
+            (
+                peers_changed
+                    || media_changed
+                    || channels_changed
+                    || recovery_changed
+                    || seen_changed
+                    || updates_changed,
+                peers_changed || media_changed,
+            )
         };
         d.logout_tokens = state.logout_tokens;
         d.new_session = state.new_session;
@@ -659,6 +668,9 @@ pub fn with_client_mut_binding<T>(
         }
         if drop_dc_auth {
             d.dc_temp_auth.clear();
+        }
+        if result.is_ok() && cache_changed {
+            d.cache_epoch = d.cache_epoch.saturating_add(1);
         }
         persist_needed = result.is_ok()
             && (identity_changed
@@ -928,6 +940,9 @@ pub fn with_read_lane<T>(
             if keys_changed {
                 d.dc_auth_keys = state.dc_auth_keys;
             }
+            if peers_changed || media_changed {
+                d.cache_epoch = d.cache_epoch.saturating_add(1);
+            }
             if peers_changed
                 || media_changed
                 || channels_changed
@@ -948,6 +963,8 @@ pub fn with_read_lane<T>(
             }
             // Retry outstanding work even when this particular read was clean.
             d.persist_epoch != d.persisted_epoch
+                || d.cache_epoch != d.persisted_cache_epoch
+                || !d.has_persisted_cache
         } else {
             false
         }

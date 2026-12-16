@@ -332,6 +332,9 @@ pub fn is_resolved_video_avatar(media: &MediaRef) -> bool {
 pub const MESSAGE_MEDIA_CAP: usize = 500;
 pub const ZERO_ID_DOCUMENT_CAP: usize = 200;
 pub const INSTANT_VIEW_CAP: usize = 32;
+pub const AVATAR_MEDIA_CAP: usize = 4_000;
+pub const CATALOG_DOCUMENT_CAP: usize = 6_000;
+pub const WEBPAGE_OWNER_CAP: usize = 2_000;
 pub const PERSISTED_INLINE_BYTE_CAP: usize = 4_096;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -344,6 +347,32 @@ enum PersistClass {
     WebpageOwner,
 }
 
+impl PersistClass {
+    #[inline]
+    const fn slot(self) -> usize {
+        match self {
+            Self::Message => 0,
+            Self::ZeroDocument => 1,
+            Self::Instant => 2,
+            Self::Avatar => 3,
+            Self::CatalogDocument => 4,
+            Self::WebpageOwner => 5,
+        }
+    }
+
+    #[inline]
+    const fn cap(self) -> usize {
+        match self {
+            Self::Message => MESSAGE_MEDIA_CAP,
+            Self::ZeroDocument => ZERO_ID_DOCUMENT_CAP,
+            Self::Instant => INSTANT_VIEW_CAP,
+            Self::Avatar => AVATAR_MEDIA_CAP,
+            Self::CatalogDocument => CATALOG_DOCUMENT_CAP,
+            Self::WebpageOwner => WEBPAGE_OWNER_CAP,
+        }
+    }
+}
+
 fn persist_class(key: &(i64, i32), media: &MediaRef) -> PersistClass {
     if key.1 > 0 && media.kind == "webpage_owner" && media.webpage_id.is_some() {
         return PersistClass::WebpageOwner;
@@ -351,17 +380,24 @@ fn persist_class(key: &(i64, i32), media: &MediaRef) -> PersistClass {
     // `(id, 0)` is also stickers, GIFs, inline files, and custom emoji.
     // Resolved static avatars use Photo/Inline locations too. Their exact
     // existing cache identity distinguishes them without changing stored types.
-    let resolved_static_avatar = key.1 == 0
+    let resolved_static_avatar = if key.1 == 0
         && media.kind == "photo"
         && matches!(
             media.location,
             MediaLocation::Photo { .. } | MediaLocation::Inline { .. }
         )
-        && (media.cache_key == format!("avatar:{}", key.0)
-            || media
-                .cache_key
-                .strip_prefix(&format!("avatar:{}:", key.0))
-                .is_some_and(|photo_id| photo_id.parse::<i64>().is_ok()));
+        && let Some(rest) = media.cache_key.strip_prefix("avatar:")
+    {
+        let mut buf = itoa::Buffer::new();
+        let id_str = buf.format(key.0);
+        rest == id_str
+            || rest
+                .strip_prefix(id_str)
+                .and_then(|s| s.strip_prefix(':'))
+                .is_some_and(|photo_id| photo_id.parse::<i64>().is_ok())
+    } else {
+        false
+    };
     if matches!(media.location, MediaLocation::PeerPhoto { .. })
         || is_resolved_video_avatar(media)
         || resolved_static_avatar
@@ -391,39 +427,48 @@ fn persist_class(key: &(i64, i32), media: &MediaRef) -> PersistClass {
     PersistClass::Message
 }
 
+#[cfg(test)]
 fn class_cap(class: PersistClass) -> Option<usize> {
     match class {
         PersistClass::Avatar | PersistClass::CatalogDocument | PersistClass::WebpageOwner => None,
-        PersistClass::Message => Some(MESSAGE_MEDIA_CAP),
-        PersistClass::ZeroDocument => Some(ZERO_ID_DOCUMENT_CAP),
-        PersistClass::Instant => Some(INSTANT_VIEW_CAP),
+        _ => Some(class.cap()),
     }
 }
 
 fn evict_overflow(index: &mut MediaIndex, class: PersistClass) {
-    let Some(cap) = class_cap(class) else {
+    let cap = class.cap();
+    if index.len() <= cap {
         return;
-    };
-    let count = index
-        .iter()
-        .filter(|(key, media)| persist_class(key, media) == class)
-        .count();
+    }
+    let mut count = 0usize;
+    let mut oldest = None;
+    for (key, media) in index.iter() {
+        if persist_class(key, media) == class {
+            if oldest.is_none() {
+                oldest = Some(*key);
+            }
+            count += 1;
+            if count > cap {
+                break;
+            }
+        }
+    }
     if count <= cap {
         return;
     }
-    let Some(oldest) = index
-        .iter()
-        .find(|(key, media)| persist_class(key, media) == class)
-        .map(|(key, _)| *key)
-    else {
-        return;
-    };
-    evict_media(index, oldest);
+    if let Some(oldest) = oldest {
+        evict_media(index, oldest);
+    }
 }
 
 fn evict_media(index: &mut MediaIndex, key: (i64, i32)) {
-    // Keep the small ownership record so media eviction cannot consume a later webpage update.
-    if let Some(id) = index.get(&key).and_then(|media| media.webpage_id) {
+    // Keep the small ownership record so message media eviction cannot consume a
+    // later webpage update, while evicting an old ownership record itself drops it.
+    if let Some(id) = index
+        .get(&key)
+        .filter(|media| media.kind != "webpage_owner")
+        .and_then(|media| media.webpage_id)
+    {
         index.insert(key, webpage_owner(id));
     } else {
         index.shift_remove(&key);
@@ -446,19 +491,30 @@ pub fn insert_media(index: &mut MediaIndex, key: (i64, i32), media: MediaRef) {
 }
 
 #[hotpath::measure]
+pub fn media_index_needs_bounding(index: &MediaIndex) -> bool {
+    if index.len() <= INSTANT_VIEW_CAP {
+        return false;
+    }
+    let mut counts = [0usize; 6];
+    for (key, media) in index.iter() {
+        let class = persist_class(key, media);
+        let slot = class.slot();
+        counts[slot] += 1;
+        if counts[slot] > class.cap() {
+            return true;
+        }
+    }
+    false
+}
+
+#[hotpath::measure]
 pub fn bound_media_index(index: &mut MediaIndex) {
-    let mut kept = [0usize; 3];
+    let mut kept = [0usize; 6];
     let mut drop_keys = Vec::new();
     for (key, media) in index.iter().rev() {
-        let (slot, cap) = match persist_class(key, media) {
-            PersistClass::Avatar | PersistClass::CatalogDocument | PersistClass::WebpageOwner => {
-                continue;
-            }
-            PersistClass::Message => (0, MESSAGE_MEDIA_CAP),
-            PersistClass::ZeroDocument => (1, ZERO_ID_DOCUMENT_CAP),
-            PersistClass::Instant => (2, INSTANT_VIEW_CAP),
-        };
-        if kept[slot] == cap {
+        let class = persist_class(key, media);
+        let slot = class.slot();
+        if kept[slot] == class.cap() {
             drop_keys.push(*key);
         } else {
             kept[slot] += 1;

@@ -81,6 +81,10 @@ fn native_bench_media_projection_lookup_and_prune() {
         overflow.insert((n, n as i32), entry);
     }
     let reference = |mut m: MediaIndex| {
+        let avatar_overflow = support::COUNT.saturating_sub(crate::media::AVATAR_MEDIA_CAP);
+        for n in 1..=avatar_overflow as i64 {
+            m.shift_remove(&(n, 0));
+        }
         for n in 1..=500 {
             m.shift_remove(&(n, n as i32));
         }

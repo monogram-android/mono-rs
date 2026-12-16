@@ -6,4 +6,4 @@ pub mod update_buffer;
 pub mod update_journal;
 
 pub use mono_proto_observability::perf;
-pub use mono_proto_types::{collections, event_types, media_types, peers, updates_state};
+pub use mono_proto_types::{collections, event_types, media_types, peers, stripped_jpeg, updates_state};

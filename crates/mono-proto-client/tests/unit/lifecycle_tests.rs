@@ -60,6 +60,7 @@ fn encrypted_accounts_keep_peer_hashes_and_cursors_separate_after_restart() {
         data.channel_pts.insert(-1_000_000_000_007, pts);
         data.seen_messages.insert((7, 41));
         data.persist_epoch += 1;
+        data.cache_epoch += 1;
     }
     destroy_client(first);
     assert!(client_exists(second));

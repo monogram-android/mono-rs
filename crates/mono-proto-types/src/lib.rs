@@ -18,6 +18,7 @@ pub mod peers;
 pub mod presence;
 pub mod reply_markup;
 pub mod service_messages;
+pub mod stripped_jpeg;
 pub mod updates_state;
 
 pub use error::MtprotoError;

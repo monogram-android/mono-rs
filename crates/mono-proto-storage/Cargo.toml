@@ -10,6 +10,7 @@ publish = false
 test-support = []
 
 [dependencies]
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 parking_lot = "0.12"
 ring = "0.17"
 serde = { version = "1", features = ["derive"] }

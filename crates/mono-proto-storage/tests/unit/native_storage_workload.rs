@@ -5,10 +5,11 @@ use crate as storage;
 #[path = "native_workload_support.rs"]
 mod support;
 use crate::{
+    binary::BorrowedHotSession,
     client_session::ClientSession,
     event_types::UpdateEventDto,
     session_crypto,
-    session_store::FileSessionStore,
+    session_store::{FileSessionStore, cache_path},
     update_journal::{DurableBatch, MAX_UNACKED_BATCHES, UpdateJournal},
     updates_state::UpdatesStateDto,
 };
@@ -149,11 +150,46 @@ fn native_workload_session_stages() {
                 assert_eq!(restored.media.len(), count);
             },
         );
-        assert_eq!(
-            fs::read_dir(&dir.0).unwrap().count(),
-            1,
-            "no leaked atomic temp files"
+        let hot = BorrowedHotSession {
+            snapshot: &session.snapshot,
+            user_id: session.user_id,
+            updates: session.updates.as_ref(),
+            channel_pts: &session.channel_pts,
+            channel_recovery: &session.channel_recovery,
+            channel_flood_until: &session.channel_flood_until,
+            seen_messages: &session.seen_messages,
+            session_dead: session.session_dead,
+            logout_tokens: &session.logout_tokens,
+            new_session: session.new_session.as_ref(),
+            test_dc: session.test_dc,
+            dc_auth_keys: &session.dc_auth_keys,
+            journal: &session.journal,
+        };
+        let hot_bytes = fs::metadata(&path).unwrap().len() as usize;
+        let cold_bytes = fs::metadata(cache_path(&path)).map(|m| m.len()).unwrap_or(0);
+        println!(
+            "NATIVE_SPLIT_SIZES class={class} count={count} json_bytes={bytes} hot_bytes={hot_bytes} cache_bytes={cold_bytes}"
         );
+        measure(
+            "session_hot_only_save_total",
+            class,
+            count,
+            hot_bytes,
+            || (),
+            |_| store.save_hot_borrowed_with_origin(&hot, None),
+            |result| {
+                result.as_ref().unwrap();
+                let restored = store.load().unwrap().unwrap();
+                assert_eq!(restored.peers.len(), count);
+                assert_eq!(restored.media.len(), count);
+            },
+        );
+        let files: Vec<_> = fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(files.len(), 2, "expected hot + cache files without .tmp");
+        assert!(!files.iter().any(|name| name.ends_with(".tmp")));
     }
 }
 
@@ -379,7 +415,15 @@ fn native_workload_atomic_replace_failure_cleans_temp_without_acknowledging() {
         fs::read(target.join("sentinel")).unwrap(),
         b"synthetic original"
     );
-    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    let names: Vec<_> = fs::read_dir(&dir.0)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !names.iter().any(|name| name.ends_with(".tmp")),
+        "unexpected leftover temp files: {names:?}"
+    );
+    assert!(names.iter().any(|name| name == "occupied-directory"));
     assert_eq!(session.journal.batches.len(), 8);
     assert_eq!(session.journal.batches.front().unwrap().batch_id, 1);
     verify_replay(&session, 8);

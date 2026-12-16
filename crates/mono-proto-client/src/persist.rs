@@ -8,13 +8,21 @@ use std::sync::{Arc, LazyLock};
 
 use parking_lot::Mutex;
 
-use mono_proto_media::media::persisted_media_entry_cow;
+use mono_proto_media::media::{
+    MediaIndex, bound_media_index, media_index_needs_bounding, persisted_media_entry_cow,
+};
 use mono_proto_media::perf;
-use mono_proto_storage::binary::{BorrowedClientSession, MediaKeyRef};
+use mono_proto_runtime::client_session::ChannelRecovery;
+use mono_proto_storage::binary::{BorrowedColdCache, BorrowedHotSession, MediaKeyRef};
 use mono_proto_storage::session_store::{
-    FileSessionStore as StorageSessionStore, SessionSaveOrigin,
+    FileSessionStore as StorageSessionStore, SessionSaveOrigin, cache_path,
 };
 use mono_proto_types::MtprotoError;
+use mono_proto_types::collections::{
+    HashMap as MonoHashMap, HashSet as MonoHashSet, HashSetExt as _,
+};
+use mono_proto_types::peers::{CachedPeer, PeerKind, has_usable_access_hash};
+use std::collections::VecDeque;
 
 use crate::client::Client;
 use crate::registry::CLIENTS;
@@ -92,12 +100,82 @@ fn live_journal(path: &Path) -> Option<mono_proto_storage::update_journal::Updat
     None
 }
 
+pub const MAX_PERSISTED_PEERS: usize = 25_000;
+
+/// Cap persisted peer entries while preserving active account, channels,
+/// recovery chats, and chats referenced by the persisted media index.
+pub fn bound_peers(
+    peers: &mut MonoHashMap<i64, CachedPeer>,
+    user_id: Option<i64>,
+    channel_pts: &MonoHashMap<i64, i32>,
+    channel_recovery: &VecDeque<ChannelRecovery>,
+    channel_flood_until: &MonoHashMap<i64, u64>,
+    media: &MediaIndex,
+) {
+    let mut excess = peers.len().saturating_sub(MAX_PERSISTED_PEERS);
+    if excess == 0 {
+        return;
+    }
+    let recovery_ids: MonoHashSet<i64> = channel_recovery.iter().map(|r| r.chat_id).collect();
+    let media_chat_ids: MonoHashSet<i64> = media.keys().map(|(chat_id, _)| *chat_id).collect();
+    let is_protected = |chat_id: i64| -> bool {
+        Some(chat_id) == user_id
+            || channel_pts.contains_key(&chat_id)
+            || channel_flood_until.contains_key(&chat_id)
+            || recovery_ids.contains(&chat_id)
+            || media_chat_ids.contains(&chat_id)
+    };
+    let mut drop_keys = Vec::with_capacity(excess.min(1024));
+    for (&chat_id, peer) in peers.iter() {
+        if excess == 0 {
+            break;
+        }
+        if !is_protected(chat_id) && !has_usable_access_hash(peer) {
+            drop_keys.push(chat_id);
+            excess -= 1;
+        }
+    }
+    for key in drop_keys.drain(..) {
+        peers.remove(&key);
+    }
+    if excess > 0 {
+        for (&chat_id, peer) in peers.iter() {
+            if excess == 0 {
+                break;
+            }
+            if !is_protected(chat_id) && peer.kind == PeerKind::User {
+                drop_keys.push(chat_id);
+                excess -= 1;
+            }
+        }
+        for key in drop_keys.drain(..) {
+            peers.remove(&key);
+        }
+    }
+    if excess > 0 {
+        for &chat_id in peers.keys() {
+            if excess == 0 {
+                break;
+            }
+            if !is_protected(chat_id) {
+                drop_keys.push(chat_id);
+                excess -= 1;
+            }
+        }
+        for key in drop_keys {
+            peers.remove(&key);
+        }
+    }
+}
+
 pub fn persist(state: &mut ClientState) -> Result<(), MtprotoError> {
     // Extra-lane snapshot_id must never replace the main session on disk.
     if EXTRA_READ_LANE.with(Cell::get) {
         return Ok(());
     }
-    mono_proto_media::media::bound_media_index(&mut state.media);
+    if media_index_needs_bounding(&state.media) {
+        bound_media_index(&mut state.media);
+    }
     let snapshot = durable_snapshot(state);
     let journal = journal_to_save((*state.journal).clone(), live_journal(&state.session_path));
     let empty_flood = Default::default();
@@ -107,18 +185,26 @@ pub fn persist(state: &mut ClientState) -> Result<(), MtprotoError> {
     } else {
         &empty_flood
     };
+    if state.peers.len() > MAX_PERSISTED_PEERS {
+        bound_peers(
+            &mut state.peers,
+            state.user_id,
+            &state.channel_pts,
+            &state.channel_recovery,
+            channel_flood_until,
+            &state.media,
+        );
+    }
     let mut media = Vec::with_capacity(state.media.len());
     for (&(chat_id, msg_id), entry) in &*state.media {
         if let Some(cow) = persisted_media_entry_cow(msg_id, entry) {
             media.push((MediaKeyRef::Pair(chat_id, msg_id), cow));
         }
     }
-    let borrowed = BorrowedClientSession {
+    let hot = BorrowedHotSession {
         snapshot: &snapshot,
         user_id: state.user_id,
-        peers: &state.peers,
         updates: state.updates.as_ref(),
-        media,
         channel_pts: &state.channel_pts,
         channel_recovery: &state.channel_recovery,
         channel_flood_until,
@@ -130,14 +216,25 @@ pub fn persist(state: &mut ClientState) -> Result<(), MtprotoError> {
         dc_auth_keys: &state.dc_auth_keys,
         journal: &journal,
     };
+    let cold = BorrowedColdCache {
+        account_generation: journal.account_generation,
+        peers: &state.peers,
+        media,
+    };
     let clock = persist_generation(&state.session_path);
+    let cache_clock = persist_generation(&cache_path(&state.session_path));
     let _write = PERSIST_WRITE.lock();
     mono_proto_runtime::tcp::while_client_open(|| {
-        StorageSessionStore::new(&state.session_path).save_borrowed_with_origin(&borrowed, None)
+        StorageSessionStore::new(&state.session_path).save_split_borrowed_with_origin(
+            &hot,
+            Some(&cold),
+            None,
+        )
     })
     .map_err(|_| MtprotoError::Message("client closed".into()))?
     .map_err(|e| MtprotoError::Message(e.to_string()))?;
     bump_persist_clock(&clock);
+    bump_persist_clock(&cache_clock);
     Ok(())
 }
 
@@ -194,7 +291,7 @@ fn persist_updates_data_inner(
         user_id,
         peers,
         updates,
-        mut media_cow,
+        media_cow,
         channel_pts,
         channel_recovery,
         channel_flood_until,
@@ -206,7 +303,11 @@ fn persist_updates_data_inner(
         dc_auth_keys,
         journal,
         epoch,
+        cache_epoch,
+        save_hot,
+        save_cache,
         generation,
+        cache_generation,
         gap_scope,
     ) = {
         let _main_wait = persist_metric!(origin, "main_wait", perf::span);
@@ -231,6 +332,15 @@ fn persist_updates_data_inner(
         let _snapshot = persist_metric!(origin, "snapshot", perf::span);
         if d.home_session_id != session_id {
             return Err(expired_session_lease());
+        }
+        let save_cache = !d.has_persisted_cache
+            || (d.cache_epoch != d.persisted_cache_epoch
+                && matches!(origin, None | Some(SessionSaveOrigin::Worker)));
+        let save_hot = !d.has_persisted_cache
+            || d.persist_epoch != d.persisted_epoch
+            || !matches!(origin, Some(SessionSaveOrigin::Worker));
+        if !save_hot && !save_cache {
+            return Ok(true);
         }
         let home_ok = d.home_auth_key.is_some()
             && d.home_snapshot.auth_key == d.home_auth_key
@@ -257,14 +367,16 @@ fn persist_updates_data_inner(
         snapshot.time_offset_micros = d.home_time_offset;
         let path = d.session_path.clone();
         let epoch = d.persist_epoch;
+        let cache_epoch = d.cache_epoch;
         let generation = persist_generation(&path).load(Ordering::Acquire);
+        let cache_generation = persist_generation(&cache_path(&path)).load(Ordering::Acquire);
         (
             path,
             snapshot,
             d.user_id,
-            d.peers.share(),
+            save_cache.then(|| d.peers.share()),
             d.updates.clone(),
-            d.media.share(),
+            save_cache.then(|| d.media.share()),
             d.channel_pts.share(),
             d.channel_recovery.share(),
             d.channel_flood_until.clone(),
@@ -276,24 +388,56 @@ fn persist_updates_data_inner(
             d.dc_auth_keys.share(),
             Arc::clone(&d.journal),
             epoch,
+            cache_epoch,
+            save_hot,
+            save_cache,
             generation,
+            cache_generation,
             d.global_gap_scope(),
         )
     };
     let _ = &mut snapshot;
-    mono_proto_media::media::bound_media_index(media_cow.make_mut());
-    let mut media = Vec::with_capacity(media_cow.len());
-    for (&(chat_id, msg_id), entry) in &*media_cow {
-        if let Some(cow) = persisted_media_entry_cow(msg_id, entry) {
-            media.push((MediaKeyRef::Pair(chat_id, msg_id), cow));
+    let prepared_cache = if save_cache {
+        let mut peers = peers.expect("peers captured when save_cache");
+        let mut media_cow = media_cow.expect("media captured when save_cache");
+        if media_index_needs_bounding(&media_cow) {
+            bound_media_index(media_cow.make_mut());
         }
-    }
-    let borrowed = BorrowedClientSession {
+        if peers.len() > MAX_PERSISTED_PEERS {
+            bound_peers(
+                peers.make_mut(),
+                user_id,
+                &channel_pts,
+                &channel_recovery,
+                &channel_flood_until,
+                &media_cow,
+            );
+        }
+        Some((peers, media_cow))
+    } else {
+        None
+    };
+    let media_entries = prepared_cache.as_ref().map(|(_, media_cow)| {
+        let mut media = Vec::with_capacity(media_cow.len());
+        for (&(chat_id, msg_id), entry) in &**media_cow {
+            if let Some(cow) = persisted_media_entry_cow(msg_id, entry) {
+                media.push((MediaKeyRef::Pair(chat_id, msg_id), cow));
+            }
+        }
+        media
+    });
+    let cold = prepared_cache
+        .as_ref()
+        .zip(media_entries)
+        .map(|((peers, _), media)| BorrowedColdCache {
+            account_generation: journal.account_generation,
+            peers,
+            media,
+        });
+    let hot = BorrowedHotSession {
         snapshot: &snapshot,
         user_id,
-        peers: &peers,
         updates: updates.as_ref(),
-        media,
         channel_pts: &channel_pts,
         channel_recovery: &channel_recovery,
         channel_flood_until: &channel_flood_until,
@@ -306,6 +450,7 @@ fn persist_updates_data_inner(
         journal: &journal,
     };
     let clock = persist_generation(&path);
+    let cache_clock = persist_generation(&cache_path(&path));
     let write_wait = persist_metric!(origin, "write_wait", perf::span);
     let _write = PERSIST_WRITE.lock();
     drop(write_wait);
@@ -318,12 +463,21 @@ fn persist_updates_data_inner(
         }
         // A newer snapshot was committed while we copied. The persist loop
         // writes that one; do not replace it with this older capture.
-        if captured_session_is_stale(
-            generation,
-            clock.load(Ordering::Acquire),
-            epoch,
-            d.persist_epoch,
-        ) {
+        if (save_hot
+            && captured_session_is_stale(
+                generation,
+                clock.load(Ordering::Acquire),
+                epoch,
+                d.persist_epoch,
+            ))
+            || (save_cache
+                && captured_session_is_stale(
+                    cache_generation,
+                    cache_clock.load(Ordering::Acquire),
+                    cache_epoch,
+                    d.cache_epoch,
+                ))
+        {
             return Ok(false);
         }
     }
@@ -341,19 +495,37 @@ fn persist_updates_data_inner(
     let saved = client.connections.while_persisting(|| {
         drop(connection_wait.take());
         let _save = persist_metric!(origin, "save", perf::span);
-        store.save_borrowed_with_origin(&borrowed, origin)
+        match (save_hot, cold.as_ref()) {
+            (true, Some(cold)) => store.save_split_borrowed_with_origin(&hot, Some(cold), origin),
+            (true, None) => store.save_hot_borrowed_with_origin(&hot, origin),
+            (false, Some(cold)) => store.save_cold_cache_borrowed(cold),
+            (false, None) => Ok(()),
+        }
     });
     drop(connection_wait);
     saved
         .map_err(|e| MtprotoError::Message(e.to_string()))?
         .map_err(|e| MtprotoError::Message(e.to_string()))?;
     let saved_at = gap_scope.map(|_| std::time::Instant::now());
-    bump_persist_clock(&clock);
+    if save_hot {
+        bump_persist_clock(&clock);
+    }
+    if save_cache {
+        bump_persist_clock(&cache_clock);
+    }
     let data_wait = persist_metric!(origin, "finish_data_wait", perf::span);
     let mut d = client.data.lock();
     drop(data_wait);
-    if d.home_session_id == session_id && d.persisted_epoch < epoch {
-        d.persisted_epoch = epoch;
+    if d.home_session_id == session_id {
+        if save_hot && d.persisted_epoch < epoch {
+            d.persisted_epoch = epoch;
+        }
+        if save_cache {
+            if d.persisted_cache_epoch < cache_epoch {
+                d.persisted_cache_epoch = cache_epoch;
+            }
+            d.has_persisted_cache = true;
+        }
     }
     if let Some(saved_at) = saved_at
         && let Some(trace) = d.global_gap_trace(gap_scope)
@@ -493,6 +665,8 @@ pub fn schedule_persist(client: &Arc<Client>, session_id: i64) {
                 let skip = {
                     let d = client.data.lock();
                     d.persist_epoch == d.persisted_epoch
+                        && d.cache_epoch == d.persisted_cache_epoch
+                        && d.has_persisted_cache
                 };
                 if !skip {
                     let span = mono_proto_media::perf::span("persist_session");

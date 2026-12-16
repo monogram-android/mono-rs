@@ -1,15 +1,28 @@
-//! Compact binary persistence encoding for `ClientSession`.
+//! Compact binary persistence encoding for `ClientSession` (`MPB1`),
+//! split hot session (`MPB2`), and compressed cold peer/media cache (`MPC1`).
 use crate::client_session::{ChannelRecovery, ClientSession, DcAuthKey, NewSessionMetadata};
 use crate::collections::{HashMap, HashMapExt, HashSet, HashSetExt};
 use crate::media_types::{AvatarVideoPreview, MediaLocation, MediaRef, MediaRefreshSource};
-use crate::peers::{CachedPeer, PeerKind};
+use crate::peers::{
+    CachedPeer, PeerKind, chat_id_for_channel, chat_id_for_chat, chat_id_for_user,
+};
+use crate::stripped_jpeg::{compact_stripped_jpeg, expand_stripped_jpeg_parts};
 use crate::update_journal::UpdateJournal;
 use crate::updates_state::UpdatesStateDto;
+use flate2::Compression;
+use flate2::read::DeflateDecoder;
+use flate2::write::DeflateEncoder;
 use mono_proto_session::{Error as SessionError, ReconnectState, Snapshot};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::{Read, Write};
 
 pub const BINARY_MAGIC: &[u8] = b"\x00MPB\x01";
+pub const HOT_BINARY_MAGIC: &[u8] = b"\x00MPB\x02";
+pub const CACHE_BINARY_MAGIC: &[u8] = b"\x00MPC\x01";
+
+const CACHE_FLAG_DEFLATE: u8 = 1 << 0;
+const MAX_CACHE_UNCOMPRESSED_BYTES: usize = 128 * 1024 * 1024;
 
 pub enum MediaKeyRef<'a> {
     Pair(i64, i32),
@@ -32,6 +45,35 @@ pub struct BorrowedClientSession<'a> {
     pub test_dc: bool,
     pub dc_auth_keys: &'a HashMap<i32, DcAuthKey>,
     pub journal: &'a UpdateJournal,
+}
+
+pub struct BorrowedHotSession<'a> {
+    pub snapshot: &'a Snapshot,
+    pub user_id: Option<i64>,
+    pub updates: Option<&'a UpdatesStateDto>,
+    pub channel_pts: &'a HashMap<i64, i32>,
+    pub channel_recovery: &'a VecDeque<ChannelRecovery>,
+    pub channel_flood_until: &'a HashMap<i64, u64>,
+    pub seen_messages: &'a HashSet<(i64, i32)>,
+    pub session_dead: bool,
+    pub logout_tokens: &'a [Vec<u8>],
+    pub new_session: Option<&'a NewSessionMetadata>,
+    pub test_dc: bool,
+    pub dc_auth_keys: &'a HashMap<i32, DcAuthKey>,
+    pub journal: &'a UpdateJournal,
+}
+
+pub struct BorrowedColdCache<'a> {
+    pub account_generation: i64,
+    pub peers: &'a HashMap<i64, CachedPeer>,
+    pub media: Vec<(MediaKeyRef<'a>, Cow<'a, MediaRef>)>,
+}
+
+pub struct DecodedColdCache {
+    pub peers: HashMap<i64, CachedPeer>,
+    pub media: HashMap<String, MediaRef>,
+    pub media_order: Vec<String>,
+    pub media_indexed: Option<IndexedMediaVec>,
 }
 
 fn err(msg: &str) -> SessionError {
@@ -59,16 +101,7 @@ pub fn encode_borrowed_into(
         out.extend_from_slice(&peer.access_hash.to_le_bytes());
     }
 
-    match session.updates {
-        Some(u) => {
-            out.push(1);
-            out.extend_from_slice(&u.pts.to_le_bytes());
-            out.extend_from_slice(&u.qts.to_le_bytes());
-            out.extend_from_slice(&u.date.to_le_bytes());
-            out.extend_from_slice(&u.seq.to_le_bytes());
-        }
-        None => out.push(0),
-    }
+    encode_updates(session.updates, out);
 
     write_u32(session.media.len(), out)?;
     for (key, media) in &session.media {
@@ -86,38 +119,103 @@ pub fn encode_borrowed_into(
         encode_media_ref(media, out)?;
     }
 
-    write_u32(session.channel_pts.len(), out)?;
-    for (&chat_id, &pts) in session.channel_pts {
+    encode_hot_tail(
+        session.channel_pts,
+        session.channel_recovery,
+        session.channel_flood_until,
+        session.seen_messages,
+        session.session_dead,
+        session.logout_tokens,
+        session.new_session,
+        session.test_dc,
+        session.dc_auth_keys,
+        session.journal,
+        out,
+    )
+}
+
+pub fn encode_hot_into(
+    hot: &BorrowedHotSession<'_>,
+    out: &mut Vec<u8>,
+) -> Result<(), SessionError> {
+    out.extend_from_slice(HOT_BINARY_MAGIC);
+    encode_snapshot(hot.snapshot, out)?;
+    write_opt_i64(hot.user_id, out);
+    encode_updates(hot.updates, out);
+    encode_hot_tail(
+        hot.channel_pts,
+        hot.channel_recovery,
+        hot.channel_flood_until,
+        hot.seen_messages,
+        hot.session_dead,
+        hot.logout_tokens,
+        hot.new_session,
+        hot.test_dc,
+        hot.dc_auth_keys,
+        hot.journal,
+        out,
+    )
+}
+
+fn encode_updates(updates: Option<&UpdatesStateDto>, out: &mut Vec<u8>) {
+    match updates {
+        Some(u) => {
+            out.push(1);
+            out.extend_from_slice(&u.pts.to_le_bytes());
+            out.extend_from_slice(&u.qts.to_le_bytes());
+            out.extend_from_slice(&u.date.to_le_bytes());
+            out.extend_from_slice(&u.seq.to_le_bytes());
+        }
+        None => out.push(0),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_hot_tail(
+    channel_pts: &HashMap<i64, i32>,
+    channel_recovery: &VecDeque<ChannelRecovery>,
+    channel_flood_until: &HashMap<i64, u64>,
+    seen_messages: &HashSet<(i64, i32)>,
+    session_dead: bool,
+    logout_tokens: &[Vec<u8>],
+    new_session: Option<&NewSessionMetadata>,
+    test_dc: bool,
+    dc_auth_keys: &HashMap<i32, DcAuthKey>,
+    journal: &UpdateJournal,
+    out: &mut Vec<u8>,
+) -> Result<(), SessionError> {
+    write_u32(channel_pts.len(), out)?;
+    for (&chat_id, &pts) in channel_pts {
         out.extend_from_slice(&chat_id.to_le_bytes());
         out.extend_from_slice(&pts.to_le_bytes());
     }
 
-    write_u32(session.channel_recovery.len(), out)?;
-    for item in session.channel_recovery {
+    write_u32(channel_recovery.len(), out)?;
+    for item in channel_recovery {
         out.extend_from_slice(&item.chat_id.to_le_bytes());
         out.extend_from_slice(&item.due_at.to_le_bytes());
         out.push(u8::from(item.watching));
     }
 
-    write_u32(session.channel_flood_until.len(), out)?;
-    for (&chat_id, &until) in session.channel_flood_until {
+    write_u32(channel_flood_until.len(), out)?;
+    for (&chat_id, &until) in channel_flood_until {
         out.extend_from_slice(&chat_id.to_le_bytes());
         out.extend_from_slice(&until.to_le_bytes());
     }
 
-    write_u32(session.seen_messages.len(), out)?;
-    for &(chat_id, msg_id) in session.seen_messages {
+    write_u32(seen_messages.len(), out)?;
+    for &(chat_id, msg_id) in seen_messages {
         out.extend_from_slice(&chat_id.to_le_bytes());
         out.extend_from_slice(&msg_id.to_le_bytes());
     }
 
-    out.push(u8::from(session.session_dead));
-    write_u32(session.logout_tokens.len(), out)?;
-    for tok in session.logout_tokens {
+    out.push(u8::from(session_dead));
+    write_u32(logout_tokens.len(), out)?;
+    for tok in logout_tokens {
         write_bytes(tok, out)?;
     }
 
-    match session.new_session {
+    match new_session {
         Some(meta) => {
             out.push(1);
             out.extend_from_slice(&meta.first_msg_id.to_le_bytes());
@@ -127,18 +225,91 @@ pub fn encode_borrowed_into(
         None => out.push(0),
     }
 
-    out.push(u8::from(session.test_dc));
+    out.push(u8::from(test_dc));
 
-    write_u32(session.dc_auth_keys.len(), out)?;
-    for (&dc_id, dc_key) in session.dc_auth_keys {
+    write_u32(dc_auth_keys.len(), out)?;
+    for (&dc_id, dc_key) in dc_auth_keys {
         out.extend_from_slice(&dc_id.to_le_bytes());
         write_bytes(&dc_key.key, out)?;
         out.extend_from_slice(&dc_key.salt.to_le_bytes());
     }
 
     let journal_bytes =
-        serde_json::to_vec(session.journal).map_err(|_| err("journal encoding failed"))?;
+        serde_json::to_vec(journal).map_err(|_| err("journal encoding failed"))?;
     write_bytes(&journal_bytes, out)?;
+    Ok(())
+}
+
+pub fn encode_cold_cache_into(
+    cold: &BorrowedColdCache<'_>,
+    out: &mut Vec<u8>,
+) -> Result<(), SessionError> {
+    let raw_cap = 16 + cold.peers.len() * 14 + cold.media.len() * 72;
+    let mut raw = Vec::with_capacity(raw_cap);
+    write_varuint(cold.peers.len() as u64, &mut raw);
+    for (&chat_id, peer) in cold.peers {
+        let kind_bits = match peer.kind {
+            PeerKind::User => 0_u8,
+            PeerKind::Chat => 1_u8,
+            PeerKind::Channel => 2_u8,
+        };
+        let derived_chat_id = match peer.kind {
+            PeerKind::User => chat_id_for_user(peer.id),
+            PeerKind::Chat => chat_id_for_chat(peer.id),
+            PeerKind::Channel => chat_id_for_channel(peer.id),
+        };
+        let id_derived = derived_chat_id == chat_id;
+        let zero_access_hash = peer.access_hash == 0;
+        let flags = kind_bits
+            | ((peer.min_hash as u8) << 2)
+            | ((u8::from(id_derived)) << 3)
+            | ((u8::from(zero_access_hash)) << 4);
+        raw.extend_from_slice(&chat_id.to_le_bytes());
+        raw.push(flags);
+        if !id_derived {
+            raw.extend_from_slice(&peer.id.to_le_bytes());
+        }
+        if !zero_access_hash {
+            raw.extend_from_slice(&peer.access_hash.to_le_bytes());
+        }
+    }
+
+    write_varuint(cold.media.len() as u64, &mut raw);
+    for (key, media) in &cold.media {
+        match key {
+            MediaKeyRef::Pair(chat_id, msg_id) => {
+                raw.push(0);
+                raw.extend_from_slice(&chat_id.to_le_bytes());
+                raw.extend_from_slice(&msg_id.to_le_bytes());
+            }
+            MediaKeyRef::Str(text) => {
+                raw.push(1);
+                write_str_v2(text, &mut raw)?;
+            }
+        }
+        encode_media_ref_v2(media, &mut raw)?;
+    }
+
+    if raw.len() > MAX_CACHE_UNCOMPRESSED_BYTES {
+        return Err(err("cold cache exceeds maximum size"));
+    }
+    let uncompressed_len = u32::try_from(raw.len()).map_err(|_| err("cold cache length overflow"))?;
+    let mut encoder = DeflateEncoder::new(Vec::with_capacity(raw.len() / 2), Compression::fast());
+    encoder
+        .write_all(&raw)
+        .map_err(|_| err("cold cache compression failed"))?;
+    let compressed = encoder
+        .finish()
+        .map_err(|_| err("cold cache compression finish failed"))?;
+
+    let use_deflate = compressed.len() < raw.len();
+    let payload = if use_deflate { &compressed } else { &raw };
+    out.reserve(CACHE_BINARY_MAGIC.len() + 13 + payload.len());
+    out.extend_from_slice(CACHE_BINARY_MAGIC);
+    out.push(u8::from(use_deflate));
+    out.extend_from_slice(&cold.account_generation.to_le_bytes());
+    out.extend_from_slice(&uncompressed_len.to_le_bytes());
+    out.extend_from_slice(payload);
     Ok(())
 }
 
@@ -227,6 +398,132 @@ fn encode_media_ref(media: &MediaRef, out: &mut Vec<u8>) -> Result<(), SessionEr
     if let Some(loc) = &media.display_location {
         encode_location(loc, out)?;
     }
+    encode_media_optional_tail(media, out, false)
+}
+
+#[inline]
+fn is_suffixed(base: &str, suffix: &str, candidate: &str) -> bool {
+    candidate.len() == base.len() + suffix.len()
+        && candidate.starts_with(base)
+        && candidate.ends_with(suffix)
+}
+
+fn encode_media_ref_v2(media: &MediaRef, out: &mut Vec<u8>) -> Result<(), SessionError> {
+    let thumb_same_key = media
+        .thumb_cache_key
+        .as_deref()
+        .is_some_and(|k| is_suffixed(&media.cache_key, ":thumb", k));
+    let display_small_key = media
+        .display_cache_key
+        .as_deref()
+        .is_some_and(|k| is_suffixed(&media.cache_key, ":small", k));
+    let display_disp_key = !display_small_key
+        && media
+            .display_cache_key
+            .as_deref()
+            .is_some_and(|k| is_suffixed(&media.cache_key, ":display", k));
+    let display_small_peer_photo = matches!(
+        (&media.location, &media.display_location),
+        (
+            MediaLocation::PeerPhoto {
+                peer_kind: k1,
+                peer_id: p1,
+                access_hash: a1,
+                photo_id: ph1,
+                big: true,
+                dc_id: d1,
+            },
+            Some(MediaLocation::PeerPhoto {
+                peer_kind: k2,
+                peer_id: p2,
+                access_hash: a2,
+                photo_id: ph2,
+                big: false,
+                dc_id: d2,
+            }),
+        ) if k1 == k2 && p1 == p2 && a1 == a2 && ph1 == ph2 && d1 == d2
+    );
+
+    let mut mask = 0_u16;
+    if media.file_size.is_some() {
+        mask |= 1 << 0;
+    }
+    if thumb_same_key {
+        mask |= 1 << 12;
+    } else if media.thumb_cache_key.is_some() {
+        mask |= 1 << 1;
+    }
+    if media.thumb_location.is_some() {
+        mask |= 1 << 2;
+    }
+    if display_small_key {
+        mask |= 1 << 13;
+    } else if display_disp_key {
+        mask |= 1 << 14;
+    } else if media.display_cache_key.is_some() {
+        mask |= 1 << 3;
+    }
+    if display_small_peer_photo {
+        mask |= 1 << 15;
+    } else if media.display_location.is_some() {
+        mask |= 1 << 4;
+    }
+    if media.sticker_set_id.is_some() {
+        mask |= 1 << 5;
+    }
+    if media.sticker_set_access_hash.is_some() {
+        mask |= 1 << 6;
+    }
+    if media.source_url.is_some() {
+        mask |= 1 << 7;
+    }
+    if media.refresh_source.is_some() {
+        mask |= 1 << 8;
+    }
+    if media.webpage_id.is_some() {
+        mask |= 1 << 9;
+    }
+    if media.video_start_ms.is_some() {
+        mask |= 1 << 10;
+    }
+    if media.avatar_video_preview.is_some() {
+        mask |= 1 << 11;
+    }
+
+    out.extend_from_slice(&mask.to_le_bytes());
+    write_kind_v2(&media.kind, out)?;
+    write_str_v2(&media.cache_key, out)?;
+    encode_location_v2(&media.location, None, out)?;
+
+    if let Some(size) = media.file_size {
+        out.extend_from_slice(&size.to_le_bytes());
+    }
+    if (mask & (1 << 1)) != 0
+        && let Some(s) = &media.thumb_cache_key
+    {
+        write_str_v2(s, out)?;
+    }
+    if let Some(loc) = &media.thumb_location {
+        encode_location_v2(loc, Some(&media.location), out)?;
+    }
+    if (mask & (1 << 3)) != 0
+        && let Some(s) = &media.display_cache_key
+    {
+        write_str_v2(s, out)?;
+    }
+    if (mask & (1 << 4)) != 0
+        && let Some(loc) = &media.display_location
+    {
+        encode_location_v2(loc, Some(&media.location), out)?;
+    }
+    encode_media_optional_tail(media, out, true)
+}
+
+fn encode_media_optional_tail(
+    media: &MediaRef,
+    out: &mut Vec<u8>,
+    v2: bool,
+) -> Result<(), SessionError> {
     if let Some(v) = media.sticker_set_id {
         out.extend_from_slice(&v.to_le_bytes());
     }
@@ -234,7 +531,11 @@ fn encode_media_ref(media: &MediaRef, out: &mut Vec<u8>) -> Result<(), SessionEr
         out.extend_from_slice(&v.to_le_bytes());
     }
     if let Some(s) = &media.source_url {
-        write_str(s, out)?;
+        if v2 {
+            write_str_v2(s, out)?;
+        } else {
+            write_str(s, out)?;
+        }
     }
     if let Some(src) = &media.refresh_source {
         match src {
@@ -247,8 +548,13 @@ fn encode_media_ref(media: &MediaRef, out: &mut Vec<u8>) -> Result<(), SessionEr
                 out.push(0);
                 out.extend_from_slice(&chat_id.to_le_bytes());
                 out.extend_from_slice(&bot_id.to_le_bytes());
-                write_str(query, out)?;
-                write_str(offset, out)?;
+                if v2 {
+                    write_str_v2(query, out)?;
+                    write_str_v2(offset, out)?;
+                } else {
+                    write_str(query, out)?;
+                    write_str(offset, out)?;
+                }
             }
             MediaRefreshSource::SavedGifs => out.push(1),
             MediaRefreshSource::CustomEmoji => out.push(2),
@@ -332,6 +638,202 @@ fn encode_location(loc: &MediaLocation, out: &mut Vec<u8>) -> Result<(), Session
         }
     }
     Ok(())
+}
+
+fn encode_location_v2(
+    loc: &MediaLocation,
+    primary: Option<&MediaLocation>,
+    out: &mut Vec<u8>,
+) -> Result<(), SessionError> {
+    if let Some(primary) = primary {
+        match (primary, loc) {
+            (
+                MediaLocation::Photo {
+                    id: id1,
+                    access_hash: ah1,
+                    file_reference: fr1,
+                    dc_id: dc1,
+                    ..
+                },
+                MediaLocation::Photo {
+                    id: id2,
+                    access_hash: ah2,
+                    file_reference: fr2,
+                    thumb_size,
+                    dc_id: dc2,
+                },
+            ) if id1 == id2 && ah1 == ah2 && fr1 == fr2 && dc1 == dc2 => {
+                out.push(7);
+                write_str_v2(thumb_size, out)?;
+                return Ok(());
+            }
+            (
+                MediaLocation::Document {
+                    id: id1,
+                    access_hash: ah1,
+                    file_reference: fr1,
+                    dc_id: dc1,
+                    mime_type: m1,
+                    ..
+                },
+                MediaLocation::Document {
+                    id: id2,
+                    access_hash: ah2,
+                    file_reference: fr2,
+                    thumb_size,
+                    dc_id: dc2,
+                    mime_type: m2,
+                },
+            ) if id1 == id2 && ah1 == ah2 && fr1 == fr2 && dc1 == dc2 && m1 == m2 => {
+                out.push(6);
+                write_str_v2(thumb_size, out)?;
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+
+    match loc {
+        MediaLocation::Photo {
+            id,
+            access_hash,
+            file_reference,
+            thumb_size,
+            dc_id,
+        } => {
+            out.push(0);
+            out.extend_from_slice(&id.to_le_bytes());
+            out.extend_from_slice(&access_hash.to_le_bytes());
+            write_bytes_v2(file_reference, out)?;
+            write_str_v2(thumb_size, out)?;
+            out.extend_from_slice(&dc_id.to_le_bytes());
+        }
+        MediaLocation::Document {
+            id,
+            access_hash,
+            file_reference,
+            thumb_size,
+            dc_id,
+            mime_type,
+        } => {
+            out.push(1);
+            out.extend_from_slice(&id.to_le_bytes());
+            out.extend_from_slice(&access_hash.to_le_bytes());
+            write_bytes_v2(file_reference, out)?;
+            write_str_v2(thumb_size, out)?;
+            out.extend_from_slice(&dc_id.to_le_bytes());
+            write_mime_v2(mime_type, out)?;
+        }
+        MediaLocation::PeerPhoto {
+            peer_kind,
+            peer_id,
+            access_hash,
+            photo_id,
+            big,
+            dc_id,
+        } => {
+            out.push(2);
+            let kind = match peer_kind {
+                PeerKind::User => 0_u8,
+                PeerKind::Chat => 1_u8,
+                PeerKind::Channel => 2_u8,
+            };
+            out.push(kind | ((u8::from(*big)) << 2));
+            out.extend_from_slice(&peer_id.to_le_bytes());
+            out.extend_from_slice(&access_hash.to_le_bytes());
+            out.extend_from_slice(&photo_id.to_le_bytes());
+            out.extend_from_slice(&dc_id.to_le_bytes());
+        }
+        MediaLocation::Inline { bytes, extension } => {
+            if extension == "jpg" {
+                if let Some((height, width, scan)) = compact_stripped_jpeg(bytes) {
+                    out.push(4);
+                    out.push(height);
+                    out.push(width);
+                    write_bytes_v2(scan, out)?;
+                } else {
+                    out.push(5);
+                    write_bytes_v2(bytes, out)?;
+                }
+            } else {
+                out.push(3);
+                write_bytes_v2(bytes, out)?;
+                write_str_v2(extension, out)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn write_kind_v2(kind: &str, out: &mut Vec<u8>) -> Result<(), SessionError> {
+    let tag = match kind {
+        "photo" => 1,
+        "document" => 2,
+        "video" => 3,
+        "gif" => 4,
+        "sticker" => 5,
+        "sticker_animated" => 6,
+        "sticker_video" => 7,
+        "voice" => 8,
+        "audio" => 9,
+        "video_note" => 10,
+        "video_avatar" => 11,
+        "webpage" => 12,
+        "webpage_owner" => 13,
+        _ => {
+            out.push(0);
+            return write_str_v2(kind, out);
+        }
+    };
+    out.push(tag);
+    Ok(())
+}
+
+#[inline]
+fn write_mime_v2(mime: &str, out: &mut Vec<u8>) -> Result<(), SessionError> {
+    let tag = match mime {
+        "" => 1,
+        "image/webp" => 2,
+        "application/x-tgsticker" => 3,
+        "video/mp4" => 4,
+        "video/webm" => 5,
+        "audio/ogg" => 6,
+        "audio/mpeg" => 7,
+        "image/jpeg" => 8,
+        "image/png" => 9,
+        "application/octet-stream" => 10,
+        _ => {
+            out.push(0);
+            return write_str_v2(mime, out);
+        }
+    };
+    out.push(tag);
+    Ok(())
+}
+
+#[inline]
+fn write_varuint(mut val: u64, out: &mut Vec<u8>) {
+    while val >= 0x80 {
+        out.push((val as u8) | 0x80);
+        val >>= 7;
+    }
+    out.push(val as u8);
+}
+
+#[inline]
+fn write_bytes_v2(bytes: &[u8], out: &mut Vec<u8>) -> Result<(), SessionError> {
+    if u32::try_from(bytes.len()).is_err() {
+        return Err(err("session binary length overflow"));
+    }
+    write_varuint(bytes.len() as u64, out);
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+#[inline]
+fn write_str_v2(s: &str, out: &mut Vec<u8>) -> Result<(), SessionError> {
+    write_bytes_v2(s.as_bytes(), out)
 }
 
 #[inline]
@@ -420,10 +922,35 @@ impl<'a> Reader<'a> {
     }
 
     #[inline]
+    fn varuint(&mut self) -> Result<usize, SessionError> {
+        let mut out = 0_u64;
+        let mut shift = 0_u32;
+        for _ in 0..5 {
+            let b = self.u8()?;
+            out |= u64::from(b & 0x7F) << shift;
+            if (b & 0x80) == 0 {
+                return usize::try_from(out)
+                    .map_err(|_| err("varint length overflow in binary session"));
+            }
+            shift += 7;
+        }
+        Err(err("corrupt varint in binary session"))
+    }
+
+    #[inline]
     fn count(&mut self, min_item_bytes: usize) -> Result<usize, SessionError> {
         let count = self.u32()? as usize;
         if min_item_bytes > 0 && count > self.buf.len() / min_item_bytes {
             return Err(err("corrupt binary session count"));
+        }
+        Ok(count)
+    }
+
+    #[inline]
+    fn count_v2(&mut self, min_item_bytes: usize) -> Result<usize, SessionError> {
+        let count = self.varuint()?;
+        if min_item_bytes > 0 && count > self.buf.len() / min_item_bytes {
+            return Err(err("corrupt binary cache count"));
         }
         Ok(count)
     }
@@ -435,12 +962,26 @@ impl<'a> Reader<'a> {
     }
 
     #[inline]
+    fn bytes_v2(&mut self) -> Result<&'a [u8], SessionError> {
+        let len = self.varuint()?;
+        self.take(len)
+    }
+
+    #[inline]
     fn str(&mut self) -> Result<String, SessionError> {
         let len = self.u32()? as usize;
         let raw = self.take(len)?;
         std::str::from_utf8(raw)
             .map(str::to_owned)
             .map_err(|_| err("invalid utf8 in binary session"))
+    }
+
+    #[inline]
+    fn str_v2(&mut self) -> Result<String, SessionError> {
+        let raw = self.bytes_v2()?;
+        std::str::from_utf8(raw)
+            .map(str::to_owned)
+            .map_err(|_| err("invalid utf8 in binary cache"))
     }
 
     #[inline]
@@ -493,16 +1034,7 @@ pub fn decode_session(
         );
     }
 
-    let updates = match r.u8()? {
-        0 => None,
-        1 => Some(UpdatesStateDto {
-            pts: r.i32()?,
-            qts: r.i32()?,
-            date: r.i32()?,
-            seq: r.i32()?,
-        }),
-        _ => return Err(err("invalid updates tag in binary session")),
-    };
+    let updates = decode_updates(&mut r)?;
 
     let media_count = r.count(10)?;
     let mut media_indexed = if preserve_indexed {
@@ -555,6 +1087,230 @@ pub fn decode_session(
         }
     }
 
+    let tail = decode_hot_tail(&mut r)?;
+    Ok((
+        ClientSession {
+            snapshot,
+            user_id,
+            peers,
+            updates,
+            media,
+            media_order,
+            channel_pts: tail.channel_pts,
+            channel_recovery: tail.channel_recovery,
+            channel_flood_until: tail.channel_flood_until,
+            seen_messages: tail.seen_messages,
+            session_dead: tail.session_dead,
+            logout_tokens: tail.logout_tokens,
+            new_session: tail.new_session,
+            test_dc: tail.test_dc,
+            dc_auth_keys: tail.dc_auth_keys,
+            journal: tail.journal,
+        },
+        media_indexed,
+    ))
+}
+
+pub fn decode_hot_session(bytes: &[u8]) -> Result<ClientSession, SessionError> {
+    if !bytes.starts_with(HOT_BINARY_MAGIC) {
+        return Err(err("missing hot binary session magic"));
+    }
+    let mut r = Reader {
+        buf: &bytes[HOT_BINARY_MAGIC.len()..],
+    };
+    let snapshot = decode_snapshot(&mut r)?;
+    let user_id = r.opt_i64()?;
+    let updates = decode_updates(&mut r)?;
+    let tail = decode_hot_tail(&mut r)?;
+    Ok(ClientSession {
+        snapshot,
+        user_id,
+        peers: HashMap::new(),
+        updates,
+        media: HashMap::new(),
+        media_order: Vec::new(),
+        channel_pts: tail.channel_pts,
+        channel_recovery: tail.channel_recovery,
+        channel_flood_until: tail.channel_flood_until,
+        seen_messages: tail.seen_messages,
+        session_dead: tail.session_dead,
+        logout_tokens: tail.logout_tokens,
+        new_session: tail.new_session,
+        test_dc: tail.test_dc,
+        dc_auth_keys: tail.dc_auth_keys,
+        journal: tail.journal,
+    })
+}
+
+pub fn decode_cold_cache(
+    bytes: &[u8],
+    expected_account_generation: i64,
+    preserve_indexed: bool,
+) -> Result<DecodedColdCache, SessionError> {
+    if !bytes.starts_with(CACHE_BINARY_MAGIC) {
+        return Err(err("missing binary cache magic"));
+    }
+    let mut r = Reader {
+        buf: &bytes[CACHE_BINARY_MAGIC.len()..],
+    };
+    let flags = r.u8()?;
+    if (flags & !CACHE_FLAG_DEFLATE) != 0 {
+        return Err(err("invalid binary cache flags"));
+    }
+    let generation = r.i64()?;
+    if generation != expected_account_generation {
+        return Err(err("binary cache account generation mismatch"));
+    }
+    let uncompressed_len = r.u32()? as usize;
+    if uncompressed_len > MAX_CACHE_UNCOMPRESSED_BYTES {
+        return Err(err("binary cache exceeds maximum uncompressed size"));
+    }
+
+    let decompressed_buf;
+    let inner = if (flags & CACHE_FLAG_DEFLATE) != 0 {
+        let mut decoder = DeflateDecoder::new(r.buf).take((uncompressed_len as u64) + 1);
+        let mut out = Vec::with_capacity(uncompressed_len);
+        decoder
+            .read_to_end(&mut out)
+            .map_err(|_| err("invalid deflated binary cache"))?;
+        if out.len() != uncompressed_len {
+            return Err(err("binary cache size mismatch"));
+        }
+        decompressed_buf = out;
+        &decompressed_buf[..]
+    } else {
+        if r.buf.len() != uncompressed_len {
+            return Err(err("binary cache raw size mismatch"));
+        }
+        r.buf
+    };
+
+    let mut cr = Reader { buf: inner };
+    let peer_count = cr.count_v2(9)?;
+    let mut peers = HashMap::with_capacity(peer_count);
+    for _ in 0..peer_count {
+        let chat_id = cr.i64()?;
+        let pflags = cr.u8()?;
+        let kind = match pflags & 0b11 {
+            0 => PeerKind::User,
+            1 => PeerKind::Chat,
+            2 => PeerKind::Channel,
+            _ => return Err(err("invalid peer kind in binary cache")),
+        };
+        let min_hash = (pflags & 0b100) != 0;
+        let id_derived = (pflags & 0b1000) != 0;
+        let zero_access_hash = (pflags & 0b1_0000) != 0;
+        let id = if id_derived {
+            match kind {
+                PeerKind::User => chat_id,
+                PeerKind::Chat => -chat_id,
+                PeerKind::Channel => -chat_id - 1_000_000_000_000,
+            }
+        } else {
+            cr.i64()?
+        };
+        let access_hash = if zero_access_hash { 0 } else { cr.i64()? };
+        peers.insert(
+            chat_id,
+            CachedPeer {
+                kind,
+                id,
+                access_hash,
+                min_hash,
+            },
+        );
+    }
+
+    let media_count = cr.count_v2(8)?;
+    let mut media_indexed = if preserve_indexed {
+        Some(Vec::with_capacity(media_count))
+    } else {
+        None
+    };
+    let mut media = if preserve_indexed {
+        HashMap::new()
+    } else {
+        HashMap::with_capacity(media_count)
+    };
+    let mut media_order = if preserve_indexed {
+        Vec::new()
+    } else {
+        Vec::with_capacity(media_count)
+    };
+
+    for _ in 0..media_count {
+        match cr.u8()? {
+            0 => {
+                let chat_id = cr.i64()?;
+                let msg_id = cr.i32()?;
+                let entry = decode_media_ref_v2(&mut cr)?;
+                if let Some(indexed) = media_indexed.as_mut() {
+                    indexed.push(((chat_id, msg_id), entry));
+                } else {
+                    let key = format!("{chat_id}:{msg_id}");
+                    media_order.push(key.clone());
+                    media.insert(key, entry);
+                }
+            }
+            1 => {
+                let key = cr.str_v2()?;
+                let entry = decode_media_ref_v2(&mut cr)?;
+                if let Some(indexed) = media_indexed.as_mut() {
+                    let mut parts = key.splitn(2, ':');
+                    if let (Some(c), Some(m)) = (
+                        parts.next().and_then(|s| s.parse::<i64>().ok()),
+                        parts.next().and_then(|s| s.parse::<i32>().ok()),
+                    ) {
+                        indexed.push(((c, m), entry));
+                    }
+                } else {
+                    media_order.push(key.clone());
+                    media.insert(key, entry);
+                }
+            }
+            _ => return Err(err("invalid media key tag in binary cache")),
+        }
+    }
+
+    if !cr.buf.is_empty() {
+        return Err(err("trailing bytes in binary cache"));
+    }
+
+    Ok(DecodedColdCache {
+        peers,
+        media,
+        media_order,
+        media_indexed,
+    })
+}
+
+struct HotTail {
+    channel_pts: HashMap<i64, i32>,
+    channel_recovery: VecDeque<ChannelRecovery>,
+    channel_flood_until: HashMap<i64, u64>,
+    seen_messages: HashSet<(i64, i32)>,
+    session_dead: bool,
+    logout_tokens: Vec<Vec<u8>>,
+    new_session: Option<NewSessionMetadata>,
+    test_dc: bool,
+    dc_auth_keys: HashMap<i32, DcAuthKey>,
+    journal: UpdateJournal,
+}
+
+fn decode_updates(r: &mut Reader<'_>) -> Result<Option<UpdatesStateDto>, SessionError> {
+    match r.u8()? {
+        0 => Ok(None),
+        1 => Ok(Some(UpdatesStateDto {
+            pts: r.i32()?,
+            qts: r.i32()?,
+            date: r.i32()?,
+            seq: r.i32()?,
+        })),
+        _ => Err(err("invalid updates tag in binary session")),
+    }
+}
+
+fn decode_hot_tail(r: &mut Reader<'_>) -> Result<HotTail, SessionError> {
     let cpts_count = r.count(12)?;
     let mut channel_pts = HashMap::with_capacity(cpts_count);
     for _ in 0..cpts_count {
@@ -629,27 +1385,18 @@ pub fn decode_session(
         return Err(err("trailing bytes in binary session"));
     }
 
-    Ok((
-        ClientSession {
-            snapshot,
-            user_id,
-            peers,
-            updates,
-            media,
-            media_order,
-            channel_pts,
-            channel_recovery,
-            channel_flood_until,
-            seen_messages,
-            session_dead,
-            logout_tokens,
-            new_session,
-            test_dc,
-            dc_auth_keys,
-            journal,
-        },
-        media_indexed,
-    ))
+    Ok(HotTail {
+        channel_pts,
+        channel_recovery,
+        channel_flood_until,
+        seen_messages,
+        session_dead,
+        logout_tokens,
+        new_session,
+        test_dc,
+        dc_auth_keys,
+        journal,
+    })
 }
 
 fn decode_snapshot(r: &mut Reader<'_>) -> Result<Snapshot, SessionError> {
@@ -709,16 +1456,117 @@ fn decode_media_ref(r: &mut Reader<'_>) -> Result<MediaRef, SessionError> {
     let display_location = (mask & (1 << 4) != 0)
         .then(|| decode_location(r))
         .transpose()?;
+    decode_media_tail(
+        r,
+        mask,
+        false,
+        file_size,
+        kind,
+        cache_key,
+        location,
+        thumb_cache_key,
+        thumb_location,
+        display_cache_key,
+        display_location,
+    )
+}
+
+fn decode_media_ref_v2(r: &mut Reader<'_>) -> Result<MediaRef, SessionError> {
+    let mask = r.u16()?;
+    if (mask & ((1 << 1) | (1 << 12))).count_ones() > 1
+        || (mask & ((1 << 3) | (1 << 13) | (1 << 14))).count_ones() > 1
+        || (mask & ((1 << 4) | (1 << 15))).count_ones() > 1
+    {
+        return Err(err("conflicting media mask bits in binary cache"));
+    }
+    let kind = read_kind_v2(r)?;
+    let cache_key = r.str_v2()?;
+    let location = decode_location_v2(r, None)?;
+    let file_size = (mask & (1 << 0) != 0).then(|| r.i64()).transpose()?;
+    let thumb_cache_key = if (mask & (1 << 12)) != 0 {
+        Some(format!("{cache_key}:thumb"))
+    } else if (mask & (1 << 1)) != 0 {
+        Some(r.str_v2()?)
+    } else {
+        None
+    };
+    let thumb_location = (mask & (1 << 2) != 0)
+        .then(|| decode_location_v2(r, Some(&location)))
+        .transpose()?;
+    let display_cache_key = if (mask & (1 << 13)) != 0 {
+        Some(format!("{cache_key}:small"))
+    } else if (mask & (1 << 14)) != 0 {
+        Some(format!("{cache_key}:display"))
+    } else if (mask & (1 << 3)) != 0 {
+        Some(r.str_v2()?)
+    } else {
+        None
+    };
+    let display_location = if (mask & (1 << 15)) != 0 {
+        match &location {
+            MediaLocation::PeerPhoto {
+                peer_kind,
+                peer_id,
+                access_hash,
+                photo_id,
+                dc_id,
+                ..
+            } => Some(MediaLocation::PeerPhoto {
+                peer_kind: *peer_kind,
+                peer_id: *peer_id,
+                access_hash: *access_hash,
+                photo_id: *photo_id,
+                big: false,
+                dc_id: *dc_id,
+            }),
+            _ => return Err(err("invalid peer_photo display shortcut in binary cache")),
+        }
+    } else {
+        (mask & (1 << 4) != 0)
+            .then(|| decode_location_v2(r, Some(&location)))
+            .transpose()?
+    };
+    decode_media_tail(
+        r,
+        mask,
+        true,
+        file_size,
+        kind,
+        cache_key,
+        location,
+        thumb_cache_key,
+        thumb_location,
+        display_cache_key,
+        display_location,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_media_tail(
+    r: &mut Reader<'_>,
+    mask: u16,
+    v2: bool,
+    file_size: Option<i64>,
+    kind: String,
+    cache_key: String,
+    location: MediaLocation,
+    thumb_cache_key: Option<String>,
+    thumb_location: Option<MediaLocation>,
+    display_cache_key: Option<String>,
+    display_location: Option<MediaLocation>,
+) -> Result<MediaRef, SessionError> {
     let sticker_set_id = (mask & (1 << 5) != 0).then(|| r.i64()).transpose()?;
     let sticker_set_access_hash = (mask & (1 << 6) != 0).then(|| r.i64()).transpose()?;
-    let source_url = (mask & (1 << 7) != 0).then(|| r.str()).transpose()?;
+    let source_url = (mask & (1 << 7) != 0)
+        .then(|| if v2 { r.str_v2() } else { r.str() })
+        .transpose()?;
     let refresh_source = if mask & (1 << 8) != 0 {
         Some(match r.u8()? {
             0 => MediaRefreshSource::InlineBot {
                 chat_id: r.i64()?,
                 bot_id: r.i64()?,
-                query: r.str()?,
-                offset: r.str()?,
+                query: if v2 { r.str_v2()? } else { r.str()? },
+                offset: if v2 { r.str_v2()? } else { r.str()? },
             },
             1 => MediaRefreshSource::SavedGifs,
             2 => MediaRefreshSource::CustomEmoji,
@@ -762,6 +1610,47 @@ fn decode_media_ref(r: &mut Reader<'_>) -> Result<MediaRef, SessionError> {
     })
 }
 
+fn read_kind_v2(r: &mut Reader<'_>) -> Result<String, SessionError> {
+    let tag = r.u8()?;
+    let s = match tag {
+        0 => return r.str_v2(),
+        1 => "photo",
+        2 => "document",
+        3 => "video",
+        4 => "gif",
+        5 => "sticker",
+        6 => "sticker_animated",
+        7 => "sticker_video",
+        8 => "voice",
+        9 => "audio",
+        10 => "video_note",
+        11 => "video_avatar",
+        12 => "webpage",
+        13 => "webpage_owner",
+        _ => return Err(err("invalid media kind tag in binary cache")),
+    };
+    Ok(s.to_owned())
+}
+
+fn read_mime_v2(r: &mut Reader<'_>) -> Result<String, SessionError> {
+    let tag = r.u8()?;
+    let s = match tag {
+        0 => return r.str_v2(),
+        1 => "",
+        2 => "image/webp",
+        3 => "application/x-tgsticker",
+        4 => "video/mp4",
+        5 => "video/webm",
+        6 => "audio/ogg",
+        7 => "audio/mpeg",
+        8 => "image/jpeg",
+        9 => "image/png",
+        10 => "application/octet-stream",
+        _ => return Err(err("invalid document mime tag in binary cache")),
+    };
+    Ok(s.to_owned())
+}
+
 fn decode_location(r: &mut Reader<'_>) -> Result<MediaLocation, SessionError> {
     match r.u8()? {
         0 => Ok(MediaLocation::Photo {
@@ -802,5 +1691,106 @@ fn decode_location(r: &mut Reader<'_>) -> Result<MediaLocation, SessionError> {
             extension: r.str()?,
         }),
         _ => Err(err("invalid media location tag in binary session")),
+    }
+}
+
+fn decode_location_v2(
+    r: &mut Reader<'_>,
+    primary: Option<&MediaLocation>,
+) -> Result<MediaLocation, SessionError> {
+    match r.u8()? {
+        0 => Ok(MediaLocation::Photo {
+            id: r.i64()?,
+            access_hash: r.i64()?,
+            file_reference: r.bytes_v2()?.to_vec(),
+            thumb_size: r.str_v2()?,
+            dc_id: r.i32()?,
+        }),
+        1 => Ok(MediaLocation::Document {
+            id: r.i64()?,
+            access_hash: r.i64()?,
+            file_reference: r.bytes_v2()?.to_vec(),
+            thumb_size: r.str_v2()?,
+            dc_id: r.i32()?,
+            mime_type: read_mime_v2(r)?,
+        }),
+        2 => {
+            let flags = r.u8()?;
+            let peer_kind = match flags & 0b11 {
+                0 => PeerKind::User,
+                1 => PeerKind::Chat,
+                2 => PeerKind::Channel,
+                _ => return Err(err("invalid peer_photo kind in binary cache")),
+            };
+            let big = (flags & 0b100) != 0;
+            Ok(MediaLocation::PeerPhoto {
+                peer_kind,
+                peer_id: r.i64()?,
+                access_hash: r.i64()?,
+                photo_id: r.i64()?,
+                big,
+                dc_id: r.i32()?,
+            })
+        }
+        3 => Ok(MediaLocation::Inline {
+            bytes: r.bytes_v2()?.to_vec(),
+            extension: r.str_v2()?,
+        }),
+        4 => {
+            let height = r.u8()?;
+            let width = r.u8()?;
+            let scan = r.bytes_v2()?;
+            Ok(MediaLocation::Inline {
+                bytes: expand_stripped_jpeg_parts(height, width, scan),
+                extension: "jpg".to_owned(),
+            })
+        }
+        5 => Ok(MediaLocation::Inline {
+            bytes: r.bytes_v2()?.to_vec(),
+            extension: "jpg".to_owned(),
+        }),
+        6 => {
+            let thumb_size = r.str_v2()?;
+            let Some(MediaLocation::Document {
+                id,
+                access_hash,
+                file_reference,
+                dc_id,
+                mime_type,
+                ..
+            }) = primary
+            else {
+                return Err(err("invalid document thumb shortcut in binary cache"));
+            };
+            Ok(MediaLocation::Document {
+                id: *id,
+                access_hash: *access_hash,
+                file_reference: file_reference.clone(),
+                thumb_size,
+                dc_id: *dc_id,
+                mime_type: mime_type.clone(),
+            })
+        }
+        7 => {
+            let thumb_size = r.str_v2()?;
+            let Some(MediaLocation::Photo {
+                id,
+                access_hash,
+                file_reference,
+                dc_id,
+                ..
+            }) = primary
+            else {
+                return Err(err("invalid photo thumb shortcut in binary cache"));
+            };
+            Ok(MediaLocation::Photo {
+                id: *id,
+                access_hash: *access_hash,
+                file_reference: file_reference.clone(),
+                thumb_size,
+                dc_id: *dc_id,
+            })
+        }
+        _ => Err(err("invalid media location tag in binary cache")),
     }
 }

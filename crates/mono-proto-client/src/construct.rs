@@ -8,7 +8,6 @@ use mono_proto_media::media::MediaIndex;
 use mono_proto_media::persistence::media_to_index;
 use mono_proto_runtime::{scheduler, tcp};
 use mono_proto_session::{OsRandom, Snapshot};
-use mono_proto_storage::client_session::ClientSession;
 use mono_proto_types::collections::{HashMap, HashMapExt, HashSet, HashSetExt};
 use parking_lot::Mutex;
 use std::path::PathBuf;
@@ -35,7 +34,7 @@ pub fn create_encrypted_client(
             })?;
     let path = PathBuf::from(session_path);
     let loaded = FileSessionStore::new(&path)
-        .load_indexed()
+        .load_indexed_split()
         .map_err(|_| mono_proto_types::MtprotoError::Message("session restore failed".into()))?;
     let handle = build_client(api_id, api_hash, path, loaded, false);
     drop(guard);
@@ -45,7 +44,7 @@ pub fn create_encrypted_client(
 pub fn create_client(api_id: i32, api_hash: String, session_path: String) -> u64 {
     let path = PathBuf::from(session_path);
     let store = FileSessionStore::new(&path);
-    let (loaded, load_failed) = match store.load_indexed() {
+    let (loaded, load_failed) = match store.load_indexed_split() {
         Ok(session) => (session, false),
         Err(_) => (None, true),
     };
@@ -56,22 +55,22 @@ fn build_client(
     api_id: i32,
     api_hash: String,
     path: PathBuf,
-    loaded: Option<(
-        ClientSession,
-        Option<mono_proto_storage::binary::IndexedMediaVec>,
-    )>,
+    loaded: Option<mono_proto_storage::session_store::LoadedSession>,
     load_failed: bool,
 ) -> u64 {
     let connections = Arc::new(tcp::ConnectionControl::default());
     let channel_flood_until = loaded
         .as_ref()
-        .filter(|(s, _)| s.user_id.is_some())
-        .map(|(s, _)| s.channel_flood_until.clone())
+        .filter(|loaded| loaded.session.user_id.is_some())
+        .map(|loaded| loaded.session.channel_flood_until.clone())
         .unwrap_or_default();
     let channel_recovery = loaded
         .as_ref()
-        .map(|(s, _)| s.channel_recovery.clone())
+        .map(|loaded| loaded.session.channel_recovery.clone())
         .unwrap_or_default();
+    let needs_cache_migration = loaded
+        .as_ref()
+        .is_some_and(|loaded| loaded.needs_cache_migration);
     let (
         snapshot,
         user_id,
@@ -87,12 +86,15 @@ fn build_client(
         dc_auth_keys,
         journal,
     ) = match loaded {
-        Some((session, indexed)) => {
-            let mut media = match indexed {
+        Some(loaded) => {
+            let session = loaded.session;
+            let mut media = match loaded.indexed_media {
                 Some(entries) => entries.into_iter().collect::<MediaIndex>(),
                 None => media_to_index(&session.media, &session.media_order),
             };
-            mono_proto_media::media::bound_media_index(&mut media);
+            if mono_proto_media::media::media_index_needs_bounding(&media) {
+                mono_proto_media::media::bound_media_index(&mut media);
+            }
             (
                 session.snapshot,
                 session.user_id,
@@ -205,6 +207,9 @@ fn build_client(
                 dc_temp_auth: HashMap::new(),
                 persist_epoch: 0,
                 persisted_epoch: 0,
+                cache_epoch: u64::from(needs_cache_migration),
+                persisted_cache_epoch: 0,
+                has_persisted_cache: !needs_cache_migration,
                 is_syncing: false,
                 lazy_channel_updates: false,
                 lazy_sync_exceptions: HashSet::new(),

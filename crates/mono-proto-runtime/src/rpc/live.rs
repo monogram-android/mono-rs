@@ -89,9 +89,17 @@ pub fn take_live(dc_id: i32) -> Option<LiveTransport> {
 }
 
 pub fn queue_rpc_updates(dc_id: i32, body: Vec<u8>) -> Result<(), crate::MtprotoError> {
-    let mut transport = take_live(dc_id).ok_or_else(|| {
-        crate::MtprotoError::Message("management updates require recovery".into())
-    })?;
+    let Some(mut transport) = take_live(dc_id) else {
+        if let Some(mux) = super::mux::current_session_mux()
+            && !mux.is_dead()
+            && mux.dc_id() == dc_id
+        {
+            return mux.queue_rpc_updates(body);
+        }
+        return Err(crate::MtprotoError::Message(
+            "management updates require recovery".into(),
+        ));
+    };
     super::framing::queue_update(&mut transport, body, UpdatePacketOrigin::RpcResponse)?;
     put_live(transport);
     Ok(())

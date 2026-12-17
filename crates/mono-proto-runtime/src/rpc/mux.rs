@@ -291,6 +291,24 @@ impl SessionMux {
         self.inner.updates.inner.lock().snapshot.clone()
     }
 
+    /// Buffers an RPC response's updates for the update lane, like `queue_update` on a live transport.
+    pub fn queue_rpc_updates(&self, body: Vec<u8>) -> Result<(), MtprotoError> {
+        let mut guard = self.inner.updates.inner.lock();
+        if guard.packets.len() >= 256 || guard.bytes.saturating_add(body.len()) > MAX_UNPACKED_BYTES
+        {
+            return Err(MtprotoError::Message(
+                "updates queue overflow; recovery required".into(),
+            ));
+        }
+        guard.bytes += body.len();
+        guard.packets.push(UpdatePacket {
+            body,
+            origin: UpdatePacketOrigin::RpcResponse,
+        });
+        self.inner.updates.wake.notify_all();
+        Ok(())
+    }
+
     pub fn invoke(
         &self,
         body: Vec<u8>,

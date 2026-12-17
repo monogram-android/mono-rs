@@ -56,6 +56,29 @@ mod tests;
 #[path = "../tests/unit/native_bench.rs"]
 mod native_bench;
 
+pub fn media_into_index(mut map: HashMap<String, MediaRef>, order: Vec<String>) -> MediaIndex {
+    let mut ordered = Vec::with_capacity(order.len());
+    for key in order {
+        if let Some(media) = map.remove(&key)
+            && let Some(parsed) = parse_media_key(&key)
+        {
+            ordered.push((parsed, media));
+        }
+    }
+    let mut index = MediaIndex::default();
+    index.reserve(map.len() + ordered.len());
+    for (key, media) in map {
+        if let Some(parsed) = parse_media_key(&key) {
+            index.insert(parsed, media);
+        }
+    }
+    for (parsed, media) in ordered {
+        index.insert(parsed, media);
+    }
+    crate::media::bound_media_index(&mut index);
+    index
+}
+
 pub fn media_to_index(map: &HashMap<String, MediaRef>, order: &[String]) -> MediaIndex {
     let mut index = MediaIndex::default();
     let listed: HashSet<&str> = order.iter().map(String::as_str).collect();
@@ -73,11 +96,15 @@ pub fn media_to_index(map: &HashMap<String, MediaRef>, order: &[String]) -> Medi
     index
 }
 
-fn insert_parsed(index: &mut MediaIndex, key: &str, media: &MediaRef) {
+fn parse_media_key(key: &str) -> Option<(i64, i32)> {
     let mut parts = key.splitn(2, ':');
-    let chat = parts.next().and_then(|s| s.parse().ok());
-    let message = parts.next().and_then(|s| s.parse().ok());
-    if let (Some(chat), Some(message)) = (chat, message) {
-        index.insert((chat, message), media.clone());
+    let chat = parts.next().and_then(|s| s.parse().ok())?;
+    let message = parts.next().and_then(|s| s.parse().ok())?;
+    Some((chat, message))
+}
+
+fn insert_parsed(index: &mut MediaIndex, key: &str, media: &MediaRef) {
+    if let Some(parsed) = parse_media_key(key) {
+        index.insert(parsed, media.clone());
     }
 }

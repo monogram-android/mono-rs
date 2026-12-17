@@ -509,19 +509,42 @@ pub fn media_index_needs_bounding(index: &MediaIndex) -> bool {
 
 #[hotpath::measure]
 pub fn bound_media_index(index: &mut MediaIndex) {
+    let len = index.len();
+    if len <= INSTANT_VIEW_CAP {
+        return;
+    }
     let mut kept = [0usize; 6];
-    let mut drop_keys = Vec::new();
-    for (key, media) in index.iter().rev() {
+    let mut keep = vec![true; len];
+    let mut any_drop = false;
+    let mut convert_to_owner: Vec<(usize, i64)> = Vec::new();
+    for (pos, (key, media)) in index.iter().enumerate().rev() {
         let class = persist_class(key, media);
         let slot = class.slot();
         if kept[slot] == class.cap() {
-            drop_keys.push(*key);
+            if media.kind != "webpage_owner"
+                && let Some(id) = media.webpage_id
+            {
+                convert_to_owner.push((pos, id));
+            } else {
+                keep[pos] = false;
+                any_drop = true;
+            }
         } else {
             kept[slot] += 1;
         }
     }
-    for key in drop_keys {
-        evict_media(index, key);
+    for (pos, id) in convert_to_owner {
+        if let Some((_, value)) = index.get_index_mut(pos) {
+            *value = webpage_owner(id);
+        }
+    }
+    if any_drop {
+        let mut pos = 0usize;
+        index.retain(|_, _| {
+            let k = keep[pos];
+            pos += 1;
+            k
+        });
     }
 }
 

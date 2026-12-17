@@ -5,7 +5,7 @@ use crate::session::fork_session;
 use crate::session_store::FileSessionStore;
 use crate::state::ClientData;
 use mono_proto_media::media::MediaIndex;
-use mono_proto_media::persistence::media_to_index;
+use mono_proto_media::persistence::media_into_index;
 use mono_proto_runtime::{scheduler, tcp};
 use mono_proto_session::{OsRandom, Snapshot};
 use mono_proto_types::collections::{HashMap, HashMapExt, HashSet, HashSetExt};
@@ -74,7 +74,7 @@ fn build_client(
     let (
         snapshot,
         user_id,
-        peers,
+        mut peers,
         updates,
         media,
         channel_pts,
@@ -90,7 +90,7 @@ fn build_client(
             let session = loaded.session;
             let mut media = match loaded.indexed_media {
                 Some(entries) => entries.into_iter().collect::<MediaIndex>(),
-                None => media_to_index(&session.media, &session.media_order),
+                None => media_into_index(session.media, session.media_order),
             };
             if mono_proto_media::media::media_index_needs_bounding(&media) {
                 mono_proto_media::media::bound_media_index(&mut media);
@@ -127,6 +127,17 @@ fn build_client(
             Default::default(),
         ),
     };
+    if peers.len() > crate::persist::MAX_PERSISTED_PEERS {
+        crate::persist::bound_peers(
+            &mut peers,
+            user_id,
+            &channel_pts,
+            &channel_recovery,
+            &channel_flood_until,
+            &media,
+        );
+    }
+    let home_session_id = snapshot.session_id;
     mono_proto_runtime::rpc::set_use_test_dc(test_dc);
     let media_snapshot = fork_session(&snapshot);
     let rpc_snapshot = fork_session(&snapshot);
@@ -167,10 +178,9 @@ fn build_client(
                 lane
             })
             .collect();
+    let should_auto_migrate = needs_cache_migration && !load_failed && !path.as_os_str().is_empty();
     let handle = CLIENTS.next_handle();
-    CLIENTS.lock().insert(
-        handle,
-        Arc::new(Client {
+    let client = Arc::new(Client {
             _session_key: mono_proto_storage::session_crypto::key_for(&path),
             connections,
             policy: mono_proto_runtime::transfer_policy::snapshot(),
@@ -197,7 +207,7 @@ fn build_client(
                 new_session,
                 home_snapshot: snapshot.clone(),
                 home_dc: snapshot.dc_id,
-                home_session_id: snapshot.session_id,
+                home_session_id,
                 home_auth_key: snapshot.auth_key.clone(),
                 home_salt: snapshot.server_salt,
                 home_time_offset: snapshot.time_offset_micros,
@@ -264,7 +274,10 @@ fn build_client(
             persist_wake: parking_lot::Condvar::new(),
             interactive_waiters: AtomicU64::new(0),
             active_update_request: Mutex::new(Default::default()),
-        }),
-    );
+        });
+    CLIENTS.lock().insert(handle, Arc::clone(&client));
+    if should_auto_migrate {
+        crate::persist::schedule_persist(&client, home_session_id);
+    }
     handle
 }

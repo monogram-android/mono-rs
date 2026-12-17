@@ -739,7 +739,7 @@ fn pump_batch<P: mono_proto_engine::RetryPolicy>(
     let mut next_index = bodies.len();
     let mut pending: Vec<(usize, RequestHandle<Vec<u8>>)> = Vec::with_capacity(bodies.len());
     let mut ids = Vec::with_capacity(bodies.len());
-    let mut pending_ids = std::collections::HashSet::with_capacity(bodies.len());
+    let mut pending_ids = crate::HashSet::default();
     for (index, body) in bodies.into_iter().enumerate() {
         let handle = engine
             .invoke(&RawMethod { body }, clock)

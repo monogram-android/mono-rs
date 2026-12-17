@@ -85,13 +85,13 @@ fn origin_payload_scope_tracks_lanes_retries_cancellation_and_recording_epochs()
         same_socket.sent(3, &raw);
         assert_eq!(
             measurement.totals.lock().pending_by_connection,
-            [(1, 3)].into()
+            [(1, 3)].into_iter().collect()
         );
         first.completed(2);
         drop(same_socket);
         assert_eq!(
             measurement.totals.lock().pending_by_connection,
-            [(1, 1)].into()
+            [(1, 1)].into_iter().collect()
         );
         std::thread::scope(|threads| {
             threads
@@ -111,7 +111,7 @@ fn origin_payload_scope_tracks_lanes_retries_cancellation_and_recording_epochs()
                     second.completed(5);
                     assert_eq!(
                         measurement.totals.lock().pending_by_connection,
-                        [(1, 1)].into()
+                        [(1, 1)].into_iter().collect()
                     );
                     second.sent(6, &initialized);
                     assert_eq!(measurement.totals.lock().current, 640);
@@ -123,7 +123,7 @@ fn origin_payload_scope_tracks_lanes_retries_cancellation_and_recording_epochs()
         assert_eq!(measurement.totals.lock().current, 128);
         assert_eq!(
             measurement.totals.lock().pending_by_connection,
-            [(1, 1)].into()
+            [(1, 1)].into_iter().collect()
         );
         drop(first);
         assert_eq!(measurement.totals.lock().current, 0);

@@ -179,7 +179,7 @@ fn write_atomic_file(
             } else {
                 attributed_span!(origin, "fsync")
             };
-            file.sync_all()?;
+            file.sync_data()?;
         }
         drop(file);
         fs::rename(&tmp, target)?;

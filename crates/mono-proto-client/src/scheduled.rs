@@ -6,7 +6,7 @@ use mono_proto_types::{
     MtprotoError,
     peers::{input_peer_from_cached, require_usable_peer},
 };
-use std::collections::HashSet;
+use mono_proto_types::collections::{HashSet, HashSetExt};
 
 pub fn refresh_media(
     state: &mut crate::state::ClientState,

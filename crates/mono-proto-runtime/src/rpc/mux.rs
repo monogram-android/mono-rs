@@ -1,11 +1,11 @@
 //! Multiplexed non-blocking MTProto session actor over `mio`.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
+use crate::{HashMap, HashMapExt};
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream as StdTcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -39,6 +39,9 @@ const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(60);
 const KEEPALIVE_DISCONNECT_DELAY_SECS: i32 = 75;
 const KEEPALIVE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(20);
 const ACK_COALESCE_THRESHOLD: usize = 16;
+const MAX_MUX_QUEUE_COUNT: usize = 256;
+const MAX_MUX_QUEUE_BYTES: usize = 16 * 1024 * 1024;
+const RESERVED_INTERACTIVE_SLOTS: usize = 16;
 
 struct ReplySlot {
     result: Mutex<Option<Result<(Vec<u8>, Snapshot), MtprotoError>>>,
@@ -88,12 +91,113 @@ struct PendingMuxRequest {
 enum MuxCommand {
     Submit {
         body: Vec<u8>,
+        class: crate::request_class::RequestClass,
         media_rpc: Option<u32>,
         deadline: Instant,
         reply: Arc<ReplySlot>,
     },
     SetCaughtUp(Option<Instant>),
     Shutdown,
+}
+
+impl MuxCommand {
+    fn payload_bytes(&self) -> usize {
+        match self {
+            MuxCommand::Submit { body, .. } => body.len(),
+            MuxCommand::SetCaughtUp(_) | MuxCommand::Shutdown => 0,
+        }
+    }
+
+    fn sort_priority(&self) -> u8 {
+        match self {
+            MuxCommand::Shutdown => 0,
+            MuxCommand::SetCaughtUp(_) => 1,
+            MuxCommand::Submit { class, .. } => 2 + class.priority(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct MuxQueueInner {
+    commands: Vec<MuxCommand>,
+    bytes: usize,
+    closed: bool,
+}
+
+struct MuxCommandQueue {
+    inner: Mutex<MuxQueueInner>,
+}
+
+impl MuxCommandQueue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(MuxQueueInner::default()),
+        })
+    }
+
+    fn push_control(&self, cmd: MuxCommand) {
+        let mut guard = self.inner.lock();
+        if matches!(cmd, MuxCommand::Shutdown) {
+            guard.closed = true;
+        }
+        guard.bytes = guard.bytes.saturating_add(cmd.payload_bytes());
+        guard.commands.push(cmd);
+    }
+
+    fn try_submit(
+        &self,
+        body: Vec<u8>,
+        class: crate::request_class::RequestClass,
+        media_rpc: Option<u32>,
+        deadline: Instant,
+        reply: Arc<ReplySlot>,
+    ) -> Result<(), MtprotoError> {
+        let is_background = matches!(
+            class,
+            crate::request_class::RequestClass::BackgroundRead
+                | crate::request_class::RequestClass::BackgroundMedia
+        );
+        let len = body.len();
+        let mut guard = self.inner.lock();
+        if guard.closed {
+            return Err(MtprotoError::Message("connection closed".into()));
+        }
+        let max_count = if is_background {
+            MAX_MUX_QUEUE_COUNT - RESERVED_INTERACTIVE_SLOTS
+        } else {
+            MAX_MUX_QUEUE_COUNT
+        };
+        let max_bytes = if is_background {
+            MAX_MUX_QUEUE_BYTES
+        } else {
+            MAX_MUX_QUEUE_BYTES * 2
+        };
+        if guard.commands.len() >= max_count || guard.bytes.saturating_add(len) > max_bytes {
+            return Err(MtprotoError::Message("session mux queue saturated".into()));
+        }
+        guard.bytes = guard.bytes.saturating_add(len);
+        guard.commands.push(MuxCommand::Submit {
+            body,
+            class,
+            media_rpc,
+            deadline,
+            reply,
+        });
+        Ok(())
+    }
+
+    fn drain_batch(&self) -> Vec<MuxCommand> {
+        let mut guard = self.inner.lock();
+        if guard.commands.is_empty() {
+            return Vec::new();
+        }
+        guard.bytes = 0;
+        let mut batch = std::mem::take(&mut guard.commands);
+        if batch.len() > 1 {
+            batch.sort_by_key(MuxCommand::sort_priority);
+        }
+        batch
+    }
 }
 
 struct MuxUpdatesInner {
@@ -110,7 +214,7 @@ struct MuxUpdatesShared {
 }
 
 struct MuxInner {
-    tx: Sender<MuxCommand>,
+    queue: Arc<MuxCommandQueue>,
     waker: Arc<Waker>,
     dc_id: i32,
     endpoint: String,
@@ -128,7 +232,7 @@ pub struct SessionMux {
 impl Drop for MuxInner {
     fn drop(&mut self) {
         self.dead.store(true, Ordering::Release);
-        let _ = self.tx.send(MuxCommand::Shutdown);
+        self.queue.push_control(MuxCommand::Shutdown);
         let _ = self.waker.wake();
     }
 }
@@ -192,7 +296,7 @@ impl SessionMux {
             return Err(Box::new(None));
         }
 
-        let (tx, rx) = mpsc::channel();
+        let queue = MuxCommandQueue::new();
         let dead = Arc::new(AtomicBool::new(false));
         let updates_shared = Arc::new(MuxUpdatesShared {
             inner: Mutex::new(MuxUpdatesInner {
@@ -206,7 +310,7 @@ impl SessionMux {
         });
         let mux = Self {
             inner: Arc::new(MuxInner {
-                tx,
+                queue: Arc::clone(&queue),
                 waker: Arc::clone(&waker),
                 dc_id,
                 endpoint: endpoint.clone(),
@@ -240,7 +344,7 @@ impl SessionMux {
                     last_io,
                     ping_sent,
                     updates_caught_up_at,
-                    rx,
+                    queue,
                     actor_dead,
                     actor_updates,
                 );
@@ -283,7 +387,7 @@ impl SessionMux {
 
     pub fn set_updates_caught_up_at(&self, at: Option<Instant>) {
         self.inner.updates.inner.lock().updates_caught_up_at = at;
-        let _ = self.inner.tx.send(MuxCommand::SetCaughtUp(at));
+        self.inner.queue.push_control(MuxCommand::SetCaughtUp(at));
         let _ = self.inner.waker.wake();
     }
 
@@ -328,15 +432,14 @@ impl SessionMux {
         }
         let reply = ReplySlot::new();
         let deadline = Instant::now() + timeout;
-        self.inner
-            .tx
-            .send(MuxCommand::Submit {
-                body,
-                media_rpc,
-                deadline,
-                reply: Arc::clone(&reply),
-            })
-            .map_err(|_| MtprotoError::Message("connection closed".into()))?;
+        let class = crate::request_class::current_class();
+        self.inner.queue.try_submit(
+            body,
+            class,
+            media_rpc,
+            deadline,
+            Arc::clone(&reply),
+        )?;
         let _ = self.inner.waker.wake();
         reply.wait(deadline)
     }
@@ -365,7 +468,7 @@ impl SessionMux {
 
     pub fn shutdown(&self) {
         self.inner.dead.store(true, Ordering::Release);
-        let _ = self.inner.tx.send(MuxCommand::Shutdown);
+        self.inner.queue.push_control(MuxCommand::Shutdown);
         let _ = self.inner.waker.wake();
         let _ = self.inner.readiness_socket.shutdown(std::net::Shutdown::Both);
     }
@@ -679,6 +782,10 @@ impl MuxActor {
                     guard.bytes += body.len();
                     guard.packets.push(UpdatePacket { body, origin });
                     self.updates.wake.notify_all();
+                } else {
+                    return Err(MtprotoError::Message(
+                        "updates queue overflow; recovery required".into(),
+                    ));
                 }
             }
             InboundEvent::AnswerAvailable { answer_msg_id } => {
@@ -812,7 +919,7 @@ fn run_mux_loop(
     last_io: Instant,
     ping_sent: Option<Instant>,
     updates_caught_up_at: Option<Instant>,
-    rx: Receiver<MuxCommand>,
+    queue: Arc<MuxCommandQueue>,
     dead: Arc<AtomicBool>,
     updates: Arc<MuxUpdatesShared>,
 ) {
@@ -857,10 +964,11 @@ fn run_mux_loop(
     }
 
     'actor: loop {
-        while let Ok(cmd) = rx.try_recv() {
+        for cmd in queue.drain_batch() {
             match cmd {
                 MuxCommand::Submit {
                     body,
+                    class: _,
                     media_rpc,
                     deadline,
                     reply,

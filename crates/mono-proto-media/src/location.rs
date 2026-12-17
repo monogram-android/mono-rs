@@ -97,7 +97,7 @@ impl FromIterator<((i64, i32), MediaRef)> for MediaIndex {
 
 /// Avatar `InputPeerPhotoFileLocation` cannot use hash 0 / min.
 /// https://core.telegram.org/api/min
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub fn fill_zero_peer_photo_hashes(
     media: &mut MediaIndex,
     peers: &HashMap<i64, crate::peers::CachedPeer>,
@@ -108,7 +108,7 @@ pub fn fill_zero_peer_photo_hashes(
 }
 
 /// Repair only the requested entry, without walking the whole media index.
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub fn fill_zero_peer_photo_hash(
     media: &mut MediaIndex,
     peers: &HashMap<i64, crate::peers::CachedPeer>,

@@ -1,4 +1,5 @@
 use super::*;
+use crate::request_class::RequestClass;
 use mono_proto::latest::api::UpdatesTooLongConstructor;
 use mono_proto_crypto::{AesCtr, Direction, MessageToEncrypt, decrypt_message, encrypt_message};
 use mono_proto_session::{OsRandom, Snapshot};
@@ -147,6 +148,133 @@ fn mux_handles_concurrent_out_of_order_rpcs_and_instant_updates() {
 
     let (updates, _) = mux.take_updates(Duration::from_secs(2)).unwrap();
     assert_eq!(updates.len(), 1);
+    mux.shutdown();
+    peer_thread.join().unwrap();
+}
+
+#[test]
+fn mux_command_queue_reserves_interactive_slots_under_background_saturation() {
+    let queue = MuxCommandQueue::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let bg_limit = MAX_MUX_QUEUE_COUNT - RESERVED_INTERACTIVE_SLOTS;
+
+    for i in 0..bg_limit {
+        let reply = ReplySlot::new();
+        queue
+            .try_submit(
+                vec![i as u8; 8],
+                RequestClass::BackgroundRead,
+                None,
+                deadline,
+                reply,
+            )
+            .expect("background request below reservation cap should be admitted");
+    }
+
+    let bg_rejected = queue.try_submit(
+        vec![1, 2, 3, 4],
+        RequestClass::BackgroundRead,
+        None,
+        deadline,
+        ReplySlot::new(),
+    );
+    assert!(bg_rejected.is_err(), "background read must be rejected at cap");
+
+    let media_rejected = queue.try_submit(
+        vec![1, 2, 3, 4],
+        RequestClass::BackgroundMedia,
+        None,
+        deadline,
+        ReplySlot::new(),
+    );
+    assert!(media_rejected.is_err(), "background media must be rejected at cap");
+
+    for _ in 0..RESERVED_INTERACTIVE_SLOTS {
+        queue
+            .try_submit(
+                vec![9, 9, 9, 9],
+                RequestClass::InteractiveWrite,
+                None,
+                deadline,
+                ReplySlot::new(),
+            )
+            .expect("interactive write must use reserved slots");
+    }
+
+    let full_rejected = queue.try_submit(
+        vec![9, 9, 9, 9],
+        RequestClass::InteractiveWrite,
+        None,
+        deadline,
+        ReplySlot::new(),
+    );
+    assert!(full_rejected.is_err(), "queue must reject interactive when completely full");
+}
+
+#[test]
+fn mux_updates_queue_overflow_returns_recovery_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+
+    let mut snapshot = Snapshot::new(2, &mut OsRandom).unwrap();
+    let auth_key = vec![7_u8; 256];
+    snapshot.auth_key = Some(auth_key.clone());
+
+    let session_id = snapshot.session_id;
+    let (keep_open_tx, keep_open_rx) = std::sync::mpsc::channel::<()>();
+    let peer_thread = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut header = [0_u8; 64];
+        stream.read_exact(&mut header).unwrap();
+        header.reverse();
+        let mut peer_obf = AesCtr::new(&header[8..40], &header[40..56]).unwrap();
+        let mut framing = PaddedIntermediate::default();
+
+        let base_id = ((SystemClock.unix_micros() / 1_000_000) << 32) | 1;
+        let upd = UpdatesTooLongConstructor::ID.to_le_bytes();
+        let pad = vec![0x33_u8; 12];
+        for i in 0..260_i64 {
+            let enc = encrypt_message(
+                &auth_key,
+                MessageToEncrypt {
+                    server_salt: 0,
+                    session_id,
+                    message_id: base_id + i * 4,
+                    sequence: (i * 2 + 1) as i32,
+                    body: &upd,
+                    padding: &pad,
+                },
+                Direction::ServerToClient,
+            )
+            .unwrap();
+            let mut wire = framing.encode(&enc).unwrap();
+            peer_obf.apply(&mut wire);
+            if stream.write_all(&wire).is_err() {
+                break;
+            }
+        }
+        let _ = stream.flush();
+        let _ = keep_open_rx.recv();
+    });
+
+    let transport = super::super::framing::open_live_addr(2, &addr, None, 5).unwrap();
+    let Ok(mux) = SessionMux::try_from_live(transport, &snapshot) else {
+        panic!("expected SessionMux");
+    };
+
+    let err = loop {
+        match mux.invoke(vec![1, 0, 0, 0], Duration::from_secs(5), None) {
+            Err(err) => break err,
+            Ok(_) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    assert!(
+        err.to_string().contains("updates queue overflow"),
+        "expected updates queue overflow error, got: {err}"
+    );
+    let _ = keep_open_tx.send(());
     mux.shutdown();
     peer_thread.join().unwrap();
 }

@@ -614,14 +614,14 @@ struct StoredPlain {
 }
 
 struct PlaintextCache {
-    sessions: std::collections::HashMap<i64, std::collections::VecDeque<(i64, StoredPlain)>>,
+    sessions: crate::HashMap<i64, std::collections::VecDeque<(i64, StoredPlain)>>,
     order: std::collections::VecDeque<i64>,
 }
 
 static PLAINTEXT_SENT: std::sync::LazyLock<std::sync::Mutex<PlaintextCache>> =
     std::sync::LazyLock::new(|| {
         std::sync::Mutex::new(PlaintextCache {
-            sessions: std::collections::HashMap::new(),
+            sessions: crate::HashMap::default(),
             order: std::collections::VecDeque::new(),
         })
     });

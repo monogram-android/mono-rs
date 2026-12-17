@@ -108,16 +108,19 @@ fn valid_dice_payload(
     emoticon: &str,
     scheduled: bool,
 ) -> bool {
+    #[derive(serde::Deserialize)]
+    struct DicePayload<'a> {
+        e: &'a str,
+        v: i64,
+    }
     let Some(payload) =
-        payload.and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok())
+        payload.and_then(|value| serde_json::from_str::<DicePayload<'_>>(value).ok())
     else {
         return false;
     };
     kind == Some("dice")
-        && payload["e"].as_str() == Some(emoticon)
-        && payload["v"]
-            .as_i64()
-            .is_some_and(|value| value > 0 || scheduled && value == 0)
+        && payload.e == emoticon
+        && (payload.v > 0 || scheduled && payload.v == 0)
 }
 
 #[cfg(test)]

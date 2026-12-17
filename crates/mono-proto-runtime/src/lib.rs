@@ -11,6 +11,7 @@ pub mod invoke_scope;
 pub mod download_metrics;
 pub mod main_policy;
 pub use auth::passkeys;
+pub mod pool;
 pub mod request_class;
 pub mod request_control;
 pub mod rpc;
@@ -26,7 +27,7 @@ pub mod upload_limits;
 
 pub use mono_proto_observability::perf;
 pub use mono_proto_storage::client_session;
-pub use mono_proto_types::collections::{HashMap, HashMapExt};
+pub use mono_proto_types::collections::{HashMap, HashMapExt, HashSet, HashSetExt};
 pub use mono_proto_types::error::MtprotoError;
 pub use mono_proto_types::init_connection::InitConnectionInfo;
 pub use mono_proto_types::{auth_types, collections, error, peers};

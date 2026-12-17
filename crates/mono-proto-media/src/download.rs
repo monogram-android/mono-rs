@@ -867,10 +867,12 @@ struct DestEntry {
 
 /// One writer per destination. The same thread may lock again when a home-DC
 /// download takes over a lane that already staged the same path.
-fn destination_locks() -> &'static Mutex<std::collections::HashMap<PathBuf, Arc<DestEntry>>> {
-    static LOCKS: std::sync::OnceLock<Mutex<std::collections::HashMap<PathBuf, Arc<DestEntry>>>> =
-        std::sync::OnceLock::new();
-    LOCKS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+fn destination_locks()
+-> &'static Mutex<mono_proto_types::collections::HashMap<PathBuf, Arc<DestEntry>>> {
+    static LOCKS: std::sync::OnceLock<
+        Mutex<mono_proto_types::collections::HashMap<PathBuf, Arc<DestEntry>>>,
+    > = std::sync::OnceLock::new();
+    LOCKS.get_or_init(|| Mutex::new(mono_proto_types::collections::HashMap::default()))
 }
 
 pub struct DestinationLock {

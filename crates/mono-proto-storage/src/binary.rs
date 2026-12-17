@@ -20,9 +20,27 @@ use std::io::{Read, Write};
 pub const BINARY_MAGIC: &[u8] = b"\x00MPB\x01";
 pub const HOT_BINARY_MAGIC: &[u8] = b"\x00MPB\x02";
 pub const CACHE_BINARY_MAGIC: &[u8] = b"\x00MPC\x01";
+pub const CACHE_SHARDED_MAGIC: &[u8] = b"\x00MPC\x02";
+pub const BINARY_JOURNAL_MAGIC: &[u8] = b"\x00MPJ\x01";
+pub const CACHE_SHARD_COUNT: usize = 16;
 
 const CACHE_FLAG_DEFLATE: u8 = 1 << 0;
 const MAX_CACHE_UNCOMPRESSED_BYTES: usize = 128 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug)]
+pub struct ColdShardMeta {
+    pub flags: u8,
+    pub offset: usize,
+    pub uncompressed_len: usize,
+    pub compressed_len: usize,
+    pub crc32: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct ColdCacheDirectory {
+    pub generation: i64,
+    pub shards: Vec<ColdShardMeta>,
+}
 
 pub enum MediaKeyRef<'a> {
     Pair(i64, i32),
@@ -234,20 +252,62 @@ fn encode_hot_tail(
         out.extend_from_slice(&dc_key.salt.to_le_bytes());
     }
 
-    let journal_bytes =
-        serde_json::to_vec(journal).map_err(|_| err("journal encoding failed"))?;
+    let mut journal_bytes = Vec::new();
+    encode_journal_into(journal, &mut journal_bytes)?;
     write_bytes(&journal_bytes, out)?;
     Ok(())
 }
 
-pub fn encode_cold_cache_into(
-    cold: &BorrowedColdCache<'_>,
+fn encode_journal_into(
+    journal: &UpdateJournal,
     out: &mut Vec<u8>,
 ) -> Result<(), SessionError> {
-    let raw_cap = 16 + cold.peers.len() * 14 + cold.media.len() * 72;
+    out.extend_from_slice(BINARY_JOURNAL_MAGIC);
+    out.extend_from_slice(&journal.account_generation.to_le_bytes());
+    out.extend_from_slice(&journal.next_batch_id.to_le_bytes());
+    write_u32(journal.batches.len(), out)?;
+    for batch in &journal.batches {
+        out.extend_from_slice(&batch.batch_id.to_le_bytes());
+        write_u32(batch.approx_bytes, out)?;
+        encode_updates(batch.cursor_after.as_ref(), out);
+        write_u32(batch.channel_pts_after.len(), out)?;
+        for &(chat_id, pts) in &batch.channel_pts_after {
+            out.extend_from_slice(&chat_id.to_le_bytes());
+            out.extend_from_slice(&pts.to_le_bytes());
+        }
+        let events_bytes =
+            serde_json::to_vec(&batch.events).map_err(|_| err("journal encoding failed"))?;
+        write_bytes(&events_bytes, out)?;
+    }
+    Ok(())
+}
+
+fn peer_shard(chat_id: i64) -> usize {
+    (chat_id.unsigned_abs() as usize) % CACHE_SHARD_COUNT
+}
+
+fn media_shard(key: &MediaKeyRef<'_>) -> usize {
+    match key {
+        MediaKeyRef::Pair(chat_id, _) => peer_shard(*chat_id),
+        MediaKeyRef::Str(raw) => {
+            if let Some((c_str, _)) = raw.split_once(':')
+                && let Ok(chat_id) = c_str.parse::<i64>()
+            {
+                return peer_shard(chat_id);
+            }
+            (crc32fast::hash(raw.as_bytes()) as usize) % CACHE_SHARD_COUNT
+        }
+    }
+}
+
+fn encode_cold_shard(
+    peers: &[(i64, &CachedPeer)],
+    media: &[(usize, &(MediaKeyRef<'_>, Cow<'_, MediaRef>))],
+) -> Result<(u8, u32, Vec<u8>, u32), SessionError> {
+    let raw_cap = 16 + peers.len() * 14 + media.len() * 72;
     let mut raw = Vec::with_capacity(raw_cap);
-    write_varuint(cold.peers.len() as u64, &mut raw);
-    for (&chat_id, peer) in cold.peers {
+    write_varuint(peers.len() as u64, &mut raw);
+    for &(chat_id, peer) in peers {
         let kind_bits = match peer.kind {
             PeerKind::User => 0_u8,
             PeerKind::Chat => 1_u8,
@@ -274,8 +334,9 @@ pub fn encode_cold_cache_into(
         }
     }
 
-    write_varuint(cold.media.len() as u64, &mut raw);
-    for (key, media) in &cold.media {
+    write_varuint(media.len() as u64, &mut raw);
+    for &(orig_idx, (key, entry)) in media {
+        write_varuint(orig_idx as u64, &mut raw);
         match key {
             MediaKeyRef::Pair(chat_id, msg_id) => {
                 raw.push(0);
@@ -287,13 +348,14 @@ pub fn encode_cold_cache_into(
                 write_str_v2(text, &mut raw)?;
             }
         }
-        encode_media_ref_v2(media, &mut raw)?;
+        encode_media_ref_v2(entry, &mut raw)?;
     }
 
     if raw.len() > MAX_CACHE_UNCOMPRESSED_BYTES {
-        return Err(err("cold cache exceeds maximum size"));
+        return Err(err("cold cache shard exceeds maximum size"));
     }
-    let uncompressed_len = u32::try_from(raw.len()).map_err(|_| err("cold cache length overflow"))?;
+    let uncompressed_len =
+        u32::try_from(raw.len()).map_err(|_| err("cold cache length overflow"))?;
     let mut encoder = DeflateEncoder::new(Vec::with_capacity(raw.len() / 2), Compression::fast());
     encoder
         .write_all(&raw)
@@ -302,14 +364,57 @@ pub fn encode_cold_cache_into(
         .finish()
         .map_err(|_| err("cold cache compression finish failed"))?;
 
-    let use_deflate = compressed.len() < raw.len();
-    let payload = if use_deflate { &compressed } else { &raw };
-    out.reserve(CACHE_BINARY_MAGIC.len() + 13 + payload.len());
-    out.extend_from_slice(CACHE_BINARY_MAGIC);
-    out.push(u8::from(use_deflate));
+    let (flags, payload) = if compressed.len() < raw.len() {
+        (CACHE_FLAG_DEFLATE, compressed)
+    } else {
+        (0_u8, raw)
+    };
+    let crc = crc32fast::hash(&payload);
+    Ok((flags, uncompressed_len, payload, crc))
+}
+
+pub fn encode_cold_cache_into(
+    cold: &BorrowedColdCache<'_>,
+    out: &mut Vec<u8>,
+) -> Result<(), SessionError> {
+    let mut peer_shards: [Vec<(i64, &CachedPeer)>; CACHE_SHARD_COUNT] = Default::default();
+    for (&chat_id, peer) in cold.peers {
+        peer_shards[peer_shard(chat_id)].push((chat_id, peer));
+    }
+    let mut media_shards: [Vec<(usize, &(MediaKeyRef<'_>, Cow<'_, MediaRef>))>; CACHE_SHARD_COUNT] =
+        Default::default();
+    for (idx, item) in cold.media.iter().enumerate() {
+        media_shards[media_shard(&item.0)].push((idx, item));
+    }
+
+    let mut encoded_shards = Vec::with_capacity(CACHE_SHARD_COUNT);
+    let mut total_payload_bytes = 0_usize;
+    let mut total_uncompressed_bytes = 0_usize;
+    for idx in 0..CACHE_SHARD_COUNT {
+        let shard = encode_cold_shard(&peer_shards[idx], &media_shards[idx])?;
+        total_uncompressed_bytes = total_uncompressed_bytes.saturating_add(shard.1 as usize);
+        if total_uncompressed_bytes > MAX_CACHE_UNCOMPRESSED_BYTES {
+            return Err(err("cold cache exceeds maximum size"));
+        }
+        total_payload_bytes = total_payload_bytes.saturating_add(shard.2.len());
+        encoded_shards.push(shard);
+    }
+
+    out.reserve(CACHE_SHARDED_MAGIC.len() + 9 + CACHE_SHARD_COUNT * 13 + total_payload_bytes);
+    out.extend_from_slice(CACHE_SHARDED_MAGIC);
     out.extend_from_slice(&cold.account_generation.to_le_bytes());
-    out.extend_from_slice(&uncompressed_len.to_le_bytes());
-    out.extend_from_slice(payload);
+    out.push(CACHE_SHARD_COUNT as u8);
+    for &(flags, uncompressed_len, ref payload, crc) in &encoded_shards {
+        let compressed_len =
+            u32::try_from(payload.len()).map_err(|_| err("cold cache shard length overflow"))?;
+        out.push(flags);
+        out.extend_from_slice(&uncompressed_len.to_le_bytes());
+        out.extend_from_slice(&compressed_len.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+    }
+    for (_, _, payload, _) in encoded_shards {
+        out.extend_from_slice(&payload);
+    }
     Ok(())
 }
 
@@ -1142,11 +1247,143 @@ pub fn decode_hot_session(bytes: &[u8]) -> Result<ClientSession, SessionError> {
     })
 }
 
+pub fn decode_cold_cache_directory(
+    bytes: &[u8],
+    expected_account_generation: i64,
+) -> Result<ColdCacheDirectory, SessionError> {
+    if !bytes.starts_with(CACHE_SHARDED_MAGIC) {
+        return Err(err("missing sharded binary cache magic"));
+    }
+    let mut r = Reader {
+        buf: &bytes[CACHE_SHARDED_MAGIC.len()..],
+    };
+    let generation = r.i64()?;
+    if generation != expected_account_generation {
+        return Err(err("binary cache account generation mismatch"));
+    }
+    let shard_count = r.u8()? as usize;
+    if shard_count == 0 || shard_count > 64 {
+        return Err(err("invalid shard count in binary cache"));
+    }
+    let mut shards = Vec::with_capacity(shard_count);
+    let mut offset = CACHE_SHARDED_MAGIC.len() + 9 + shard_count * 13;
+    let mut total_uncompressed = 0_usize;
+    for _ in 0..shard_count {
+        let flags = r.u8()?;
+        if (flags & !CACHE_FLAG_DEFLATE) != 0 {
+            return Err(err("invalid binary cache flags"));
+        }
+        let uncompressed_len = r.u32()? as usize;
+        let compressed_len = r.u32()? as usize;
+        let crc32 = r.u32()?;
+        total_uncompressed = total_uncompressed.saturating_add(uncompressed_len);
+        if total_uncompressed > MAX_CACHE_UNCOMPRESSED_BYTES
+            || offset.saturating_add(compressed_len) > bytes.len()
+        {
+            return Err(err("binary cache shard out of bounds"));
+        }
+        shards.push(ColdShardMeta {
+            flags,
+            offset,
+            uncompressed_len,
+            compressed_len,
+            crc32,
+        });
+        offset += compressed_len;
+    }
+    if offset != bytes.len() {
+        return Err(err("trailing bytes in sharded binary cache"));
+    }
+    Ok(ColdCacheDirectory { generation, shards })
+}
+
+pub fn decode_cold_cache_shard(
+    bytes: &[u8],
+    dir: &ColdCacheDirectory,
+    shard_index: usize,
+    preserve_indexed: bool,
+) -> Result<DecodedColdCache, SessionError> {
+    let mut ordered = decode_cold_cache_shard_ordered(bytes, dir, shard_index, preserve_indexed)?;
+    if let Some(indexed) = ordered.media_indexed.as_mut() {
+        indexed.sort_by_key(|(idx, _)| *idx);
+    }
+    ordered.media_order.sort_by_key(|(idx, _)| *idx);
+    Ok(DecodedColdCache {
+        peers: ordered.peers,
+        media: ordered.media,
+        media_order: ordered.media_order.into_iter().map(|(_, k)| k).collect(),
+        media_indexed: ordered
+            .media_indexed
+            .map(|v| v.into_iter().map(|(_, item)| item).collect()),
+    })
+}
+
+struct OrderedShardCache {
+    peers: HashMap<i64, CachedPeer>,
+    media: HashMap<String, MediaRef>,
+    media_order: Vec<(usize, String)>,
+    media_indexed: Option<Vec<(usize, ((i64, i32), MediaRef))>>,
+}
+
+fn decode_cold_cache_shard_ordered(
+    bytes: &[u8],
+    dir: &ColdCacheDirectory,
+    shard_index: usize,
+    preserve_indexed: bool,
+) -> Result<OrderedShardCache, SessionError> {
+    let meta = dir
+        .shards
+        .get(shard_index)
+        .ok_or_else(|| err("shard index out of bounds"))?;
+    let payload = &bytes[meta.offset..meta.offset + meta.compressed_len];
+    if crc32fast::hash(payload) != meta.crc32 {
+        return Err(err("binary cache shard checksum mismatch"));
+    }
+    decode_cold_payload(payload, meta.flags, meta.uncompressed_len, preserve_indexed, true)
+}
+
 pub fn decode_cold_cache(
     bytes: &[u8],
     expected_account_generation: i64,
     preserve_indexed: bool,
 ) -> Result<DecodedColdCache, SessionError> {
+    if bytes.starts_with(CACHE_SHARDED_MAGIC) {
+        let dir = decode_cold_cache_directory(bytes, expected_account_generation)?;
+        let mut peers = HashMap::new();
+        let mut media = HashMap::new();
+        let mut media_order = Vec::new();
+        let mut media_indexed = preserve_indexed.then(Vec::new);
+        let mut intact_shards = 0_usize;
+        for shard_idx in 0..dir.shards.len() {
+            match decode_cold_cache_shard_ordered(bytes, &dir, shard_idx, preserve_indexed) {
+                Ok(shard) => {
+                    intact_shards += 1;
+                    peers.extend(shard.peers);
+                    media.extend(shard.media);
+                    media_order.extend(shard.media_order);
+                    if let (Some(dst), Some(src)) = (media_indexed.as_mut(), shard.media_indexed) {
+                        dst.extend(src);
+                    }
+                }
+                Err(_) => {
+                    crate::perf::count("session_load.cache_shard_corrupt");
+                }
+            }
+        }
+        if intact_shards == 0 {
+            return Err(err("all binary cache shards corrupt"));
+        }
+        media_order.sort_by_key(|(idx, _)| *idx);
+        if let Some(indexed) = media_indexed.as_mut() {
+            indexed.sort_by_key(|(idx, _)| *idx);
+        }
+        return Ok(DecodedColdCache {
+            peers,
+            media,
+            media_order: media_order.into_iter().map(|(_, k)| k).collect(),
+            media_indexed: media_indexed.map(|v| v.into_iter().map(|(_, item)| item).collect()),
+        });
+    }
     if !bytes.starts_with(CACHE_BINARY_MAGIC) {
         return Err(err("missing binary cache magic"));
     }
@@ -1165,10 +1402,27 @@ pub fn decode_cold_cache(
     if uncompressed_len > MAX_CACHE_UNCOMPRESSED_BYTES {
         return Err(err("binary cache exceeds maximum uncompressed size"));
     }
+    let ordered = decode_cold_payload(r.buf, flags, uncompressed_len, preserve_indexed, false)?;
+    Ok(DecodedColdCache {
+        peers: ordered.peers,
+        media: ordered.media,
+        media_order: ordered.media_order.into_iter().map(|(_, k)| k).collect(),
+        media_indexed: ordered
+            .media_indexed
+            .map(|v| v.into_iter().map(|(_, item)| item).collect()),
+    })
+}
 
+fn decode_cold_payload(
+    payload: &[u8],
+    flags: u8,
+    uncompressed_len: usize,
+    preserve_indexed: bool,
+    sharded: bool,
+) -> Result<OrderedShardCache, SessionError> {
     let decompressed_buf;
     let inner = if (flags & CACHE_FLAG_DEFLATE) != 0 {
-        let mut decoder = DeflateDecoder::new(r.buf).take((uncompressed_len as u64) + 1);
+        let mut decoder = DeflateDecoder::new(payload).take((uncompressed_len as u64) + 1);
         let mut out = Vec::with_capacity(uncompressed_len);
         decoder
             .read_to_end(&mut out)
@@ -1179,10 +1433,10 @@ pub fn decode_cold_cache(
         decompressed_buf = out;
         &decompressed_buf[..]
     } else {
-        if r.buf.len() != uncompressed_len {
+        if payload.len() != uncompressed_len {
             return Err(err("binary cache raw size mismatch"));
         }
-        r.buf
+        payload
     };
 
     let mut cr = Reader { buf: inner };
@@ -1238,17 +1492,22 @@ pub fn decode_cold_cache(
         Vec::with_capacity(media_count)
     };
 
-    for _ in 0..media_count {
+    for local_idx in 0..media_count {
+        let orig_idx = if sharded {
+            usize::try_from(cr.varuint()?).map_err(|_| err("media order overflow"))?
+        } else {
+            local_idx
+        };
         match cr.u8()? {
             0 => {
                 let chat_id = cr.i64()?;
                 let msg_id = cr.i32()?;
                 let entry = decode_media_ref_v2(&mut cr)?;
                 if let Some(indexed) = media_indexed.as_mut() {
-                    indexed.push(((chat_id, msg_id), entry));
+                    indexed.push((orig_idx, ((chat_id, msg_id), entry)));
                 } else {
                     let key = format!("{chat_id}:{msg_id}");
-                    media_order.push(key.clone());
+                    media_order.push((orig_idx, key.clone()));
                     media.insert(key, entry);
                 }
             }
@@ -1261,10 +1520,10 @@ pub fn decode_cold_cache(
                         parts.next().and_then(|s| s.parse::<i64>().ok()),
                         parts.next().and_then(|s| s.parse::<i32>().ok()),
                     ) {
-                        indexed.push(((c, m), entry));
+                        indexed.push((orig_idx, ((c, m), entry)));
                     }
                 } else {
-                    media_order.push(key.clone());
+                    media_order.push((orig_idx, key.clone()));
                     media.insert(key, entry);
                 }
             }
@@ -1276,7 +1535,7 @@ pub fn decode_cold_cache(
         return Err(err("trailing bytes in binary cache"));
     }
 
-    Ok(DecodedColdCache {
+    Ok(OrderedShardCache {
         peers,
         media,
         media_order,
@@ -1378,8 +1637,7 @@ fn decode_hot_tail(r: &mut Reader<'_>) -> Result<HotTail, SessionError> {
 
     let journal_len = r.u32()? as usize;
     let journal_bytes = r.take(journal_len)?;
-    let journal: UpdateJournal =
-        serde_json::from_slice(journal_bytes).map_err(|_| err("invalid journal in binary session"))?;
+    let journal = decode_journal(journal_bytes)?;
 
     if !r.buf.is_empty() {
         return Err(err("trailing bytes in binary session"));
@@ -1397,6 +1655,48 @@ fn decode_hot_tail(r: &mut Reader<'_>) -> Result<HotTail, SessionError> {
         dc_auth_keys,
         journal,
     })
+}
+
+fn decode_journal(bytes: &[u8]) -> Result<UpdateJournal, SessionError> {
+    if !bytes.starts_with(BINARY_JOURNAL_MAGIC) {
+        return serde_json::from_slice(bytes).map_err(|_| err("invalid journal in binary session"));
+    }
+    let mut r = Reader {
+        buf: &bytes[BINARY_JOURNAL_MAGIC.len()..],
+    };
+    let account_generation = r.i64()?;
+    let next_batch_id = r.i64()?;
+    let count = r.count(17)?;
+    let mut batches = VecDeque::with_capacity(count);
+    for _ in 0..count {
+        let batch_id = r.i64()?;
+        let approx_bytes = r.u32()? as usize;
+        let cursor_after = decode_updates(&mut r)?;
+        let cpts_count = r.count(12)?;
+        let mut channel_pts_after = Vec::with_capacity(cpts_count);
+        for _ in 0..cpts_count {
+            channel_pts_after.push((r.i64()?, r.i32()?));
+        }
+        let events_len = r.u32()? as usize;
+        let events_bytes = r.take(events_len)?;
+        let events = serde_json::from_slice(events_bytes)
+            .map_err(|_| err("invalid journal batch events in binary session"))?;
+        batches.push_back(crate::update_journal::DurableBatch {
+            batch_id,
+            events,
+            cursor_after,
+            channel_pts_after,
+            approx_bytes,
+        });
+    }
+    if !r.buf.is_empty() {
+        return Err(err("trailing bytes in binary journal"));
+    }
+    let mut journal = UpdateJournal::default();
+    journal.account_generation = account_generation;
+    journal.next_batch_id = next_batch_id;
+    journal.batches = batches;
+    Ok(journal)
 }
 
 fn decode_snapshot(r: &mut Reader<'_>) -> Result<Snapshot, SessionError> {

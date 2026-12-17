@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
+use crate::{HashMap, HashMapExt};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 

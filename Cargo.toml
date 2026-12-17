@@ -15,14 +15,18 @@ cipher = "0.5"
 crc32fast = "1.4"
 ctr = "0.10"
 getrandom = "0.4"
-flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
 hotpath = "0.32"
 num-bigint = "0.5"
 num-integer = "0.1"
 num-traits = "0.2"
+parking_lot = "0.13"
 proptest = "1.6"
-rsa = { version = "0.9", default-features = false, features = ["std", "pem"] }
+rapidhash = "4"
+rayon = "1.10"
+rsa = { version = "0.10", default-features = false, features = ["std", "encoding"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 sha1 = "0.11"
 sha2 = "0.11"
 subtle = "2.6"
@@ -50,3 +54,6 @@ format_collect = "allow"
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+panic = "unwind"
+debug = 0
+strip = "symbols"

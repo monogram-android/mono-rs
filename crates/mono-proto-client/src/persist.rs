@@ -1,5 +1,4 @@
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::AtomicU32;
@@ -31,8 +30,8 @@ use crate::state::{ClientData, ClientState};
 /// Orders session file writes without holding the home RPC lane, and remembers
 /// the last committed save per session file. A process-wide counter is wrong:
 /// another client's save would make this file look stale and skip its write.
-static PERSIST_ORDER: LazyLock<Mutex<HashMap<PathBuf, Arc<AtomicU64>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static PERSIST_ORDER: LazyLock<Mutex<MonoHashMap<PathBuf, Arc<AtomicU64>>>> =
+    LazyLock::new(|| Mutex::new(MonoHashMap::default()));
 // Disk writes serialize independently from generation lookups. Snapshot capture
 // holds the main lane and must never wait for another writer's fsync.
 static PERSIST_WRITE: Mutex<()> = Mutex::new(());

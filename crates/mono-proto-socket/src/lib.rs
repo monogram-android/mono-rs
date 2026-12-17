@@ -561,34 +561,75 @@ pub(crate) fn sort_connect_addrs(
 }
 
 const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
+const NEGATIVE_DNS_CACHE_TTL: Duration = Duration::from_secs(10);
 const DNS_CACHE_MAX_ENTRIES: usize = 128;
+const MAX_DNS_WORKERS: usize = 4;
+const MAX_CONNECT_CANDIDATES: usize = 8;
+const MAX_CONCURRENT_CONNECTS: usize = 4;
 
 struct DnsCacheEntry {
-    addrs: Vec<std::net::SocketAddr>,
+    result: Result<Vec<std::net::SocketAddr>, String>,
     expires_at: std::time::Instant,
 }
 
-static DNS_CACHE: std::sync::LazyLock<
-    parking_lot::Mutex<std::collections::HashMap<String, DnsCacheEntry>>,
-> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+struct DnsInflight {
+    done: parking_lot::Mutex<Option<Result<Vec<std::net::SocketAddr>, String>>>,
+    wake: parking_lot::Condvar,
+}
 
-fn lookup_dns_cached(address: &str) -> Option<Vec<std::net::SocketAddr>> {
+static DNS_CACHE: std::sync::LazyLock<
+    parking_lot::Mutex<rapidhash::fast::RapidHashMap<String, DnsCacheEntry>>,
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(rapidhash::fast::RapidHashMap::default()));
+
+static DNS_INFLIGHT: std::sync::LazyLock<
+    parking_lot::Mutex<rapidhash::fast::RapidHashMap<String, std::sync::Arc<DnsInflight>>>,
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(rapidhash::fast::RapidHashMap::default()));
+
+static DNS_ACTIVE_WORKERS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+struct DnsWorkerGuard;
+
+impl Drop for DnsWorkerGuard {
+    fn drop(&mut self) {
+        DNS_ACTIVE_WORKERS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_dns_worker() -> Option<DnsWorkerGuard> {
+    let mut current = DNS_ACTIVE_WORKERS.load(std::sync::atomic::Ordering::Acquire);
+    while current < MAX_DNS_WORKERS {
+        match DNS_ACTIVE_WORKERS.compare_exchange_weak(
+            current,
+            current + 1,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        ) {
+            Ok(_) => return Some(DnsWorkerGuard),
+            Err(observed) => current = observed,
+        }
+    }
+    None
+}
+
+fn lookup_dns_cached(address: &str) -> Option<Result<Vec<std::net::SocketAddr>, String>> {
     let now = std::time::Instant::now();
     let mut cache = DNS_CACHE.lock();
     if let Some(entry) = cache.get(address) {
         if entry.expires_at > now {
-            return Some(entry.addrs.clone());
+            return Some(entry.result.clone());
         }
         cache.remove(address);
     }
     None
 }
 
-fn store_dns_cached(address: &str, addrs: &[std::net::SocketAddr]) {
-    if addrs.is_empty() {
-        return;
-    }
+fn store_dns_cached(address: &str, result: Result<Vec<std::net::SocketAddr>, String>) {
     let now = std::time::Instant::now();
+    let ttl = match &result {
+        Ok(addrs) if !addrs.is_empty() => DNS_CACHE_TTL,
+        _ => NEGATIVE_DNS_CACHE_TTL,
+    };
     let mut cache = DNS_CACHE.lock();
     cache.retain(|_, entry| entry.expires_at > now);
     if cache.len() >= DNS_CACHE_MAX_ENTRIES
@@ -602,8 +643,8 @@ fn store_dns_cached(address: &str, addrs: &[std::net::SocketAddr]) {
     cache.insert(
         address.to_owned(),
         DnsCacheEntry {
-            addrs: addrs.to_vec(),
-            expires_at: now + DNS_CACHE_TTL,
+            result,
+            expires_at: now + ttl,
         },
     );
 }
@@ -619,37 +660,78 @@ fn resolve_connect_addrs(
         return sort_connect_addrs(vec![sock], allow_ipv6, prefer_ipv6);
     }
     if let Some(cached) = lookup_dns_cached(address) {
-        return sort_connect_addrs(cached, allow_ipv6, prefer_ipv6);
+        return match cached {
+            Ok(addrs) => sort_connect_addrs(addrs, allow_ipv6, prefer_ipv6),
+            Err(msg) => Err(ProxyError::Handshake(msg)),
+        };
     }
-    let owned = address.to_owned();
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    std::thread::Builder::new()
-        .name("mono-dns".into())
-        .spawn(move || {
-            let res = owned
-                .to_socket_addrs()
-                .map(|iter| iter.collect::<Vec<std::net::SocketAddr>>());
-            let _ = tx.send(res);
-        })
-        .map_err(ProxyError::Io)?;
+
+    let (inflight, is_leader) = {
+        let mut map = DNS_INFLIGHT.lock();
+        if let Some(existing) = map.get(address) {
+            (std::sync::Arc::clone(existing), false)
+        } else {
+            let entry = std::sync::Arc::new(DnsInflight {
+                done: parking_lot::Mutex::new(None),
+                wake: parking_lot::Condvar::new(),
+            });
+            map.insert(address.to_owned(), std::sync::Arc::clone(&entry));
+            (entry, true)
+        }
+    };
+
+    if is_leader {
+        let worker_guard = try_acquire_dns_worker();
+        if worker_guard.is_none() {
+            let msg = "proxy DNS worker cap reached".to_owned();
+            *inflight.done.lock() = Some(Err(msg.clone()));
+            inflight.wake.notify_all();
+            DNS_INFLIGHT.lock().remove(address);
+            return Err(ProxyError::Handshake(msg));
+        }
+        let owned = address.to_owned();
+        let inflight_worker = std::sync::Arc::clone(&inflight);
+        let spawned = std::thread::Builder::new()
+            .name("mono-dns".into())
+            .spawn(move || {
+                let _guard = worker_guard;
+                let res = owned
+                    .to_socket_addrs()
+                    .map(|iter| iter.collect::<Vec<std::net::SocketAddr>>())
+                    .map_err(|err| err.to_string());
+                store_dns_cached(&owned, res.clone());
+                *inflight_worker.done.lock() = Some(res);
+                inflight_worker.wake.notify_all();
+                DNS_INFLIGHT.lock().remove(&owned);
+            });
+        if let Err(err) = spawned {
+            let msg = err.to_string();
+            *inflight.done.lock() = Some(Err(msg.clone()));
+            inflight.wake.notify_all();
+            DNS_INFLIGHT.lock().remove(address);
+            return Err(ProxyError::Io(err));
+        }
+    }
+
     let dns_deadline = std::time::Instant::now() + timeout.min(Duration::from_secs(10));
+    let mut done = inflight.done.lock();
     loop {
+        if let Some(res) = done.as_ref() {
+            return match res {
+                Ok(resolved) => sort_connect_addrs(resolved.clone(), allow_ipv6, prefer_ipv6),
+                Err(msg) => Err(ProxyError::Handshake(msg.clone())),
+            };
+        }
+        drop(done);
         check()?;
         let now = std::time::Instant::now();
         if now >= dns_deadline {
             return Err(ProxyError::Handshake("proxy DNS resolution timed out".into()));
         }
         let slice = (dns_deadline - now).min(Duration::from_millis(50));
-        match rx.recv_timeout(slice) {
-            Ok(Ok(resolved)) => {
-                store_dns_cached(address, &resolved);
-                return sort_connect_addrs(resolved, allow_ipv6, prefer_ipv6);
-            }
-            Ok(Err(err)) => return Err(ProxyError::Io(err)),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(ProxyError::Handshake("proxy DNS worker exited".into()));
-            }
+        done = inflight.done.lock();
+        if done.is_none() {
+            let _ = inflight.wake.wait_for(&mut done, slice);
         }
     }
 }
@@ -664,6 +746,8 @@ fn connect_candidates(
         return TcpStream::connect_timeout(&candidates[0], timeout).map_err(ProxyError::Io);
     }
     const HAPPY_EYEBALLS_STAGGER: Duration = Duration::from_millis(250);
+    let capped_len = candidates.len().min(MAX_CONNECT_CANDIDATES);
+    let candidates = &candidates[..capped_len];
     let deadline = std::time::Instant::now() + timeout;
     let (tx, rx) = std::sync::mpsc::channel::<Result<TcpStream, std::io::Error>>();
     let won = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -678,7 +762,11 @@ fn connect_candidates(
         if now >= deadline && in_flight == 0 {
             break;
         }
-        if next_idx < candidates.len() && now >= next_launch_at && now < deadline {
+        if next_idx < candidates.len()
+            && in_flight < MAX_CONCURRENT_CONNECTS
+            && now >= next_launch_at
+            && now < deadline
+        {
             let addr = candidates[next_idx];
             next_idx += 1;
             let remaining = deadline.saturating_duration_since(now);

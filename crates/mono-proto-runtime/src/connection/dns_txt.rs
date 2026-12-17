@@ -257,7 +257,51 @@ fn fetch_home_options(
     Err(last_err.unwrap_or_else(|| MtprotoError::Message("backup getConfig failed".into())))
 }
 
+struct DohInflight {
+    done: parking_lot::Mutex<Option<Result<Vec<TxtEndpoint>, String>>>,
+    wake: parking_lot::Condvar,
+}
+
+static DOH_INFLIGHT: std::sync::LazyLock<parking_lot::Mutex<Option<std::sync::Arc<DohInflight>>>> =
+    std::sync::LazyLock::new(|| parking_lot::Mutex::new(None));
+
 fn fetch_doh_txt_endpoints() -> Result<Vec<TxtEndpoint>, MtprotoError> {
+    let (inflight, is_leader) = {
+        let mut slot = DOH_INFLIGHT.lock();
+        if let Some(existing) = slot.as_ref() {
+            (std::sync::Arc::clone(existing), false)
+        } else {
+            let entry = std::sync::Arc::new(DohInflight {
+                done: parking_lot::Mutex::new(None),
+                wake: parking_lot::Condvar::new(),
+            });
+            *slot = Some(std::sync::Arc::clone(&entry));
+            (entry, true)
+        }
+    };
+    if !is_leader {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        let mut done = inflight.done.lock();
+        while done.is_none() {
+            if inflight.wake.wait_until(&mut done, deadline).timed_out() {
+                return Err(MtprotoError::Message("DoH TXT resolution timed out".into()));
+            }
+        }
+        return match done.as_ref().expect("set before wake") {
+            Ok(endpoints) => Ok(endpoints.clone()),
+            Err(msg) => Err(MtprotoError::Message(msg.clone())),
+        };
+    }
+
+    let result = fetch_doh_txt_endpoints_uncached();
+    let stored = result.as_ref().map_err(ToString::to_string).cloned();
+    *inflight.done.lock() = Some(stored);
+    inflight.wake.notify_all();
+    *DOH_INFLIGHT.lock() = None;
+    result
+}
+
+fn fetch_doh_txt_endpoints_uncached() -> Result<Vec<TxtEndpoint>, MtprotoError> {
     let domain = if crate::dc::use_test_dc() {
         "tapv3.stel.com"
     } else {

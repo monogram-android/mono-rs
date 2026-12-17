@@ -7,11 +7,12 @@ license = "GPL-3.0-only"
 publish = false
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 thiserror = "2"
 mono-proto-crypto = { path = "../mono-proto-crypto" }
 mono-proto-transport = { path = "../mono-proto-transport" }
-parking_lot = "0.12"
+parking_lot.workspace = true
+rapidhash.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-platform-verifier = "0.7"
 

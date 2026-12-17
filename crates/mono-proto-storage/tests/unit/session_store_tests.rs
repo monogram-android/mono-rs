@@ -519,3 +519,51 @@ fn split_hot_and_compressed_cold_cache_round_trip_and_migration() {
     assert!(!store.path.exists());
     assert!(!cache_file.exists());
 }
+
+#[test]
+fn sharded_cold_cache_supports_lazy_shard_decode_and_rejects_corrupt_shard() {
+    let mut peers = HashMap::new();
+    for id in 1_i64..=64 {
+        peers.insert(
+            id,
+            crate::peers::CachedPeer {
+                kind: crate::peers::PeerKind::User,
+                id,
+                access_hash: id * 17,
+                min_hash: false,
+            },
+        );
+    }
+    let cold = crate::binary::BorrowedColdCache {
+        account_generation: 77,
+        peers: &peers,
+        media: Vec::new(),
+    };
+    let mut encoded = Vec::new();
+    crate::binary::encode_cold_cache_into(&cold, &mut encoded).unwrap();
+    assert!(encoded.starts_with(crate::binary::CACHE_SHARDED_MAGIC));
+
+    let dir = crate::binary::decode_cold_cache_directory(&encoded, 77).unwrap();
+    assert_eq!(dir.shards.len(), crate::binary::CACHE_SHARD_COUNT);
+    let shard_zero = crate::binary::decode_cold_cache_shard(&encoded, &dir, 0, false).unwrap();
+    assert_eq!(shard_zero.peers.len(), 4);
+    assert!(shard_zero.peers.contains_key(&16));
+
+    // Flip one byte in shard 0 payload and verify CRC32 rejects that shard while
+    // full cold-cache decode salvages the remaining 15 intact shards.
+    let mut corrupted = encoded.clone();
+    let byte_pos = dir.shards[0].offset;
+    corrupted[byte_pos] ^= 0xFF;
+    assert!(crate::binary::decode_cold_cache_shard(&corrupted, &dir, 0, false).is_err());
+    let salvaged = crate::binary::decode_cold_cache(&corrupted, 77, false).unwrap();
+    assert_eq!(salvaged.peers.len(), 60);
+
+    let mut all_corrupted = encoded.clone();
+    for entry in &dir.shards {
+        all_corrupted[entry.offset] ^= 0xFF;
+    }
+    assert!(crate::binary::decode_cold_cache(&all_corrupted, 77, false).is_err());
+
+    let full = crate::binary::decode_cold_cache(&encoded, 77, false).unwrap();
+    assert_eq!(full.peers.len(), 64);
+}

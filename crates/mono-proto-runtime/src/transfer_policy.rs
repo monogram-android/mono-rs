@@ -3,12 +3,12 @@
 //! https://core.telegram.org/api/optimisation
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::hash_map::Entry;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use crate::HashMapExt;
-use parking_lot::RwLock;
+use crate::{HashMap, HashMapExt};
+use parking_lot::Mutex;
 
 pub static VISIBLE_TRANSFER_WAITERS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
@@ -33,8 +33,8 @@ pub struct TransferPolicy {
     pipeline_parts: AtomicUsize,
     chunk_size: AtomicI32,
     file_part: AtomicUsize,
-    progress: RwLock<Option<ProgressCallback>>,
-    progress_by_destination: RwLock<BTreeMap<String, ProgressCallback>>,
+    progress: Mutex<Option<ProgressCallback>>,
+    progress_by_destination: Mutex<HashMap<String, ProgressCallback>>,
     pub floods: parking_lot::Mutex<crate::transfer_window::FloodScope>,
     pub queue_limits: parking_lot::Mutex<(usize, usize)>,
     downloads: parking_lot::Mutex<ActiveDownloads>,
@@ -59,8 +59,8 @@ impl TransferPolicy {
             pipeline_parts: AtomicUsize::new(DEFAULT_PIPELINE_PARTS),
             chunk_size: AtomicI32::new(DEFAULT_CHUNK),
             file_part: AtomicUsize::new(FILE_PART_FAST),
-            progress: RwLock::new(None),
-            progress_by_destination: RwLock::new(BTreeMap::new()),
+            progress: Mutex::new(None),
+            progress_by_destination: Mutex::new(HashMap::with_capacity(0)),
             floods: parking_lot::Mutex::new(crate::transfer_window::FloodScope::new()),
             queue_limits: parking_lot::Mutex::new((5, PREMIUM_MEDIA_LANES)),
             downloads: parking_lot::Mutex::new(ActiveDownloads::default()),
@@ -206,11 +206,11 @@ impl TransferPolicy {
     }
 
     pub fn progress_callback(&self) -> Option<ProgressCallback> {
-        self.progress.read().clone()
+        self.progress.lock().clone()
     }
 
     pub fn assign_progress(&self, callback: Option<ProgressCallback>) {
-        *self.progress.write() = callback;
+        *self.progress.lock() = callback;
     }
 
     pub fn follow_media_lanes(&self, lanes: usize) {
@@ -276,7 +276,7 @@ impl TransferPolicy {
         if let Some(callback) = self.progress_callback() {
             callback(path, downloaded, total);
         }
-        let listener = self.progress_by_destination.read().get(path).cloned();
+        let listener = self.progress_by_destination.lock().get(path).cloned();
         if let Some(callback) = listener {
             callback(path, downloaded, total);
         }
@@ -288,7 +288,7 @@ impl TransferPolicy {
         path: String,
         callback: ProgressCallback,
     ) -> Option<ProgressObserver> {
-        let mut observers = self.progress_by_destination.write();
+        let mut observers = self.progress_by_destination.lock();
         let Entry::Vacant(entry) = observers.entry(path.clone()) else {
             return None;
         };
@@ -309,7 +309,7 @@ impl Drop for ProgressObserver {
     fn drop(&mut self) {
         self.policy
             .progress_by_destination
-            .write()
+            .lock()
             .remove(&self.path);
     }
 }
@@ -397,7 +397,7 @@ pub fn snapshot() -> Arc<TransferPolicy> {
     policy
         .file_part
         .store(defaults.file_part(), Ordering::Relaxed);
-    policy.assign_progress(defaults.progress.read().clone());
+    policy.assign_progress(defaults.progress.lock().clone());
     Arc::new(policy)
 }
 

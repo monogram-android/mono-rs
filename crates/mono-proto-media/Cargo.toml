@@ -7,8 +7,8 @@ license = "GPL-3.0-only"
 publish = false
 
 [features]
-hotpath = ["hotpath/hotpath"]
-hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc"]
+hotpath = ["dep:hotpath", "hotpath?/hotpath"]
+hotpath-alloc = ["hotpath", "hotpath?/hotpath-alloc"]
 
 [dependencies]
 itoa = "1"
@@ -24,4 +24,4 @@ mono-proto-observability = { path = "../mono-proto-observability" }
 mono-proto-runtime = { path = "../mono-proto-runtime" }
 mono-proto-session = { path = "../mono-proto-session" }
 mono-proto-types = { path = "../mono-proto-types" }
-hotpath.workspace = true
+hotpath = { workspace = true, optional = true }

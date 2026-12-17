@@ -1,7 +1,7 @@
 //! Prefetched server salts. The active salt is the valid one with the latest `valid_until`.
 //! https://core.telegram.org/api/optimisation
 
-use std::collections::HashMap;
+use crate::{HashMap, HashMapExt};
 use std::sync::{LazyLock, Mutex};
 
 use mono_proto_session::Snapshot;

@@ -13,6 +13,7 @@ mono-proto-codec = { path = "../mono-proto-codec", version = "0.1.0" }
 mono-proto-crypto = { path = "../mono-proto-crypto", version = "0.1.0" }
 mono-proto-session = { path = "../mono-proto-session", version = "0.1.0" }
 mono-proto-transport = { path = "../mono-proto-transport", version = "0.1.0" }
+rapidhash.workspace = true
 thiserror.workspace = true
 
 [lints]

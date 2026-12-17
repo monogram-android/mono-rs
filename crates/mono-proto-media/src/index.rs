@@ -490,7 +490,7 @@ pub fn insert_media(index: &mut MediaIndex, key: (i64, i32), media: MediaRef) {
     evict_overflow(index, class);
 }
 
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub fn media_index_needs_bounding(index: &MediaIndex) -> bool {
     if index.len() <= INSTANT_VIEW_CAP {
         return false;
@@ -507,7 +507,7 @@ pub fn media_index_needs_bounding(index: &MediaIndex) -> bool {
     false
 }
 
-#[hotpath::measure]
+#[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub fn bound_media_index(index: &mut MediaIndex) {
     let len = index.len();
     if len <= INSTANT_VIEW_CAP {

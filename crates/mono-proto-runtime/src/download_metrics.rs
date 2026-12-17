@@ -1,7 +1,7 @@
 //! Opt-in origin download measurements shared by the lanes of one logical download.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use crate::{HashMap, HashMapExt};
 use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::{Arc, Once};

@@ -2,7 +2,8 @@
 
 use crate::Error;
 use mono_proto_session::{Clock, ReceivedMessageResult, Snapshot};
-use std::collections::{HashMap, VecDeque};
+use rapidhash::fast::{HashMapExt, RapidHashMap as HashMap};
+use std::collections::VecDeque;
 use std::marker::PhantomData;
 
 /// Schema-generated method adapter. No global constructor table is required.

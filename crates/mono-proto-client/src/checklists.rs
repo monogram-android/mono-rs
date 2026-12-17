@@ -264,8 +264,8 @@ fn content_request(
         boundaries.push(boundaries.last().copied().unwrap() + ch.len_utf16() as i64);
     }
     for row in &rows {
-        let start = row.get("offset").and_then(|v| v.as_i64()).unwrap_or(-1);
-        let length = row.get("length").and_then(|v| v.as_i64()).unwrap_or(0);
+        let start = row.offset;
+        let length = row.length;
         if length <= 0
             || !boundaries.contains(&start)
             || !start
@@ -310,7 +310,19 @@ fn content_request(
     ))
 }
 
-fn parse_entity_rows(raw: Option<&str>) -> Result<Vec<serde_json::Value>, MtprotoError> {
+#[derive(PartialEq, Eq, serde::Deserialize)]
+struct ChecklistEntityRow {
+    #[serde(default = "invalid_entity_offset")]
+    offset: i64,
+    #[serde(default)]
+    length: i64,
+}
+
+fn invalid_entity_offset() -> i64 {
+    -1
+}
+
+fn parse_entity_rows(raw: Option<&str>) -> Result<Vec<ChecklistEntityRow>, MtprotoError> {
     let raw = raw.unwrap_or("[]");
     if raw.len() > 65536 {
         return Err(MtprotoError::Message(

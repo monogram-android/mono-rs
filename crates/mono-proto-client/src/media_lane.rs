@@ -632,6 +632,34 @@ fn cdn_or_origin<T>(
     }
 }
 
+struct CdnWriteCredits {
+    available: parking_lot::Mutex<usize>,
+    wake: parking_lot::Condvar,
+}
+
+impl CdnWriteCredits {
+    fn new(limit: usize) -> Self {
+        Self {
+            available: parking_lot::Mutex::new(limit),
+            wake: parking_lot::Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) {
+        let mut guard = self.available.lock();
+        while *guard == 0 {
+            self.wake.wait(&mut guard);
+        }
+        *guard -= 1;
+    }
+
+    fn release(&self) {
+        let mut guard = self.available.lock();
+        *guard += 1;
+        self.wake.notify_one();
+    }
+}
+
 fn receive_cdn_parts(
     job: &media::CdnRedirect,
     dest: &Path,
@@ -640,7 +668,7 @@ fn receive_cdn_parts(
     mut reupload: impl FnMut(Vec<u8>) -> Result<(), MtprotoError>,
 ) -> Result<(), MtprotoError> {
     use std::collections::BTreeSet;
-    use std::io::Write;
+    use std::io::{Seek, SeekFrom, Write};
     let mut out =
         std::fs::File::create(staged.path()).map_err(|e| MtprotoError::Message(e.to_string()))?;
     let path = dest.to_string_lossy();
@@ -663,45 +691,135 @@ fn receive_cdn_parts(
             })
             .collect();
         let mut boundary: Option<(i64, Result<CdnBoundary, MtprotoError>)> = None;
-        fetch(offsets, &mut |offset, result| {
-            check_cdn_cancelled(dest)?;
-            if !pending.remove(&offset) {
-                return Err(MtprotoError::Message("unexpected CDN part offset".into()));
-            }
-            // A later offset can fail or need reupload past an EOF that is still in flight.
-            if boundary.as_ref().is_some_and(|(first, _)| offset > *first) {
-                return Ok(None);
-            }
-            match result.and_then(|part| stage_cdn_part(job, dest, &mut out, offset, part)) {
-                Ok(None) => {}
-                Ok(Some(stop)) => boundary = Some((offset, Ok(stop))),
-                Err(error) => boundary = Some((offset, Err(error))),
-            }
-            let mut contiguous = pending.first().copied().unwrap_or(next);
-            if let Some((offset, result)) = &boundary {
-                if contiguous >= *offset
-                    && let Err(error) = result
-                {
-                    return Err(error.clone());
-                }
-                contiguous = contiguous.min(*offset);
-            }
-            if contiguous > reported {
-                reported = contiguous;
-                media::notify_progress(&path, reported, 0);
-            }
-            if boundary.is_some()
-                || mono_proto_media::download::check_download_byte_limit(next).is_err()
-            {
-                return Ok(None);
-            }
-            let refill = next;
-            next = next
-                .checked_add(chunk)
-                .ok_or_else(|| MtprotoError::Message("CDN offset overflow".into()))?;
-            pending.insert(refill);
-            Ok(Some(refill))
-        })?;
+        let credits = CdnWriteCredits::new(CDN_PARTS * 2);
+        let pipeline_error: parking_lot::Mutex<Option<MtprotoError>> =
+            parking_lot::Mutex::new(None);
+        let (write_tx, write_rx) = std::sync::mpsc::channel::<(i64, Vec<u8>)>();
+        let out_ref = &mut out;
+        let credits_ref = &credits;
+        let err_ref = &pipeline_error;
+        let fetch_res: Result<(), MtprotoError> = std::thread::scope(|io_scope| {
+            let writer = std::thread::Builder::new()
+                .name("mono-cdn-writer".into())
+                .spawn_scoped(io_scope, move || {
+                    for (offset, part) in write_rx {
+                        if err_ref.lock().is_none() {
+                            let write_res = (|| -> Result<(), MtprotoError> {
+                                check_cdn_cancelled(dest)?;
+                                out_ref
+                                    .seek(SeekFrom::Start(offset as u64))
+                                    .map_err(|e| MtprotoError::Message(e.to_string()))?;
+                                out_ref
+                                    .write_all(&part)
+                                    .map_err(|e| MtprotoError::Message(e.to_string()))?;
+                                Ok(())
+                            })();
+                            if let Err(err) = write_res {
+                                let mut slot = err_ref.lock();
+                                if slot.is_none() {
+                                    *slot = Some(err);
+                                }
+                            }
+                        }
+                        credits_ref.release();
+                    }
+                })
+                .map_err(|e| MtprotoError::Message(e.to_string()))?;
+
+            let res = mono_proto_runtime::pool::shared_pool().in_place_scope(|cpu_scope| {
+                let res = fetch(offsets, &mut |offset, result| {
+                    check_cdn_cancelled(dest)?;
+                    if let Some(err) = err_ref.lock().clone() {
+                        return Err(err);
+                    }
+                    if !pending.remove(&offset) {
+                        return Err(MtprotoError::Message("unexpected CDN part offset".into()));
+                    }
+                    // A later offset can fail or need reupload past an EOF that is still in flight.
+                    if boundary.as_ref().is_some_and(|(first, _)| offset > *first) {
+                        return Ok(None);
+                    }
+                    match result {
+                        Ok(Ok(part)) => {
+                            if part.len() > CDN_CHUNK as usize {
+                                boundary = Some((
+                                    offset,
+                                    Err(MtprotoError::Message("CDN hash verification failed".into())),
+                                ));
+                            } else {
+                                let end = offset
+                                    .checked_add(part.len() as i64)
+                                    .ok_or_else(|| MtprotoError::Message("CDN offset overflow".into()))?;
+                                mono_proto_media::download::check_download_byte_limit(end)?;
+                                if part.len() < CDN_CHUNK as usize {
+                                    boundary = Some((offset, Ok(CdnBoundary::End(end))));
+                                }
+                                credits_ref.acquire();
+                                let tx = write_tx.clone();
+                                cpu_scope.spawn(move |_| {
+                                    if err_ref.lock().is_some() {
+                                        credits_ref.release();
+                                        return;
+                                    }
+                                    match verify_and_decrypt_cdn_part(job, dest, offset, part) {
+                                        Ok(plain) => {
+                                            if tx.send((offset, plain)).is_err() {
+                                                credits_ref.release();
+                                            }
+                                        }
+                                        Err(err) => {
+                                            let mut slot = err_ref.lock();
+                                            if slot.is_none() {
+                                                *slot = Some(err);
+                                            }
+                                            credits_ref.release();
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                        Ok(Err(token)) => {
+                            boundary = Some((offset, Ok(CdnBoundary::Reupload(token))));
+                        }
+                        Err(err) => {
+                            boundary = Some((offset, Err(err)));
+                        }
+                    }
+                    let mut contiguous = pending.first().copied().unwrap_or(next);
+                    if let Some((offset, result)) = &boundary {
+                        if contiguous >= *offset
+                            && let Err(error) = result
+                        {
+                            return Err(error.clone());
+                        }
+                        contiguous = contiguous.min(*offset);
+                    }
+                    if contiguous > reported {
+                        reported = contiguous;
+                        media::notify_progress(&path, reported, 0);
+                    }
+                    if boundary.is_some()
+                        || mono_proto_media::download::check_download_byte_limit(next).is_err()
+                    {
+                        return Ok(None);
+                    }
+                    let refill = next;
+                    next = next
+                        .checked_add(chunk)
+                        .ok_or_else(|| MtprotoError::Message("CDN offset overflow".into()))?;
+                    pending.insert(refill);
+                    Ok(Some(refill))
+                });
+                res
+            });
+            drop(write_tx);
+            let _ = writer.join();
+            res
+        });
+        fetch_res?;
+        if let Some(err) = pipeline_error.into_inner() {
+            return Err(err);
+        }
         check_cdn_cancelled(dest)?;
         if !pending.is_empty() {
             return Err(MtprotoError::Message("missing CDN batch result".into()));
@@ -734,6 +852,20 @@ fn receive_cdn_parts(
     }
 }
 
+fn verify_and_decrypt_cdn_part(
+    job: &media::CdnRedirect,
+    dest: &Path,
+    offset: i64,
+    mut part: Vec<u8>,
+) -> Result<Vec<u8>, MtprotoError> {
+    media::decrypt_cdn_part(&job.encryption_key, &job.encryption_iv, offset, &mut part)?;
+    if part.len() > CDN_CHUNK as usize || !media::verify_cdn_part(&job.file_hashes, offset, &part) {
+        return Err(MtprotoError::Message("CDN hash verification failed".into()));
+    }
+    check_cdn_cancelled(dest)?;
+    Ok(part)
+}
+
 enum CdnBoundary {
     End(i64),
     Reupload(Vec<u8>),
@@ -744,34 +876,6 @@ fn check_cdn_cancelled(dest: &Path) -> Result<(), MtprotoError> {
         return Err(MtprotoError::Message("cancelled".into()));
     }
     Ok(())
-}
-
-fn stage_cdn_part(
-    job: &media::CdnRedirect,
-    dest: &Path,
-    out: &mut std::fs::File,
-    offset: i64,
-    part: Result<Vec<u8>, Vec<u8>>,
-) -> Result<Option<CdnBoundary>, MtprotoError> {
-    use std::io::{Seek, SeekFrom, Write};
-    let mut part = match part {
-        Ok(part) => part,
-        Err(token) => return Ok(Some(CdnBoundary::Reupload(token))),
-    };
-    media::decrypt_cdn_part(&job.encryption_key, &job.encryption_iv, offset, &mut part)?;
-    if part.len() > CDN_CHUNK as usize || !media::verify_cdn_part(&job.file_hashes, offset, &part) {
-        return Err(MtprotoError::Message("CDN hash verification failed".into()));
-    }
-    let end = offset
-        .checked_add(part.len() as i64)
-        .ok_or_else(|| MtprotoError::Message("CDN offset overflow".into()))?;
-    mono_proto_media::download::check_download_byte_limit(end)?;
-    check_cdn_cancelled(dest)?;
-    out.seek(SeekFrom::Start(offset as u64))
-        .map_err(|e| MtprotoError::Message(e.to_string()))?;
-    out.write_all(&part)
-        .map_err(|e| MtprotoError::Message(e.to_string()))?;
-    Ok((part.len() < CDN_CHUNK as usize).then_some(CdnBoundary::End(end)))
 }
 
 #[cfg(test)]

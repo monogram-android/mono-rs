@@ -1,14 +1,15 @@
 //! Telegram RSA key fingerprints and RSA_PAD authorization.
 
 use crate::{Error, aes_ige_encrypt, sha1, sha256};
+use num_bigint::BigUint;
 use rsa::{
-    RsaPublicKey, pkcs1::DecodeRsaPublicKey, pkcs8::DecodePublicKey, traits::PublicKeyParts,
+    PublicKey, pkcs1::DecodeRsaPublicKey, pkcs8::DecodePublicKey, traits::PublicKeyParts,
 };
 
 /// Parse an RSA public key in PKCS#1 or SubjectPublicKeyInfo PEM form.
-pub fn parse_rsa_public_key(pem: &str) -> Result<RsaPublicKey, Error> {
-    RsaPublicKey::from_pkcs1_pem(pem)
-        .or_else(|_| RsaPublicKey::from_public_key_pem(pem))
+pub fn parse_rsa_public_key(pem: &str) -> Result<PublicKey, Error> {
+    PublicKey::from_pkcs1_pem(pem)
+        .or_else(|_| PublicKey::from_public_key_pem(pem))
         .map_err(|error| Error::InvalidRsaKey(error.to_string()))
 }
 
@@ -29,10 +30,10 @@ fn append_tl_bytes(output: &mut Vec<u8>, value: &[u8]) {
 }
 
 /// Compute Telegram's RSA public-key fingerprint from bare TL `n` and `e` bytes.
-pub fn rsa_public_key_fingerprint(key: &RsaPublicKey) -> i64 {
+pub fn rsa_public_key_fingerprint(key: &PublicKey) -> i64 {
     let mut serialized = Vec::new();
-    append_tl_bytes(&mut serialized, &key.n().to_bytes_be());
-    append_tl_bytes(&mut serialized, &key.e().to_bytes_be());
+    append_tl_bytes(&mut serialized, &key.n_bytes());
+    append_tl_bytes(&mut serialized, &key.e_bytes());
     i64::from_le_bytes(
         sha1(&serialized)[12..]
             .try_into()
@@ -44,12 +45,14 @@ pub fn rsa_public_key_fingerprint(key: &RsaPublicKey) -> i64 {
 ///
 /// Padding must be constructed and validated by the authorization orchestrator;
 /// this function refuses values outside the modulus and always returns a full key-sized block.
-pub fn rsa_encrypt_raw(key: &RsaPublicKey, padded_plaintext: &[u8]) -> Result<Vec<u8>, Error> {
-    let value = rsa::BigUint::from_bytes_be(padded_plaintext);
-    if &value >= key.n() {
+pub fn rsa_encrypt_raw(key: &PublicKey, padded_plaintext: &[u8]) -> Result<Vec<u8>, Error> {
+    let n = BigUint::from_bytes_be(&key.n_bytes());
+    let e = BigUint::from_bytes_be(&key.e_bytes());
+    let value = BigUint::from_bytes_be(padded_plaintext);
+    if value >= n {
         return Err(Error::RsaPlaintextTooLarge);
     }
-    let encrypted = value.modpow(key.e(), key.n()).to_bytes_be();
+    let encrypted = value.modpow(&e, &n).to_bytes_be();
     let mut output = vec![0_u8; key.size()];
     let start = output.len() - encrypted.len();
     output[start..].copy_from_slice(&encrypted);
@@ -61,7 +64,7 @@ pub fn rsa_encrypt_raw(key: &RsaPublicKey, padded_plaintext: &[u8]) -> Result<Ve
 /// The callback must fill every requested buffer from a cryptographically secure
 /// source. It is injectable so the official samples can be reproduced in tests.
 pub fn rsa_pad_with_rng(
-    key: &RsaPublicKey,
+    key: &PublicKey,
     data: &[u8],
     mut random: impl FnMut(&mut [u8]) -> Result<(), Error>,
 ) -> Result<Vec<u8>, Error> {
@@ -96,7 +99,7 @@ pub fn rsa_pad_with_rng(
             padded[index] = temp_key[index] ^ encrypted_hash[index];
         }
         padded[32..].copy_from_slice(&aes_encrypted);
-        if rsa::BigUint::from_bytes_be(&padded) < *key.n() {
+        if BigUint::from_bytes_be(&padded) < BigUint::from_bytes_be(&key.n_bytes()) {
             return rsa_encrypt_raw(key, &padded);
         }
     }
@@ -104,7 +107,7 @@ pub fn rsa_pad_with_rng(
 }
 
 /// Apply `RSA_PAD` using the operating-system CSPRNG.
-pub fn rsa_pad(key: &RsaPublicKey, data: &[u8]) -> Result<Vec<u8>, Error> {
+pub fn rsa_pad(key: &PublicKey, data: &[u8]) -> Result<Vec<u8>, Error> {
     rsa_pad_with_rng(key, data, fill_random)
 }
 

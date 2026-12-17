@@ -578,7 +578,7 @@ fn message_entities_follow_the_selected_text_representation() {
 fn optional_rich_top_up_measures_one_unavailable_candidate_without_losing_preview() {
     use mono_proto_runtime::perf;
     use mono_proto_session::{OsRandom, Snapshot};
-    use std::collections::HashSet;
+    use mono_proto_types::collections::{HashSet, HashSetExt};
 
     // Other tests in this binary can share the native recorder.
     const ISOLATED: &str = "MONO_RICH_TOP_UP_TEST_ISOLATED";
@@ -602,7 +602,7 @@ fn optional_rich_top_up_measures_one_unavailable_candidate_without_losing_previe
 
     let dto = message_to_dto(&mixed_representation_message(), &mut Default::default()).unwrap();
     let original_text = dto.text.clone();
-    let keys = HashSet::from([(dto.chat_id, dto.id)]);
+    let keys: HashSet<(i64, i32)> = [(dto.chat_id, dto.id)].into_iter().collect();
     let mut rows = [dto.clone(), dto];
     let mut snapshot = Snapshot::new(1, &mut OsRandom).unwrap();
     let peers = HashMap::new();
@@ -949,7 +949,7 @@ fn sender_photo_cache_key_defaults_and_copies_avatar_slots_only() {
 
 #[test]
 fn fill_rich_text_caps_at_three_candidates_and_stops_on_budget_error() {
-    use std::collections::HashSet;
+    use mono_proto_types::collections::{HashSet, HashSetExt};
     let mut dtos = (1..=5)
         .map(|id| {
             let mut dto = message_to_dto(&text_message(7, id), &mut Default::default()).unwrap();

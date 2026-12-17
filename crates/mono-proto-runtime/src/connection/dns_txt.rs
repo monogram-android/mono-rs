@@ -280,7 +280,7 @@ fn fetch_doh_txt_endpoints() -> Result<Vec<TxtEndpoint>, MtprotoError> {
         }
     };
     if !is_leader {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
         let mut done = inflight.done.lock();
         while done.is_none() {
             if inflight.wake.wait_until(&mut done, deadline).timed_out() {
@@ -292,6 +292,19 @@ fn fetch_doh_txt_endpoints() -> Result<Vec<TxtEndpoint>, MtprotoError> {
             Err(msg) => Err(MtprotoError::Message(msg.clone())),
         };
     }
+
+    struct ClearInflight<'a>(&'a DohInflight);
+    impl Drop for ClearInflight<'_> {
+        fn drop(&mut self) {
+            let mut slot = self.0.done.lock();
+            if slot.is_none() {
+                *slot = Some(Err("DoH TXT leader aborted".to_owned()));
+                self.0.wake.notify_all();
+            }
+            *DOH_INFLIGHT.lock() = None;
+        }
+    }
+    let _guard = ClearInflight(&inflight);
 
     let result = fetch_doh_txt_endpoints_uncached();
     let stored = result.as_ref().map_err(ToString::to_string).cloned();

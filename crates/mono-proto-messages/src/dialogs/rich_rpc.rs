@@ -3,7 +3,7 @@ use mono_proto::latest::api::{
     RichMessage,
 };
 use mono_proto_session::Snapshot;
-use std::collections::HashSet;
+use mono_proto_types::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use super::{history::message_rows, message_map::format_rich_message};

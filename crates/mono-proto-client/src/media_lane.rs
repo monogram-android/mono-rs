@@ -96,20 +96,26 @@ fn invoke_parallel_media_batches_with<Req: Send, Res: Send>(
         let completed_b = completed.clone();
         let (reply_a, refill_a): (SyncSender<_>, Receiver<_>) = sync_channel(1);
         let (reply_b, refill_b): (SyncSender<_>, Receiver<_>) = sync_channel(1);
-        let even = scope.spawn(move || {
-            let result = run_lane(0, a, completed, refill_a, invoke_a);
-            if result.is_err() {
-                failed_ref.store(true, Ordering::Release);
-            }
-            result
-        });
-        let odd = scope.spawn(move || {
-            let result = run_lane(1, b, completed_b, refill_b, invoke_b);
-            if result.is_err() {
-                failed_ref.store(true, Ordering::Release);
-            }
-            result
-        });
+        let even = std::thread::Builder::new()
+            .name("mono-media-even".into())
+            .spawn_scoped(scope, move || {
+                let result = run_lane(0, a, completed, refill_a, invoke_a);
+                if result.is_err() {
+                    failed_ref.store(true, Ordering::Release);
+                }
+                result
+            })
+            .map_err(|e| MtprotoError::Message(e.to_string()))?;
+        let odd = std::thread::Builder::new()
+            .name("mono-media-odd".into())
+            .spawn_scoped(scope, move || {
+                let result = run_lane(1, b, completed_b, refill_b, invoke_b);
+                if result.is_err() {
+                    failed_ref.store(true, Ordering::Release);
+                }
+                result
+            })
+            .map_err(|e| MtprotoError::Message(e.to_string()))?;
         for (lane, index, result) in chunks {
             let shell = match &result {
                 Ok(value) => Ok(retain_shell(value)),
@@ -813,7 +819,9 @@ fn receive_cdn_parts(
                 res
             });
             drop(write_tx);
-            let _ = writer.join();
+            if writer.join().is_err() {
+                return Err(MtprotoError::Message("cdn writer thread panicked".into()));
+            }
             res
         });
         fetch_res?;

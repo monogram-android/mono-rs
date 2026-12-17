@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const RPC_RESULT: u32 = 0xf35c_6d01;
+const DRAFT_RPC_IDS: &[u32] = &[MessagesGetAllDraftsRequest::ID, MessagesSaveDraftRequest::ID];
 
 fn synthetic_client(name: &str, address: &str) -> (u64, Arc<crate::client::Client>, i64) {
     let nanos = SystemTime::now()
@@ -86,10 +87,11 @@ fn finish_client(handle: u64, client: Arc<crate::client::Client>) {
     let _ = std::fs::remove_file(path);
 }
 
-fn serve_draft_rpcs(
+fn serve_rpcs(
     listener: TcpListener,
     session_id: i64,
     rounds: usize,
+    request_ids: &'static [u32],
     mut handler: impl FnMut(&[u8]) -> Vec<u8> + Send + 'static,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
@@ -135,7 +137,7 @@ fn serve_draft_rpcs(
                     continue;
                 }
                 let ctor = u32::from_le_bytes(request.body[..4].try_into().unwrap());
-                if ctor != MessagesGetAllDraftsRequest::ID && ctor != MessagesSaveDraftRequest::ID {
+                if !request_ids.contains(&ctor) {
                     continue;
                 }
                 let result = handler(&request.body);
@@ -164,9 +166,53 @@ fn serve_draft_rpcs(
                 handled = true;
                 break;
             }
-            assert!(handled, "expected draft RPC request");
+            assert!(handled, "expected RPC request");
         }
     })
+}
+
+#[test]
+fn channel_history_read_accepts_bool_false_but_propagates_rpc_errors() {
+    use mono_proto::latest::api::{BoolFalseConstructor, ChannelsReadHistoryRequest};
+    use mono_proto::transport::RpcErrorConstructor;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let (handle, client, session_id) = synthetic_client("read-channel-history", &address);
+    let server = serve_rpcs(
+        listener,
+        session_id,
+        2,
+        &[ChannelsReadHistoryRequest::ID],
+        |body| {
+            let mut decoder = Decoder::new(body, Limits::default()).unwrap();
+            assert_eq!(decoder.read_u32().unwrap(), ChannelsReadHistoryRequest::ID);
+            let request = ChannelsReadHistoryRequest::decode(&mut decoder).unwrap();
+            decoder.finish().unwrap();
+            match request.max_id {
+                50 => encode_boxed_bytes(&BoolFalseConstructor {}).unwrap(),
+                51 => encode_boxed_bytes(&RpcErrorConstructor {
+                    error_code: 400,
+                    error_message: "MSG_ID_INVALID".into(),
+                })
+                .unwrap(),
+                other => panic!("unexpected read boundary {other}"),
+            }
+        },
+    );
+
+    let chat_id = -1_000_000_000_012;
+    let no_change = crate::dispatch::read_history(handle, chat_id, 50);
+    let invalid = crate::dispatch::read_history(handle, chat_id, 51);
+    server.join().unwrap();
+    finish_client(handle, client);
+    no_change.unwrap();
+    assert!(
+        invalid
+            .unwrap_err()
+            .to_string()
+            .contains("RPC 400: MSG_ID_INVALID")
+    );
 }
 
 #[test]
@@ -204,7 +250,7 @@ fn synthetic_transport_fetches_saves_and_clears_root_and_topic_drafts() {
 
     let seen = Arc::new(parking_lot::Mutex::new(Vec::<(String, i32, String)>::new()));
     let seen_server = Arc::clone(&seen);
-    let server = serve_draft_rpcs(listener, session_id, 5, move |body| {
+    let server = serve_rpcs(listener, session_id, 5, DRAFT_RPC_IDS, move |body| {
         let mut decoder = Decoder::new(body, Limits::default()).unwrap();
         let ctor = decoder.read_u32().unwrap();
         match ctor {
@@ -374,7 +420,7 @@ fn synthetic_transport_handles_bool_false_and_peer_caching_from_all_drafts() {
         client.data.lock().peers.remove(&999);
     }
 
-    let server = serve_draft_rpcs(listener, session_id, 2, move |body| {
+    let server = serve_rpcs(listener, session_id, 2, DRAFT_RPC_IDS, move |body| {
         let mut decoder = Decoder::new(body, Limits::default()).unwrap();
         let ctor = decoder.read_u32().unwrap();
         match ctor {

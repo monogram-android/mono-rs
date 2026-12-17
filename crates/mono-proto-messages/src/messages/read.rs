@@ -31,7 +31,8 @@ pub fn read_history(
         // https://core.telegram.org/method/channels.readHistory
         let channel_id = channel_id_from_chat_id(chat_id)
             .ok_or_else(|| MtprotoError::Message("not a channel".into()))?;
-        let result: Bool = api_invoke::invoke_api(
+        // TDLib treats either decoded Bool as a completed channel history read.
+        let _: Bool = api_invoke::invoke_api(
             snapshot,
             api_id,
             ChannelsReadHistoryRequest {
@@ -42,7 +43,7 @@ pub fn read_history(
                 max_id,
             },
         )?;
-        return confirm_read_change(result);
+        return Ok(());
     }
     // https://core.telegram.org/method/messages.readHistory
     let _: MessagesAffectedMessages = api_invoke::invoke_api(

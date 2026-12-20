@@ -53,13 +53,15 @@ pub fn get_saved_gifs(
                     continue;
                 };
                 let mut media = media::media_ref_from_document(d);
+                let metrics = media::document_metrics(d);
                 media.refresh_source = Some(media::MediaRefreshSource::SavedGifs);
                 let dto = SavedGifDto {
                     document_id: d.id,
                     cache_key: media.cache_key.clone(),
                     thumb_cache_key: media.thumb_cache_key.clone(),
-                    width: None,
-                    height: None,
+                    width: metrics.width,
+                    height: metrics.height,
+                    size: media.file_size,
                 };
                 media::insert_media(media_index, (d.id, 0), media);
                 out.push(dto);

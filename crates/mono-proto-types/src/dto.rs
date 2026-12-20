@@ -72,6 +72,7 @@ pub struct SavedGifDto {
     pub thumb_cache_key: Option<String>,
     pub width: Option<i32>,
     pub height: Option<i32>,
+    pub size: Option<i64>,
 }
 
 #[derive(Debug, Clone)]

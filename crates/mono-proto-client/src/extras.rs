@@ -708,11 +708,51 @@ pub fn send_sticker(
     reply_to_msg_id: i32,
     top_msg_id: i32,
 ) -> Result<MessageDto, MtprotoError> {
+    send_sticker_with_random_id(
+        handle,
+        chat_id,
+        pack,
+        document_id,
+        reply_to_msg_id,
+        top_msg_id,
+        mono_proto_messages::messages_mapping::random_id(),
+    )
+}
+
+pub fn send_sticker_with_random_id(
+    handle: u64,
+    chat_id: i64,
+    pack: (i64, i64),
+    document_id: i64,
+    reply_to_msg_id: i32,
+    top_msg_id: i32,
+    random_id: i64,
+) -> Result<MessageDto, MtprotoError> {
+    if random_id == 0 {
+        return Err(MtprotoError::Message(
+            "sticker send requires a persisted random id".into(),
+        ));
+    }
     let (set_id, access_hash) = pack;
-    let random_id = mono_proto_messages::messages_mapping::random_id();
     with_client_mut(handle, |state| {
         call_with_migrate(state, |state| {
             with_peer_refresh(state, chat_id, |state| {
+                let refresh = |state: &mut crate::state::ClientState| {
+                    state.media.shift_remove(&(document_id, 0));
+                    mono_proto_messages::messages::sticker_rpc::get_sticker_set(
+                        &mut state.snapshot,
+                        state.api_id,
+                        &mut state.media,
+                        set_id,
+                        access_hash,
+                    )?;
+                    Ok::<_, MtprotoError>(())
+                };
+                if !state.media.get(&(document_id, 0)).is_some_and(|media| {
+                    mono_proto_messages::extras_rpc::is_catalog_sticker(media, document_id, set_id)
+                }) {
+                    refresh(state)?;
+                }
                 let send = |state: &mut crate::state::ClientState| {
                     mono_proto_messages::extras_rpc::send_catalog_document(
                         &mut state.snapshot,
@@ -729,13 +769,7 @@ pub fn send_sticker(
                 };
                 match send(state) {
                     Err(error) if mono_proto_media::media::is_file_reference_error(&error) => {
-                        mono_proto_messages::messages::sticker_rpc::get_sticker_set(
-                            &mut state.snapshot,
-                            state.api_id,
-                            &mut state.media,
-                            set_id,
-                            access_hash,
-                        )?;
+                        refresh(state)?;
                         send(state)
                     }
                     result => result,
@@ -955,3 +989,7 @@ pub fn get_read_receipt_config(
         })
     })
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/extras_sticker_tests.rs"]
+mod sticker_tests;

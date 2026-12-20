@@ -5,6 +5,45 @@ use mono_proto::latest::api::{
 };
 
 #[test]
+fn catalog_sticker_requires_matching_document_and_pack() {
+    let mut item = media::MediaRef {
+        file_size: None,
+        kind: "sticker".into(),
+        cache_key: String::new(),
+        location: MediaLocation::Document {
+            id: 42,
+            access_hash: 11,
+            file_reference: vec![1],
+            thumb_size: String::new(),
+            dc_id: 1,
+            mime_type: String::new(),
+        },
+        thumb_cache_key: None,
+        thumb_location: None,
+        display_cache_key: None,
+        display_location: None,
+        sticker_set_id: Some(9),
+        sticker_set_access_hash: Some(10),
+        source_url: None,
+        refresh_source: None,
+        webpage_id: None,
+        video_start_ms: None,
+        avatar_video_preview: None,
+    };
+    assert!(is_catalog_sticker(&item, 42, 9));
+    assert!(!is_catalog_sticker(&item, 43, 9));
+    assert!(!is_catalog_sticker(&item, 42, 8));
+    item.kind = "gif".into();
+    assert!(!is_catalog_sticker(&item, 42, 9));
+    item.kind = "sticker".into();
+    item.location = MediaLocation::Inline {
+        bytes: vec![],
+        extension: String::new(),
+    };
+    assert!(!is_catalog_sticker(&item, 42, 9));
+}
+
+#[test]
 fn live_location_edits_validate_movement_and_encode_stop_without_extending_period() {
     use mono_proto::codec::{Decoder, Limits, TlDecode};
     let peers = [(

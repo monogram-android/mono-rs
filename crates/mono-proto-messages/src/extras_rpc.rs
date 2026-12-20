@@ -110,7 +110,7 @@ pub fn send_catalog_document(
     let media = media_index
         .get(&(document_id, 0))
         .filter(|media| match sticker_set_id {
-            Some(set) => media.sticker_set_id == Some(set) && media.kind.starts_with("sticker"),
+            Some(set) => is_catalog_sticker(media, document_id, set),
             None => media.refresh_source == Some(media::MediaRefreshSource::SavedGifs),
         })
         .cloned()
@@ -167,12 +167,38 @@ pub fn send_catalog_document(
         suggested_post: None,
     };
     let updates: Updates = api_invoke::invoke_api(snapshot, api_id, request)?;
+    if sticker_set_id.is_some() {
+        use crate::event_types::OutgoingMessageResult;
+
+        let short_sent = matches!(&updates, Updates::UpdateShortSentMessage(_));
+        let result = crate::messages_send_result::send_result(
+            updates, chat_id, "", random_id, peers, media_index,
+        )?;
+        let OutgoingMessageResult::Sent { mut message } = result else {
+            return Err(MtprotoError::Message("unexpected scheduled sticker".into()));
+        };
+        if short_sent {
+            message.media_kind = Some(media.kind);
+            message.media_cache_key = Some(media.cache_key);
+            message.thumb_cache_key = media.thumb_cache_key;
+            message.reply_to_msg_id = (reply_to_msg_id > 0).then_some(reply_to_msg_id);
+            message.reply_to_top_id = (top_msg_id > 0).then_some(top_msg_id);
+            message.forum_topic = top_msg_id > 0;
+        }
+        return Ok(message);
+    }
     Ok(messages::message_from_updates(
         updates,
         chat_id,
         "",
         media_index,
     ))
+}
+
+pub fn is_catalog_sticker(media: &media::MediaRef, document_id: i64, set_id: i64) -> bool {
+    media.sticker_set_id == Some(set_id)
+        && media.kind.starts_with("sticker")
+        && matches!(media.location, MediaLocation::Document { id, .. } if id == document_id)
 }
 
 pub fn send_reaction(

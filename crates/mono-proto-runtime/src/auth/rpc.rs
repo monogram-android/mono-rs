@@ -301,6 +301,18 @@ pub fn sign_in(
     authorization_to_signed(auth, snapshot.dc_id)
 }
 
+pub fn get_password_hint(
+    snapshot: &mut Snapshot,
+    api_id: i32,
+) -> Result<Option<String>, MtprotoError> {
+    let pwd: AccountPassword =
+        api_invoke::invoke_api(snapshot, api_id, AccountGetPasswordRequest {})?;
+    let AccountPassword::AccountPassword(pwd) = pwd else {
+        return Err(MtprotoError::Message("unexpected account.password".into()));
+    };
+    Ok(pwd.hint.filter(|hint| !hint.is_empty()))
+}
+
 pub fn is_srp_id_invalid(err: &MtprotoError) -> bool {
     matches!(err, MtprotoError::Message(message) if message.contains("SRP_ID_INVALID"))
 }

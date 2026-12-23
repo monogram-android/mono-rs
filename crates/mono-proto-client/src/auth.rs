@@ -426,6 +426,14 @@ pub fn sign_in(
     Ok(signed)
 }
 
+pub fn get_password_hint(handle: u64) -> Result<Option<String>, MtprotoError> {
+    with_client_mut(handle, |state| {
+        call_with_migrate(state, |state| {
+            auth_rpc::get_password_hint(&mut state.snapshot, state.api_id)
+        })
+    })
+}
+
 pub fn check_password(handle: u64, password: String) -> Result<AuthSignedIn, MtprotoError> {
     let signed = with_client_mut(handle, |state| {
         let signed = match call_with_migrate(state, |state| {

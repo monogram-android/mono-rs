@@ -1,8 +1,12 @@
 use crate::{
     ChatDto, DialogsPageDto, FolderDto, ForumTopicsPageDto, JoinChatDto, MessageDto, MtprotoError,
-    NotifyExceptionDto, NotifySettingsDto, PinnedDialogsDto, ProfileDto,
+    NotifyExceptionDto, NotifySettingsDto, PinnedDialogsDto, ProfileDto, SavedDialogsPageDto,
 };
 use mono_proto_messages::dialogs::{self, PinnedDialogs};
+pub use mono_proto_messages::dialogs::{
+    DIALOGS_FIRST_PAGE, DIALOGS_PAGE, FORUM_TOPICS_FIRST_PAGE, FORUM_TOPICS_PAGE,
+    SAVED_DIALOGS_FIRST_PAGE, SAVED_DIALOGS_PAGE,
+};
 use mono_proto_messages::upload_rpc::UploadStaging;
 use mono_proto_runtime::scheduler;
 
@@ -79,7 +83,7 @@ fn first_chats_page(
                     0,
                     0,
                     Some(folder_id),
-                    40,
+                    dialogs::DIALOGS_FIRST_PAGE,
                     pins,
                 )
             })
@@ -488,7 +492,7 @@ pub fn load_more_chats(
         offset_id,
         offset_peer_id,
         folder_id,
-        40,
+        dialogs::DIALOGS_PAGE,
         PinnedDialogs::BestEffort,
     )
     .map(|page| page.chats)
@@ -501,11 +505,10 @@ pub fn load_more_chats_page(
     offset_peer_id: i64,
     folder_id: i32,
 ) -> Result<DialogsPageDto, MtprotoError> {
-    let (limit, pins) = if scheduler::current_class() == scheduler::RequestClass::BackgroundRead {
-        (100, PinnedDialogs::BestEffort)
-    } else {
-        (40, PinnedDialogs::Required)
-    };
+    // Pins only attach to the head page, so continuation pages never need
+    // the Required pin fetch; one large page serves foreground and folder
+    // discovery alike.
+    let (limit, pins) = (dialogs::DIALOGS_PAGE, PinnedDialogs::BestEffort);
     more_chats_page(handle, offset_date, offset_id, offset_peer_id, folder_id, limit, pins)
 }
 
@@ -711,6 +714,75 @@ pub fn get_forum_topics_by_id(
                         &mut state.media,
                         chat_id,
                         &topic_ids,
+                    )
+                })
+            })
+        })
+    })
+}
+
+/// Saved Messages sublists (`messages.getSavedDialogs`). First page
+/// `SAVED_DIALOGS_FIRST_PAGE`, later pages `SAVED_DIALOGS_PAGE`, cursor
+/// from the previous page's `next_cursor`. `parent_peer_id` is the
+/// monoforum parent, `None` for the account's own Saved Messages.
+#[allow(clippy::too_many_arguments)]
+pub fn get_saved_dialogs(
+    handle: u64,
+    parent_peer_id: Option<i64>,
+    offset_date: i32,
+    offset_id: i32,
+    offset_peer_id: i64,
+    limit: i32,
+) -> Result<SavedDialogsPageDto, MtprotoError> {
+    with_client_mut(handle, |state| {
+        mono_proto_runtime::rpc::with_rpc_timeout_secs(15, || {
+            call_with_migrate(state, |state| {
+                with_peer_refresh(state, offset_peer_id, |state| {
+                    dialogs::get_saved_dialogs(
+                        &mut state.snapshot,
+                        state.api_id,
+                        &mut state.peers,
+                        &mut state.media,
+                        parent_peer_id,
+                        offset_date,
+                        offset_id,
+                        offset_peer_id,
+                        limit,
+                    )
+                })
+            })
+        })
+    })
+}
+
+/// History of one Saved Messages sublist (`messages.getSavedHistory`).
+/// `peer_id` comes from `get_saved_dialogs`; paging matches getHistory.
+#[allow(clippy::too_many_arguments)]
+pub fn get_saved_history(
+    handle: u64,
+    parent_peer_id: Option<i64>,
+    peer_id: i64,
+    limit: i32,
+    offset_id: i32,
+    offset_date: i32,
+    add_offset: i32,
+) -> Result<HistoryPageDto, MtprotoError> {
+    with_read_lane(handle, |state| {
+        mono_proto_runtime::rpc::with_rpc_timeout_secs(20, || {
+            call_with_migrate(state, |state| {
+                with_peer_refresh(state, peer_id, |state| {
+                    dialogs::get_saved_history(
+                        &mut state.snapshot,
+                        state.api_id,
+                        &mut state.peers,
+                        &mut state.media,
+                        parent_peer_id,
+                        peer_id,
+                        limit,
+                        offset_id,
+                        offset_date,
+                        add_offset,
+                        state.user_id,
                     )
                 })
             })

@@ -11,6 +11,7 @@ mod message_map;
 mod peers;
 mod permissions;
 mod preview;
+mod saved;
 pub mod rich_rpc;
 
 pub use folders::*;
@@ -21,6 +22,7 @@ pub use message_map::*;
 pub use peers::*;
 pub use permissions::*;
 pub use preview::*;
+pub use saved::*;
 
 #[cfg(test)]
 use mono_proto::latest::api::{
@@ -49,3 +51,6 @@ mod preview_tests;
 #[cfg(test)]
 #[path = "../../tests/unit/dialogs_rights_tests.rs"]
 mod rights_tests;
+#[cfg(test)]
+#[path = "../../tests/unit/dialogs_saved_tests.rs"]
+mod saved_tests;

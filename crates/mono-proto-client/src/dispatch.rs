@@ -31,6 +31,12 @@ pub fn get_unpinned_dialog_head(
     first_chats_page(handle, i32::from(archived), PinnedDialogs::Deferred)
 }
 
+/// Unread archived chats from the main list's `dialogFolder` entry.
+/// `Ok(None)` when the server response carried no archive entry.
+pub fn get_archive_unread_chats(handle: u64) -> Result<Option<i32>, MtprotoError> {
+    get_pinned_chats_with_summary(handle, false).map(|pinned| pinned.archive_unread_chats)
+}
+
 pub fn get_pinned_chats(handle: u64, archived: bool) -> Result<Vec<ChatDto>, MtprotoError> {
     get_pinned_chats_with_summary(handle, archived).map(|pinned| pinned.chats)
 }

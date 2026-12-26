@@ -15,11 +15,17 @@ pub struct DialogsPageDto {
     pub raw_count: i32,
     pub next_cursor: Option<DialogsCursorDto>,
     pub is_slice: bool,
+    /// Unread archived chats from the `dialogFolder` entry, when the
+    /// response carried one. `None` means the server did not report it.
+    pub archive_unread_chats: Option<i32>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct PinnedDialogsDto {
     pub chats: Vec<ChatDto>,
+    /// Unread archived chats from the `dialogFolder` entry, when the
+    /// response carried one. `None` means the server did not report it.
+    pub archive_unread_chats: Option<i32>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

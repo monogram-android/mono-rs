@@ -207,17 +207,19 @@ fn invalid_story_operations_fail_before_accessing_a_session() {
     assert!(get_all_stories(0, None, true, false).is_err());
     assert!(get_peer_stories(0, 0).is_err());
     assert!(read_stories(0, 42, 0).is_err());
-    assert!(send_story_reaction(
-        0,
-        42,
-        0,
-        &ReactionChoiceDto {
-            emoticon: "🔥".into(),
-            document_id: 0,
-        },
-        false,
-    )
-    .is_err());
+    assert!(
+        send_story_reaction(
+            0,
+            42,
+            0,
+            &ReactionChoiceDto {
+                emoticon: "🔥".into(),
+                document_id: 0,
+            },
+            false,
+        )
+        .is_err()
+    );
     // Photo placeholder media parses without a photo id.
     let media =
         MessageMedia::MessageMediaPhoto(mono_proto::latest::api::MessageMediaPhotoConstructor {
@@ -229,4 +231,19 @@ fn invalid_story_operations_fail_before_accessing_a_session() {
             video: None,
         });
     assert_eq!(parse_media(&media), StoryMediaDto::Photo { photo_id: None });
+}
+
+#[test]
+fn story_id_batches_are_validated_before_accessing_a_session() {
+    assert!(story_ids(&[]).is_err());
+    assert!(story_ids(&[0]).is_err());
+    assert!(story_ids(&[1, -2]).is_err());
+    assert!(story_ids(&vec![1; 201]).is_err());
+    let ids = story_ids(&[3, 1]).unwrap();
+    assert_eq!(vector_items(&ids), &[3, 1]);
+    assert!(get_stories_by_id(0, 42, &vec![1; 101]).is_err());
+    assert!(increment_story_views(0, 42, &[]).is_err());
+    assert!(delete_stories(0, 42, &[0]).is_err());
+    assert!(export_story_link(0, 42, 0).is_err());
+    assert!(activate_stealth_mode(0, false, false).is_err());
 }

@@ -3,21 +3,28 @@
 //! download itself stays with the existing media lanes.
 
 use mono_proto::latest::api::{
-    Chat, Document, InputPeer, MessageMedia, PeerStories, Photo, Reaction,
-    ReactionCustomEmojiConstructor, ReactionEmojiConstructor, ReactionEmptyConstructor,
-    StoriesAllStories, StoriesGetAllStoriesRequest, StoriesGetPeerStoriesRequest,
-    StoriesPeerStories, StoriesReadStoriesRequest, StoriesSendReactionRequest, StoriesStealthMode,
-    StoryItem, True, TrueConstructor, Updates, User, Vector,
+    Bool, BoolFalseConstructor, BoolTrueConstructor, Chat, Document, ExportedStoryLink, InputPeer,
+    MessageMedia, PeerStories, Photo, Reaction, ReactionCustomEmojiConstructor,
+    ReactionEmojiConstructor, ReactionEmptyConstructor, StoriesActivateStealthModeRequest,
+    StoriesAllStories, StoriesDeleteStoriesRequest, StoriesExportStoryLinkRequest,
+    StoriesGetAllReadPeerStoriesRequest, StoriesGetAllStoriesRequest, StoriesGetPeerStoriesRequest,
+    StoriesGetPinnedStoriesRequest, StoriesGetStoriesArchiveRequest, StoriesGetStoriesByIdRequest,
+    StoriesGetStoriesViewsRequest, StoriesGetStoryViewsListRequest,
+    StoriesIncrementStoryViewsRequest, StoriesPeerStories, StoriesReadStoriesRequest,
+    StoriesSendReactionRequest, StoriesStealthMode, StoriesStories, StoriesStoryViews,
+    StoriesStoryViewsList, StoriesToggleAllStoriesHiddenRequest,
+    StoriesTogglePeerStoriesHiddenRequest, StoriesTogglePinnedRequest, StoryItem, StoryView, True,
+    TrueConstructor, Updates, User, Vector, VectorConstructor,
 };
+use mono_proto_types::MtprotoError;
 use mono_proto_types::peers::{
     input_peer_from_cached, peer_chat_id, require_usable_peer, vector_boxed_items, vector_items,
 };
-use mono_proto_types::MtprotoError;
 
+use crate::ReactionChoiceDto;
 use crate::access::with_client_mut;
 use crate::media_download::with_peer_refresh;
 use crate::session::call_with_migrate;
-use crate::ReactionChoiceDto;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoryMediaDto {
@@ -76,6 +83,35 @@ pub struct AllStoriesDto {
     pub peers: Vec<PeerStoriesDto>,
     pub stealth_active_until: Option<i32>,
     pub stealth_cooldown_until: Option<i32>,
+}
+
+/// View counters for one story (`stories.getStoriesViews`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoryViewsDto {
+    pub views_count: i32,
+    pub forwards_count: Option<i32>,
+    pub reactions_count: Option<i32>,
+    pub has_viewers: bool,
+    pub recent_viewers: Vec<i64>,
+}
+
+/// One viewer row (`stories.getStoryViewsList`).
+#[derive(Debug, Clone)]
+pub struct StoryViewerDto {
+    pub user_id: i64,
+    pub date: i32,
+    pub reaction: Option<ReactionChoiceDto>,
+    pub blocked: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoryViewsListDto {
+    pub count: i32,
+    pub views_count: i32,
+    pub forwards_count: i32,
+    pub reactions_count: i32,
+    pub viewers: Vec<StoryViewerDto>,
+    pub next_offset: Option<String>,
 }
 
 /// `stories.getAllStories`. First call: `state=None, next=false`.
@@ -178,6 +214,437 @@ pub fn send_story_reaction(
                 )?;
                 crate::management::cache_response_peers(client, &response);
                 crate::management::enqueue_response(client.snapshot.dc_id, &response)
+            })
+        })
+    })
+}
+
+fn story_ids(ids: &[i32]) -> Result<Box<Vector<i32>>, MtprotoError> {
+    if ids.is_empty() || ids.iter().any(|id| *id <= 0) {
+        return Err(MtprotoError::Message(
+            "positive story ids are required".into(),
+        ));
+    }
+    if ids.len() > 200 {
+        return Err(MtprotoError::Message(
+            "at most 200 story ids per request".into(),
+        ));
+    }
+    Ok(Box::new(Vector::Vector(VectorConstructor {
+        field_0: ids.len() as u32,
+        field_1: ids.to_vec(),
+    })))
+}
+
+fn boolean(value: bool) -> Box<Bool> {
+    Box::new(if value {
+        Bool::BoolTrue(BoolTrueConstructor {})
+    } else {
+        Bool::BoolFalse(BoolFalseConstructor {})
+    })
+}
+
+fn peer_stories_from_stories(chat_id: i64, response: &StoriesStories) -> PeerStoriesDto {
+    let StoriesStories::StoriesStories(body) = response;
+    let (title, username) = peer_title(chat_id, &body.users, &body.chats);
+    PeerStoriesDto {
+        chat_id,
+        title,
+        username,
+        max_read_id: None,
+        stories: vector_boxed_items(&body.stories).map(parse_story).collect(),
+    }
+}
+
+/// `stories.getStoriesByID`: expand skipped stories / open a direct link.
+/// At most 100 ids per call (server limit); extra ids are refused.
+pub fn get_stories_by_id(
+    handle: u64,
+    chat_id: i64,
+    ids: &[i32],
+) -> Result<PeerStoriesDto, MtprotoError> {
+    if ids.len() > 100 {
+        return Err(MtprotoError::Message(
+            "at most 100 story ids per getStoriesByID".into(),
+        ));
+    }
+    let id = story_ids(ids)?;
+    with_client_mut(handle, |client| {
+        call_with_migrate(client, |client| {
+            with_peer_refresh(client, chat_id, |client| {
+                let peer = input_peer_from_cached(require_usable_peer(&client.peers, chat_id)?);
+                let response: StoriesStories = mono_proto_runtime::api_invoke::invoke_api(
+                    &mut client.snapshot,
+                    client.api_id,
+                    StoriesGetStoriesByIdRequest {
+                        peer: Box::new(peer),
+                        id: id.clone(),
+                    },
+                )?;
+                let StoriesStories::StoriesStories(body) = &response;
+                cache_peers(client, &body.users, &body.chats);
+                Ok(peer_stories_from_stories(chat_id, &response))
+            })
+        })
+    })
+}
+
+/// `stories.getPinnedStories` (profile pinned) / archive, paged by offset id.
+pub fn get_pinned_stories(
+    handle: u64,
+    chat_id: i64,
+    offset_id: i32,
+    limit: i32,
+) -> Result<PeerStoriesDto, MtprotoError> {
+    stories_page(handle, chat_id, offset_id, limit, true)
+}
+
+pub fn get_stories_archive(
+    handle: u64,
+    chat_id: i64,
+    offset_id: i32,
+    limit: i32,
+) -> Result<PeerStoriesDto, MtprotoError> {
+    stories_page(handle, chat_id, offset_id, limit, false)
+}
+
+fn stories_page(
+    handle: u64,
+    chat_id: i64,
+    offset_id: i32,
+    limit: i32,
+    pinned: bool,
+) -> Result<PeerStoriesDto, MtprotoError> {
+    let limit = limit.clamp(1, 100);
+    with_client_mut(handle, |client| {
+        call_with_migrate(client, |client| {
+            with_peer_refresh(client, chat_id, |client| {
+                let peer = input_peer_from_cached(require_usable_peer(&client.peers, chat_id)?);
+                let response: StoriesStories = if pinned {
+                    mono_proto_runtime::api_invoke::invoke_api(
+                        &mut client.snapshot,
+                        client.api_id,
+                        StoriesGetPinnedStoriesRequest {
+                            peer: Box::new(peer),
+                            offset_id,
+                            limit,
+                        },
+                    )?
+                } else {
+                    mono_proto_runtime::api_invoke::invoke_api(
+                        &mut client.snapshot,
+                        client.api_id,
+                        StoriesGetStoriesArchiveRequest {
+                            peer: Box::new(peer),
+                            offset_id,
+                            limit,
+                        },
+                    )?
+                };
+                let StoriesStories::StoriesStories(body) = &response;
+                cache_peers(client, &body.users, &body.chats);
+                Ok(peer_stories_from_stories(chat_id, &response))
+            })
+        })
+    })
+}
+
+/// `stories.incrementStoryViews`: count views (skip in stealth mode until
+/// the user reacts/replies, matching tdesktop).
+pub fn increment_story_views(handle: u64, chat_id: i64, ids: &[i32]) -> Result<bool, MtprotoError> {
+    let id = story_ids(ids)?;
+    with_client_mut(handle, |client| {
+        call_with_migrate(client, |client| {
+            with_peer_refresh(client, chat_id, |client| {
+                let peer = input_peer_from_cached(require_usable_peer(&client.peers, chat_id)?);
+                let response: Bool = mono_proto_runtime::api_invoke::invoke_api(
+                    &mut client.snapshot,
+                    client.api_id,
+                    StoriesIncrementStoryViewsRequest {
+                        peer: Box::new(peer),
+                        id: id.clone(),
+                    },
+                )?;
+                Ok(matches!(response, Bool::BoolTrue(_)))
+            })
+        })
+    })
+}
+
+/// `stories.getAllReadPeerStories`: seed read markers; the answer arrives
+/// as updates and is enqueued like other update batches.
+pub fn get_all_read_peer_stories(handle: u64) -> Result<(), MtprotoError> {
+    with_client_mut(handle, |client| {
+        call_with_migrate(client, |client| {
+            let response: Updates = mono_proto_runtime::api_invoke::invoke_api(
+                &mut client.snapshot,
+                client.api_id,
+                StoriesGetAllReadPeerStoriesRequest {},
+            )?;
+            crate::management::cache_response_peers(client, &response);
+            crate::management::enqueue_response(client.snapshot.dc_id, &response)
+        })
+    })
+}
+
+/// `stories.deleteStories`; returns the ids the server deleted.
+pub fn delete_stories(handle: u64, chat_id: i64, ids: &[i32]) -> Result<Vec<i32>, MtprotoError> {
+    let id = story_ids(ids)?;
+    with_client_mut(handle, |client| {
+        call_with_migrate(client, |client| {
+            with_peer_refresh(client, chat_id, |client| {
+                let peer = input_peer_from_cached(require_usable_peer(&client.peers, chat_id)?);
+                let response: Vector<i32> = mono_proto_runtime::api_invoke::invoke_api(
+                    &mut client.snapshot,
+                    client.api_id,
+                    StoriesDeleteStoriesRequest {
+                        peer: Box::new(peer),
+                        id: id.clone(),
+                    },
+                )?;
+                Ok(vector_items(&response).to_vec())
+            })
+        })
+    })
+}
+
+/// `stories.togglePinned`: pin/unpin own stories on the profile.
+pub fn toggle_pinned_stories(
+    handle: u64,
+    chat_id: i64,
+    ids: &[i32],
+    pinned: bool,
+) -> Result<Vec<i32>, MtprotoError> {
+    let id = story_ids(ids)?;
+    with_client_mut(handle, |client| {
+        call_with_migrate(client, |client| {
+            with_peer_refresh(client, chat_id, |client| {
+                let peer = input_peer_from_cached(require_usable_peer(&client.peers, chat_id)?);
+                let response: Vector<i32> = mono_proto_runtime::api_invoke::invoke_api(
+                    &mut client.snapshot,
+                    client.api_id,
+                    StoriesTogglePinnedRequest {
+                        peer: Box::new(peer),
+                        id: id.clone(),
+                        pinned: boolean(pinned),
+                    },
+                )?;
+                Ok(vector_items(&response).to_vec())
+            })
+        })
+    })
+}
+
+/// `stories.togglePeerStoriesHidden` / `toggleAllStoriesHidden`.
+pub fn toggle_peer_stories_hidden(
+    handle: u64,
+    chat_id: i64,
+    hidden: bool,
+) -> Result<bool, MtprotoError> {
+    with_client_mut(handle, |client| {
+        call_with_migrate(client, |client| {
+            with_peer_refresh(client, chat_id, |client| {
+                let peer = input_peer_from_cached(require_usable_peer(&client.peers, chat_id)?);
+                let response: Bool = mono_proto_runtime::api_invoke::invoke_api(
+                    &mut client.snapshot,
+                    client.api_id,
+                    StoriesTogglePeerStoriesHiddenRequest {
+                        peer: Box::new(peer),
+                        hidden: boolean(hidden),
+                    },
+                )?;
+                Ok(matches!(response, Bool::BoolTrue(_)))
+            })
+        })
+    })
+}
+
+pub fn toggle_all_stories_hidden(handle: u64, hidden: bool) -> Result<bool, MtprotoError> {
+    with_client_mut(handle, |client| {
+        call_with_migrate(client, |client| {
+            let response: Bool = mono_proto_runtime::api_invoke::invoke_api(
+                &mut client.snapshot,
+                client.api_id,
+                StoriesToggleAllStoriesHiddenRequest {
+                    hidden: boolean(hidden),
+                },
+            )?;
+            Ok(matches!(response, Bool::BoolTrue(_)))
+        })
+    })
+}
+
+/// `stories.activateStealthMode` (Premium): hide recent / upcoming views.
+pub fn activate_stealth_mode(handle: u64, past: bool, future: bool) -> Result<(), MtprotoError> {
+    if !past && !future {
+        return Err(MtprotoError::Message(
+            "stealth mode needs past and/or future".into(),
+        ));
+    }
+    with_client_mut(handle, |client| {
+        call_with_migrate(client, |client| {
+            let response: Updates = mono_proto_runtime::api_invoke::invoke_api(
+                &mut client.snapshot,
+                client.api_id,
+                StoriesActivateStealthModeRequest {
+                    flags: (u32::from(past) * StoriesActivateStealthModeRequest::PAST_FLAG)
+                        | (u32::from(future) * StoriesActivateStealthModeRequest::FUTURE_FLAG),
+                    past: past.then(|| Box::new(True::True(TrueConstructor {}))),
+                    future: future.then(|| Box::new(True::True(TrueConstructor {}))),
+                },
+            )?;
+            crate::management::cache_response_peers(client, &response);
+            crate::management::enqueue_response(client.snapshot.dc_id, &response)
+        })
+    })
+}
+
+/// `stories.exportStoryLink`.
+pub fn export_story_link(handle: u64, chat_id: i64, story_id: i32) -> Result<String, MtprotoError> {
+    if story_id <= 0 {
+        return Err(MtprotoError::Message(
+            "a positive story id is required".into(),
+        ));
+    }
+    with_client_mut(handle, |client| {
+        call_with_migrate(client, |client| {
+            with_peer_refresh(client, chat_id, |client| {
+                let peer = input_peer_from_cached(require_usable_peer(&client.peers, chat_id)?);
+                let response: ExportedStoryLink = mono_proto_runtime::api_invoke::invoke_api(
+                    &mut client.snapshot,
+                    client.api_id,
+                    StoriesExportStoryLinkRequest {
+                        peer: Box::new(peer),
+                        id: story_id,
+                    },
+                )?;
+                let ExportedStoryLink::ExportedStoryLink(body) = response;
+                Ok(body.link)
+            })
+        })
+    })
+}
+
+/// `stories.getStoriesViews`: counters for own stories, in request order.
+pub fn get_stories_views(
+    handle: u64,
+    chat_id: i64,
+    ids: &[i32],
+) -> Result<Vec<StoryViewsDto>, MtprotoError> {
+    let id = story_ids(ids)?;
+    with_client_mut(handle, |client| {
+        call_with_migrate(client, |client| {
+            with_peer_refresh(client, chat_id, |client| {
+                let peer = input_peer_from_cached(require_usable_peer(&client.peers, chat_id)?);
+                let response: StoriesStoryViews = mono_proto_runtime::api_invoke::invoke_api(
+                    &mut client.snapshot,
+                    client.api_id,
+                    StoriesGetStoriesViewsRequest {
+                        peer: Box::new(peer),
+                        id: id.clone(),
+                    },
+                )?;
+                let StoriesStoryViews::StoriesStoryViews(body) = &response;
+                cache_peers(
+                    client,
+                    &body.users,
+                    &Vector::Vector(VectorConstructor {
+                        field_0: 0,
+                        field_1: Vec::new(),
+                    }),
+                );
+                Ok(vector_boxed_items(&body.views)
+                    .map(|views| {
+                        let mono_proto::latest::api::StoryViews::StoryViews(views) = views;
+                        StoryViewsDto {
+                            views_count: views.views_count,
+                            forwards_count: views.forwards_count,
+                            reactions_count: views.reactions_count,
+                            has_viewers: views.has_viewers.is_some(),
+                            recent_viewers: views
+                                .recent_viewers
+                                .as_deref()
+                                .map(|v| vector_items(v).to_vec())
+                                .unwrap_or_default(),
+                        }
+                    })
+                    .collect())
+            })
+        })
+    })
+}
+
+/// `stories.getStoryViewsList`: paged viewers of one own story.
+#[allow(clippy::too_many_arguments)]
+pub fn get_story_views_list(
+    handle: u64,
+    chat_id: i64,
+    story_id: i32,
+    offset: &str,
+    limit: i32,
+    just_contacts: bool,
+    reactions_first: bool,
+    forwards_first: bool,
+    query: Option<&str>,
+) -> Result<StoryViewsListDto, MtprotoError> {
+    if story_id <= 0 {
+        return Err(MtprotoError::Message(
+            "a positive story id is required".into(),
+        ));
+    }
+    let offset = offset.to_owned();
+    let query = query.map(str::to_owned);
+    with_client_mut(handle, |client| {
+        call_with_migrate(client, |client| {
+            with_peer_refresh(client, chat_id, |client| {
+                let peer = input_peer_from_cached(require_usable_peer(&client.peers, chat_id)?);
+                let response: StoriesStoryViewsList = mono_proto_runtime::api_invoke::invoke_api(
+                    &mut client.snapshot,
+                    client.api_id,
+                    StoriesGetStoryViewsListRequest {
+                        flags: (u32::from(just_contacts)
+                            * StoriesGetStoryViewsListRequest::JUST_CONTACTS_FLAG)
+                            | (u32::from(reactions_first)
+                                * StoriesGetStoryViewsListRequest::REACTIONS_FIRST_FLAG)
+                            | (u32::from(forwards_first)
+                                * StoriesGetStoryViewsListRequest::FORWARDS_FIRST_FLAG)
+                            | (u32::from(query.is_some())
+                                * StoriesGetStoryViewsListRequest::Q_FLAG),
+                        just_contacts: just_contacts
+                            .then(|| Box::new(True::True(TrueConstructor {}))),
+                        reactions_first: reactions_first
+                            .then(|| Box::new(True::True(TrueConstructor {}))),
+                        forwards_first: forwards_first
+                            .then(|| Box::new(True::True(TrueConstructor {}))),
+                        peer: Box::new(peer),
+                        q: query.clone(),
+                        id: story_id,
+                        offset: offset.clone(),
+                        limit: limit.clamp(1, 100),
+                    },
+                )?;
+                let StoriesStoryViewsList::StoriesStoryViewsList(body) = &response;
+                cache_peers(client, &body.users, &body.chats);
+                Ok(StoryViewsListDto {
+                    count: body.count,
+                    views_count: body.views_count,
+                    forwards_count: body.forwards_count,
+                    reactions_count: body.reactions_count,
+                    viewers: vector_boxed_items(&body.views)
+                        .filter_map(|view| match view {
+                            StoryView::StoryView(view) => Some(StoryViewerDto {
+                                user_id: view.user_id,
+                                date: view.date,
+                                reaction: view.reaction.as_deref().and_then(parse_reaction),
+                                blocked: view.blocked.is_some(),
+                            }),
+                            // Public forwards/reposts render as messages in
+                            // tdesktop; they are not plain viewer rows.
+                            _ => None,
+                        })
+                        .collect(),
+                    next_offset: body.next_offset.clone(),
+                })
             })
         })
     })

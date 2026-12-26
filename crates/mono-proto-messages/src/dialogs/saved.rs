@@ -247,3 +247,151 @@ pub fn saved_history_request(
         hash: 0,
     }
 }
+
+use mono_proto::latest::api::{
+    Bool, InputDialogPeer, InputDialogPeerConstructor, MessagesAffectedHistory,
+    MessagesDeleteSavedHistoryRequest, MessagesGetPinnedSavedDialogsRequest,
+    MessagesGetSavedDialogsByIdRequest, MessagesReorderPinnedSavedDialogsRequest,
+    MessagesToggleSavedDialogPinRequest, True, TrueConstructor, Vector, VectorConstructor,
+};
+
+fn dialog_peer(peer: InputPeer) -> Box<InputDialogPeer> {
+    Box::new(InputDialogPeer::InputDialogPeer(
+        InputDialogPeerConstructor {
+            peer: Box::new(peer),
+        },
+    ))
+}
+
+fn input_peer(peers: &HashMap<i64, CachedPeer>, peer_id: i64) -> Result<InputPeer, MtprotoError> {
+    Ok(input_peer_from_cached(peers::require_usable_peer(
+        peers, peer_id,
+    )?))
+}
+
+/// `messages.getPinnedSavedDialogs`: pinned sublists in saved order.
+pub fn get_pinned_saved_dialogs(
+    snapshot: &mut Snapshot,
+    api_id: i32,
+    peers: &mut HashMap<i64, CachedPeer>,
+    media_index: &mut MediaIndex,
+) -> Result<SavedDialogsPageDto, MtprotoError> {
+    let response: MessagesSavedDialogs =
+        api_invoke::invoke_api(snapshot, api_id, MessagesGetPinnedSavedDialogsRequest {})?;
+    page_from_saved_dialogs(response, peers, media_index, SAVED_DIALOGS_PAGE)
+}
+
+/// `messages.getSavedDialogsByID`: refresh specific sublists (stale check
+/// after deletions). At most 100 ids, as in tdesktop.
+pub fn get_saved_dialogs_by_id(
+    snapshot: &mut Snapshot,
+    api_id: i32,
+    peers: &mut HashMap<i64, CachedPeer>,
+    media_index: &mut MediaIndex,
+    parent_peer_id: Option<i64>,
+    peer_ids: &[i64],
+) -> Result<SavedDialogsPageDto, MtprotoError> {
+    if peer_ids.is_empty() || peer_ids.len() > 100 {
+        return Err(MtprotoError::Message(
+            "1..=100 saved dialog ids are required".into(),
+        ));
+    }
+    let parent_peer = optional_input_peer(peers, parent_peer_id)?;
+    let ids = peer_ids
+        .iter()
+        .map(|id| input_peer(peers, *id).map(Box::new))
+        .collect::<Result<Vec<_>, _>>()?;
+    let request = MessagesGetSavedDialogsByIdRequest {
+        flags: if parent_peer.is_some() {
+            MessagesGetSavedDialogsByIdRequest::PARENT_PEER_FLAG
+        } else {
+            0
+        },
+        parent_peer: parent_peer.map(Box::new),
+        ids: Box::new(Vector::Vector(VectorConstructor {
+            field_0: ids.len() as u32,
+            field_1: ids,
+        })),
+    };
+    let response: MessagesSavedDialogs = api_invoke::invoke_api(snapshot, api_id, request)?;
+    page_from_saved_dialogs(response, peers, media_index, SAVED_DIALOGS_PAGE)
+}
+
+/// `messages.toggleSavedDialogPin`.
+pub fn toggle_saved_dialog_pin(
+    snapshot: &mut Snapshot,
+    api_id: i32,
+    peers: &HashMap<i64, CachedPeer>,
+    peer_id: i64,
+    pinned: bool,
+) -> Result<bool, MtprotoError> {
+    let response: Bool = api_invoke::invoke_api(
+        snapshot,
+        api_id,
+        MessagesToggleSavedDialogPinRequest {
+            flags: u32::from(pinned) * MessagesToggleSavedDialogPinRequest::PINNED_FLAG,
+            pinned: pinned.then(|| Box::new(True::True(TrueConstructor {}))),
+            peer: dialog_peer(input_peer(peers, peer_id)?),
+        },
+    )?;
+    Ok(matches!(response, Bool::BoolTrue(_)))
+}
+
+/// `messages.reorderPinnedSavedDialogs` (drag-and-drop order).
+pub fn reorder_pinned_saved_dialogs(
+    snapshot: &mut Snapshot,
+    api_id: i32,
+    peers: &HashMap<i64, CachedPeer>,
+    peer_ids: &[i64],
+    force: bool,
+) -> Result<bool, MtprotoError> {
+    let order = peer_ids
+        .iter()
+        .map(|id| input_peer(peers, *id).map(dialog_peer))
+        .collect::<Result<Vec<_>, _>>()?;
+    let response: Bool = api_invoke::invoke_api(
+        snapshot,
+        api_id,
+        MessagesReorderPinnedSavedDialogsRequest {
+            flags: u32::from(force) * MessagesReorderPinnedSavedDialogsRequest::FORCE_FLAG,
+            force: force.then(|| Box::new(True::True(TrueConstructor {}))),
+            order: Box::new(Vector::Vector(VectorConstructor {
+                field_0: order.len() as u32,
+                field_1: order,
+            })),
+        },
+    )?;
+    Ok(matches!(response, Bool::BoolTrue(_)))
+}
+
+/// `messages.deleteSavedHistory`: delete a sublist's saved messages up to
+/// `max_id` (0 = all). Returns the affected-history offset; callers repeat
+/// while it is positive, as with deleteHistory.
+pub fn delete_saved_history(
+    snapshot: &mut Snapshot,
+    api_id: i32,
+    peers: &HashMap<i64, CachedPeer>,
+    parent_peer_id: Option<i64>,
+    peer_id: i64,
+    max_id: i32,
+) -> Result<i32, MtprotoError> {
+    let parent_peer = optional_input_peer(peers, parent_peer_id)?;
+    let response: MessagesAffectedHistory = api_invoke::invoke_api(
+        snapshot,
+        api_id,
+        MessagesDeleteSavedHistoryRequest {
+            flags: if parent_peer.is_some() {
+                MessagesDeleteSavedHistoryRequest::PARENT_PEER_FLAG
+            } else {
+                0
+            },
+            parent_peer: parent_peer.map(Box::new),
+            peer: Box::new(input_peer(peers, peer_id)?),
+            max_id,
+            min_date: None,
+            max_date: None,
+        },
+    )?;
+    let MessagesAffectedHistory::MessagesAffectedHistory(body) = response;
+    Ok(body.offset)
+}

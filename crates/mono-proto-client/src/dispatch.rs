@@ -790,6 +790,113 @@ pub fn get_saved_history(
     })
 }
 
+
+pub fn get_pinned_saved_dialogs(
+    handle: u64,
+) -> Result<SavedDialogsPageDto, MtprotoError> {
+    with_client_mut(handle, |state| {
+        mono_proto_runtime::rpc::with_rpc_timeout_secs(15, || {
+            call_with_migrate(state, |state| {
+                dialogs::get_pinned_saved_dialogs(
+                    &mut state.snapshot,
+                    state.api_id,
+                    &mut state.peers,
+                    &mut state.media,
+                )
+            })
+        })
+    })
+}
+
+pub fn get_saved_dialogs_by_id(
+    handle: u64,
+    peer_ids: &[i64],
+) -> Result<SavedDialogsPageDto, MtprotoError> {
+    let peer_ids = peer_ids.to_vec();
+    with_client_mut(handle, |state| {
+        mono_proto_runtime::rpc::with_rpc_timeout_secs(15, || {
+            call_with_migrate(state, |state| {
+                dialogs::get_saved_dialogs_by_id(
+                    &mut state.snapshot,
+                    state.api_id,
+                    &mut state.peers,
+                    &mut state.media,
+                    None,
+                    &peer_ids,
+                )
+            })
+        })
+    })
+}
+
+pub fn toggle_saved_dialog_pin(
+    handle: u64,
+    peer_id: i64,
+    pinned: bool,
+) -> Result<bool, MtprotoError> {
+    with_client_mut(handle, |state| {
+        mono_proto_runtime::rpc::with_rpc_timeout_secs(15, || {
+            call_with_migrate(state, |state| {
+                with_peer_refresh(state, peer_id, |state| {
+                    dialogs::toggle_saved_dialog_pin(
+                        &mut state.snapshot,
+                        state.api_id,
+                        &state.peers,
+                        peer_id,
+                        pinned,
+                    )
+                })
+            })
+        })
+    })
+}
+
+pub fn reorder_pinned_saved_dialogs(
+    handle: u64,
+    peer_ids: &[i64],
+    force: bool,
+) -> Result<bool, MtprotoError> {
+    let peer_ids = peer_ids.to_vec();
+    with_client_mut(handle, |state| {
+        mono_proto_runtime::rpc::with_rpc_timeout_secs(15, || {
+            call_with_migrate(state, |state| {
+                dialogs::reorder_pinned_saved_dialogs(
+                    &mut state.snapshot,
+                    state.api_id,
+                    &state.peers,
+                    &peer_ids,
+                    force,
+                )
+            })
+        })
+    })
+}
+
+/// Deletes a Saved sublist; repeats while the server reports more history.
+pub fn delete_saved_history(handle: u64, peer_id: i64) -> Result<(), MtprotoError> {
+    with_client_mut(handle, |state| {
+        mono_proto_runtime::rpc::with_rpc_timeout_secs(30, || {
+            call_with_migrate(state, |state| {
+                with_peer_refresh(state, peer_id, |state| {
+                    loop {
+                        let offset = dialogs::delete_saved_history(
+                            &mut state.snapshot,
+                            state.api_id,
+                            &state.peers,
+                            None,
+                            peer_id,
+                            0,
+                        )?;
+                        if offset <= 0 {
+                            return Ok(());
+                        }
+                    }
+                })
+            })
+        })
+    })
+}
+
 pub fn edit_forum_topic_hidden(
     handle: u64,
     chat_id: i64,

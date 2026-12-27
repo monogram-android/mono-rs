@@ -78,6 +78,7 @@ pub mod passkey_mapping;
 pub mod passkeys;
 pub mod persist;
 pub mod polls;
+pub mod profile_extras;
 pub mod registry;
 pub mod rich_messages;
 pub mod scheduled;

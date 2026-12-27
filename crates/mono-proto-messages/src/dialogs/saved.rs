@@ -153,8 +153,9 @@ pub fn page_from_saved_dialogs(
                     (&dialog.peer, false, dialog.top_message, dialog.unread_count)
                 }
             };
+            let peer_id = peer_chat_id(peer);
             SavedDialogDto {
-                peer_id: peer_chat_id(peer),
+                peer_id,
                 title: title_for_peer(peer, &user_names, &chat_meta)
                     .title
                     .to_string(),
@@ -163,6 +164,9 @@ pub fn page_from_saved_dialogs(
                 top_message_date: top_dates.get(&top_message).copied().unwrap_or(0),
                 unread_count,
                 last_message_preview: previews.get(&top_message).cloned(),
+                avatar_cache_key: media_index
+                    .get(&(peer_id, 0))
+                    .map(|m| m.cache_key.clone()),
             }
         })
         .collect();

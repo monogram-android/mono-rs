@@ -130,6 +130,8 @@ pub struct SavedDialogDto {
     /// Monoforum dialogs only; plain saved sublists report 0.
     pub unread_count: i32,
     pub last_message_preview: Option<String>,
+    /// Cache key for the sublist peer's avatar photo, when present.
+    pub avatar_cache_key: Option<String>,
 }
 
 #[derive(Debug, Clone)]

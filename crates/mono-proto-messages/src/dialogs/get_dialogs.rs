@@ -25,6 +25,10 @@ use crate::{
     ChatDto, DialogPreviewCache, DialogsCursorDto, DialogsPageDto, MtprotoError, PinnedDialogsDto,
 };
 
+/// Dialogs paging: first page 20, later pages 100.
+pub const DIALOGS_FIRST_PAGE: i32 = 20;
+pub const DIALOGS_PAGE: i32 = 100;
+
 fn mute_deadline(settings: &PeerNotifySettings) -> Option<i32> {
     let PeerNotifySettings::PeerNotifySettings(s) = settings else {
         return None;

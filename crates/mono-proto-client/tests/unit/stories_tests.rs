@@ -257,3 +257,169 @@ fn story_id_batches_are_validated_before_accessing_a_session() {
     assert!(export_story_link(0, 42, 0).is_err());
     assert!(activate_stealth_mode(0, false, false).is_err());
 }
+
+fn sample_upload_item(kind: &str) -> crate::UploadItemDto {
+    crate::UploadItemDto {
+        path: "story.jpg".into(),
+        kind: kind.into(),
+        mime_type: String::new(),
+        file_name: "story.jpg".into(),
+        caption: String::new(),
+        entities_json: None,
+        duration: 0,
+        width: 0,
+        height: 0,
+        random_id: 77,
+        spoiler: false,
+        ttl_seconds: None,
+    }
+}
+
+#[test]
+fn validates_story_period_and_parses_can_send_count() {
+    for secs in [6 * 3600, 12 * 3600, 24 * 3600, 48 * 3600] {
+        assert!(validate_story_period(Some(secs)).is_ok());
+    }
+    assert!(validate_story_period(None).is_ok());
+    assert!(validate_story_period(Some(3600)).is_err());
+    assert!(validate_story_period(Some(72 * 3600)).is_err());
+
+    let count = StoriesCanSendStoryCount::StoriesCanSendStoryCount(
+        mono_proto::latest::api::StoriesCanSendStoryCountConstructor { count_remains: 3 },
+    );
+    assert_eq!(parse_can_send_story_count(&count), 3);
+    assert!(can_send_story(0, 0).is_err());
+}
+
+#[test]
+fn builds_privacy_rules_for_all_modes() {
+    let mut peers = mono_proto_types::collections::HashMap::default();
+    peers.insert(
+        42,
+        CachedPeer {
+            kind: PeerKind::User,
+            id: 42,
+            access_hash: 999,
+            min_hash: false,
+        },
+    );
+    peers.insert(
+        -10,
+        CachedPeer {
+            kind: PeerKind::Chat,
+            id: 10,
+            access_hash: 0,
+            min_hash: false,
+        },
+    );
+
+    let all = build_privacy_rules(&StoryPrivacyDto::Everyone, &peers).unwrap();
+    assert!(matches!(
+        vector_boxed_items(&all).next().unwrap(),
+        InputPrivacyRule::InputPrivacyValueAllowAll(_)
+    ));
+    let contacts = build_privacy_rules(&StoryPrivacyDto::Contacts, &peers).unwrap();
+    assert!(matches!(
+        vector_boxed_items(&contacts).next().unwrap(),
+        InputPrivacyRule::InputPrivacyValueAllowContacts(_)
+    ));
+    let close = build_privacy_rules(&StoryPrivacyDto::CloseFriends, &peers).unwrap();
+    assert!(matches!(
+        vector_boxed_items(&close).next().unwrap(),
+        InputPrivacyRule::InputPrivacyValueAllowCloseFriends(_)
+    ));
+    let selected = build_privacy_rules(&StoryPrivacyDto::SelectedUsers(vec![42]), &peers).unwrap();
+    match vector_boxed_items(&selected).next().unwrap() {
+        InputPrivacyRule::InputPrivacyValueAllowUsers(body) => {
+            let user = vector_boxed_items(&body.users).next().unwrap();
+            assert!(matches!(
+                user,
+                InputUser::InputUser(u) if u.user_id == 42 && u.access_hash == 999
+            ));
+        }
+        other => panic!("unexpected rule: {other:?}"),
+    }
+
+    assert!(build_privacy_rules(&StoryPrivacyDto::SelectedUsers(vec![]), &peers).is_err());
+    assert!(build_privacy_rules(&StoryPrivacyDto::SelectedUsers(vec![-10]), &peers).is_err());
+    assert!(build_privacy_rules(&StoryPrivacyDto::SelectedUsers(vec![123]), &peers).is_err());
+}
+
+#[test]
+fn send_and_edit_story_requests_round_trip_flags_and_entities() {
+    let peers = mono_proto_types::collections::HashMap::default();
+    let peer = InputPeer::InputPeerSelf(InputPeerSelfConstructor {});
+    let media = InputMedia::InputMediaEmpty(
+        mono_proto::latest::api::InputMediaEmptyConstructor {},
+    );
+    let options = SendStoryOptionsDto {
+        pinned: true,
+        noforwards: true,
+        period: Some(48 * 3600),
+        caption: Some("hi bold".into()),
+        entities_json: Some(r#"[{"kind":"bold","offset":3,"length":4}]"#.into()),
+        privacy: StoryPrivacyDto::CloseFriends,
+        random_id: 12345,
+    };
+    let req = build_send_story_request(peer.clone(), media, &options, &peers).unwrap();
+    assert_eq!(
+        req.flags,
+        StoriesSendStoryRequest::PINNED_FLAG
+            | StoriesSendStoryRequest::NOFORWARDS_FLAG
+            | StoriesSendStoryRequest::CAPTION_FLAG
+            | StoriesSendStoryRequest::ENTITIES_FLAG
+            | StoriesSendStoryRequest::PERIOD_FLAG
+    );
+    let bytes = mono_proto_runtime::rpc::encode_boxed_bytes(&req).unwrap();
+    let mut decoder = Decoder::new(&bytes, Limits::default()).unwrap();
+    assert_eq!(decoder.read_u32().unwrap(), StoriesSendStoryRequest::ID);
+    let decoded = StoriesSendStoryRequest::decode(&mut decoder).unwrap();
+    decoder.finish().unwrap();
+    assert_eq!(decoded.period, Some(48 * 3600));
+    assert_eq!(decoded.caption.as_deref(), Some("hi bold"));
+    assert_eq!(decoded.random_id, 12345);
+    assert!(decoded.pinned.is_some() && decoded.noforwards.is_some());
+    assert!(decoded.entities.is_some());
+
+    // Edit request shares bit 1 between caption and entities.
+    let edit_opts = EditStoryOptionsDto {
+        caption: Some("updated".into()),
+        entities_json: None,
+        privacy: Some(StoryPrivacyDto::Contacts),
+    };
+    let edit_req = build_edit_story_request(peer, 9, &edit_opts, &peers).unwrap();
+    assert_eq!(
+        edit_req.flags,
+        StoriesEditStoryRequest::CAPTION_FLAG | StoriesEditStoryRequest::PRIVACY_RULES_FLAG
+    );
+    let bytes = mono_proto_runtime::rpc::encode_boxed_bytes(&edit_req).unwrap();
+    let mut decoder = Decoder::new(&bytes, Limits::default()).unwrap();
+    assert_eq!(decoder.read_u32().unwrap(), StoriesEditStoryRequest::ID);
+    let decoded = StoriesEditStoryRequest::decode(&mut decoder).unwrap();
+    decoder.finish().unwrap();
+    assert_eq!(decoded.id, 9);
+    assert_eq!(decoded.caption.as_deref(), Some("updated"));
+    assert!(decoded.entities.is_some());
+    assert!(decoded.privacy_rules.is_some());
+
+    // Invalid inputs fail before accessing a session.
+    assert!(send_story(0, 0, &sample_upload_item("photo"), &options).is_err());
+    assert!(send_story(0, 1, &sample_upload_item("document"), &options).is_err());
+    let mut zero_id = options.clone();
+    zero_id.random_id = 0;
+    assert!(send_story(0, 1, &sample_upload_item("photo"), &zero_id).is_err());
+    assert!(edit_story(0, 1, 0, &edit_opts).is_err());
+    assert!(
+        edit_story(
+            0,
+            1,
+            5,
+            &EditStoryOptionsDto {
+                caption: None,
+                entities_json: None,
+                privacy: None,
+            },
+        )
+        .is_err()
+    );
+}

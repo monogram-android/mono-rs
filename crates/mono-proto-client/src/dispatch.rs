@@ -317,6 +317,50 @@ pub fn update_self_username(
     })
 }
 
+pub(crate) fn stage_story_item(
+    handle: u64,
+    item: &crate::UploadItemDto,
+    mut on_progress: Option<&mut dyn FnMut(i32, i32)>,
+) -> Result<mono_proto::latest::api::InputFile, MtprotoError> {
+    struct CallbackProgress<'a>(&'a mut dyn FnMut(i32, i32));
+    impl mono_proto_messages::upload_rpc::UploadProgress for CallbackProgress<'_> {
+        fn refresh_due(&self) -> bool {
+            true
+        }
+        fn report(
+            &mut self,
+            _snapshot: &mut mono_proto_session::Snapshot,
+            offset: i32,
+            parts_total: i32,
+        ) {
+            (self.0)(offset, parts_total);
+        }
+    }
+    let client = get_client(handle)?;
+    let api_id = client.data.lock().api_id;
+    let items = std::slice::from_ref(item);
+    let staging = if let Some(cb) = on_progress.as_mut() {
+        let mut progress = CallbackProgress(*cb);
+        save_items_staged(&client, items, None, None, |snapshot, staging, check| {
+            mono_proto_messages::upload_rpc::save_streaming_with_progress(
+                snapshot,
+                api_id,
+                staging,
+                check,
+                Some(&mut progress),
+            )
+        })?
+    } else {
+        save_items_with(&client, api_id, items, |snapshot, batch| {
+            mono_proto_messages::upload_rpc::save_batch(snapshot, api_id, batch)
+        })?
+    };
+    Ok(mono_proto_messages::upload_rpc::staged_input_file(
+        item,
+        &staging[0],
+    ))
+}
+
 pub fn upload_self_photo(
     handle: u64,
     item: crate::UploadItemDto,

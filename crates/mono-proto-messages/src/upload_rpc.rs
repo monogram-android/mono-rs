@@ -1029,7 +1029,7 @@ fn apply_spoiler_ttl(
     Ok(())
 }
 
-fn input_media(item: &UploadItemDto, file: InputFile) -> Result<InputMedia, MtprotoError> {
+pub fn input_media(item: &UploadItemDto, file: InputFile) -> Result<InputMedia, MtprotoError> {
     validate_ttl_seconds(item.ttl_seconds)?;
     if item.kind == "voice" && (item.spoiler || item.ttl_seconds.is_some()) {
         return Err(MtprotoError::Message(

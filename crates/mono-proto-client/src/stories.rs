@@ -6,22 +6,28 @@
 
 use mono_proto::latest::api::{
     Bool, BoolFalseConstructor, BoolTrueConstructor, Chat, ChatPhoto, Document, ExportedStoryLink,
-    InputPeer, InputReplyTo, InputReplyToStoryConstructor, MessageMedia,
-    MessagesSendMessageRequest, PeerStories, Photo, Reaction, ReactionCustomEmojiConstructor,
-    ReactionEmojiConstructor, ReactionEmptyConstructor, StoriesActivateStealthModeRequest,
-    StoriesAllStories, StoriesDeleteStoriesRequest, StoriesExportStoryLinkRequest,
-    StoriesGetAllReadPeerStoriesRequest, StoriesGetAllStoriesRequest, StoriesGetPeerStoriesRequest,
-    StoriesGetPinnedStoriesRequest, StoriesGetStoriesArchiveRequest, StoriesGetStoriesByIdRequest,
-    StoriesGetStoriesViewsRequest, StoriesGetStoryViewsListRequest,
-    StoriesIncrementStoryViewsRequest, StoriesPeerStories, StoriesReadStoriesRequest,
-    StoriesSendReactionRequest, StoriesStealthMode, StoriesStories, StoriesStoryViews,
-    StoriesStoryViewsList, StoriesToggleAllStoriesHiddenRequest,
-    StoriesTogglePeerStoriesHiddenRequest, StoriesTogglePinnedRequest, StoryItem, StoryView, True,
-    TrueConstructor, Updates, User, UserProfilePhoto, Vector, VectorConstructor,
+    InputMedia, InputPeer, InputPrivacyRule, InputPrivacyValueAllowAllConstructor,
+    InputPrivacyValueAllowCloseFriendsConstructor, InputPrivacyValueAllowContactsConstructor,
+    InputPrivacyValueAllowUsersConstructor, InputReplyTo, InputReplyToStoryConstructor, InputUser,
+    InputUserConstructor, MessageEntity, MessageMedia, MessagesSendMessageRequest, PeerStories,
+    Photo, Reaction, ReactionCustomEmojiConstructor, ReactionEmojiConstructor,
+    ReactionEmptyConstructor, StoriesActivateStealthModeRequest, StoriesAllStories,
+    StoriesCanSendStoryCount, StoriesCanSendStoryRequest, StoriesDeleteStoriesRequest,
+    StoriesEditStoryRequest, StoriesExportStoryLinkRequest, StoriesGetAllReadPeerStoriesRequest,
+    StoriesGetAllStoriesRequest, StoriesGetPeerStoriesRequest, StoriesGetPinnedStoriesRequest,
+    StoriesGetStoriesArchiveRequest, StoriesGetStoriesByIdRequest, StoriesGetStoriesViewsRequest,
+    StoriesGetStoryViewsListRequest, StoriesIncrementStoryViewsRequest, StoriesPeerStories,
+    StoriesReadStoriesRequest, StoriesSendReactionRequest, StoriesSendStoryRequest,
+    StoriesStealthMode, StoriesStories, StoriesStoryViews, StoriesStoryViewsList,
+    StoriesToggleAllStoriesHiddenRequest, StoriesTogglePeerStoriesHiddenRequest,
+    StoriesTogglePinnedRequest, StoryItem, StoryView, True, TrueConstructor, Updates, User,
+    UserProfilePhoto, Vector, VectorConstructor,
 };
 use mono_proto_types::MtprotoError;
+use mono_proto_types::message_entities::input_entities_from_json;
 use mono_proto_types::peers::{
-    input_peer_from_cached, peer_chat_id, require_usable_peer, vector_boxed_items, vector_items,
+    CachedPeer, PeerKind, input_peer_from_cached, peer_chat_id, require_usable_peer,
+    vector_boxed_items, vector_items,
 };
 
 use crate::ReactionChoiceDto;
@@ -135,6 +141,315 @@ pub struct StoryViewsListDto {
     pub reactions_count: i32,
     pub viewers: Vec<StoryViewerDto>,
     pub next_offset: Option<String>,
+}
+
+/// Audience rule for `stories.sendStory` / `stories.editStory`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoryPrivacyDto {
+    Everyone,
+    Contacts,
+    CloseFriends,
+    SelectedUsers(Vec<i64>),
+}
+
+/// Options for `stories.sendStory`. Media areas (stickers/location), music
+/// and album assignment on send are omitted in this slice.
+#[derive(Debug, Clone)]
+pub struct SendStoryOptionsDto {
+    pub pinned: bool,
+    pub noforwards: bool,
+    /// Lifetime in seconds: 6h (21600), 12h (43200), 24h (86400), 48h (172800).
+    pub period: Option<i32>,
+    pub caption: Option<String>,
+    pub entities_json: Option<String>,
+    pub privacy: StoryPrivacyDto,
+    pub random_id: i64,
+}
+
+/// Options for `stories.editStory`.
+#[derive(Debug, Clone)]
+pub struct EditStoryOptionsDto {
+    pub caption: Option<String>,
+    pub entities_json: Option<String>,
+    pub privacy: Option<StoryPrivacyDto>,
+}
+
+/// Valid Telegram story lifetimes in seconds (6/12/24/48 hours).
+pub const ALLOWED_STORY_PERIODS: &[i32] = &[6 * 3600, 12 * 3600, 24 * 3600, 48 * 3600];
+
+/// `stories.canSendStory`: remaining story slots for `chat_id` (own user or channel).
+pub fn can_send_story(handle: u64, chat_id: i64) -> Result<i32, MtprotoError> {
+    if chat_id == 0 {
+        return Err(MtprotoError::Message("a peer is required".into()));
+    }
+    with_client_mut(handle, |client| {
+        call_with_migrate(client, |client| {
+            with_peer_refresh(client, chat_id, |client| {
+                let peer = input_peer_from_cached(require_usable_peer(&client.peers, chat_id)?);
+                let response: StoriesCanSendStoryCount = mono_proto_runtime::api_invoke::invoke_api(
+                    &mut client.snapshot,
+                    client.api_id,
+                    StoriesCanSendStoryRequest {
+                        peer: Box::new(peer),
+                    },
+                )?;
+                Ok(parse_can_send_story_count(&response))
+            })
+        })
+    })
+}
+
+/// Upload a photo or video through the existing staging pipeline and post it
+/// via `stories.sendStory`.
+pub fn send_story(
+    handle: u64,
+    chat_id: i64,
+    item: &crate::UploadItemDto,
+    options: &SendStoryOptionsDto,
+) -> Result<(), MtprotoError> {
+    send_story_with_progress(handle, chat_id, item, options, None)
+}
+
+/// Same as [`send_story`], reporting `(uploaded_parts, total_parts)` during upload.
+pub fn send_story_with_progress(
+    handle: u64,
+    chat_id: i64,
+    item: &crate::UploadItemDto,
+    options: &SendStoryOptionsDto,
+    on_progress: Option<&mut dyn FnMut(i32, i32)>,
+) -> Result<(), MtprotoError> {
+    validate_send_story_inputs(chat_id, item, options)?;
+    let input_file = crate::dispatch::stage_story_item(handle, item, on_progress)?;
+    let media = mono_proto_messages::upload_rpc::input_media(item, input_file)?;
+    let options = options.clone();
+    with_client_mut(handle, |client| {
+        call_with_migrate(client, |client| {
+            with_peer_refresh(client, chat_id, |client| {
+                let peer = input_peer_from_cached(require_usable_peer(&client.peers, chat_id)?);
+                let request = build_send_story_request(peer, media.clone(), &options, &client.peers)?;
+                let response: Updates = mono_proto_runtime::api_invoke::invoke_api(
+                    &mut client.snapshot,
+                    client.api_id,
+                    request,
+                )?;
+                crate::management::cache_response_peers(client, &response);
+                crate::management::enqueue_response(client.snapshot.dc_id, &response)
+            })
+        })
+    })
+}
+
+/// `stories.editStory`: update caption/entities and/or privacy rules.
+pub fn edit_story(
+    handle: u64,
+    chat_id: i64,
+    story_id: i32,
+    options: &EditStoryOptionsDto,
+) -> Result<(), MtprotoError> {
+    if chat_id == 0 || story_id <= 0 {
+        return Err(MtprotoError::Message(
+            "a peer and positive story id are required".into(),
+        ));
+    }
+    if options.caption.is_none() && options.entities_json.is_none() && options.privacy.is_none() {
+        return Err(MtprotoError::Message(
+            "at least one story field to edit is required".into(),
+        ));
+    }
+    let options = options.clone();
+    with_client_mut(handle, |client| {
+        call_with_migrate(client, |client| {
+            with_peer_refresh(client, chat_id, |client| {
+                let peer = input_peer_from_cached(require_usable_peer(&client.peers, chat_id)?);
+                let request = build_edit_story_request(peer, story_id, &options, &client.peers)?;
+                let response: Updates = mono_proto_runtime::api_invoke::invoke_api(
+                    &mut client.snapshot,
+                    client.api_id,
+                    request,
+                )?;
+                crate::management::cache_response_peers(client, &response);
+                crate::management::enqueue_response(client.snapshot.dc_id, &response)
+            })
+        })
+    })
+}
+
+fn validate_story_period(period: Option<i32>) -> Result<(), MtprotoError> {
+    if let Some(secs) = period
+        && !ALLOWED_STORY_PERIODS.contains(&secs)
+    {
+        return Err(MtprotoError::Message(format!(
+            "unsupported story period {secs}s (expected 6/12/24/48h)"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_send_story_inputs(
+    chat_id: i64,
+    item: &crate::UploadItemDto,
+    options: &SendStoryOptionsDto,
+) -> Result<(), MtprotoError> {
+    if chat_id == 0 {
+        return Err(MtprotoError::Message("a peer is required".into()));
+    }
+    if options.random_id == 0 {
+        return Err(MtprotoError::Message("a non-zero random_id is required".into()));
+    }
+    if !matches!(item.kind.as_str(), "photo" | "video") {
+        return Err(MtprotoError::Message(format!(
+            "stories support photo or video only (got {})",
+            item.kind
+        )));
+    }
+    validate_story_period(options.period)?;
+    if let StoryPrivacyDto::SelectedUsers(ids) = &options.privacy
+        && ids.is_empty()
+    {
+        return Err(MtprotoError::Message(
+            "selected users privacy requires at least one user".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_can_send_story_count(response: &StoriesCanSendStoryCount) -> i32 {
+    let StoriesCanSendStoryCount::StoriesCanSendStoryCount(body) = response;
+    body.count_remains
+}
+
+fn build_privacy_rules(
+    privacy: &StoryPrivacyDto,
+    peers: &mono_proto_types::collections::HashMap<i64, CachedPeer>,
+) -> Result<Box<Vector<Box<InputPrivacyRule>>>, MtprotoError> {
+    let rule = match privacy {
+        StoryPrivacyDto::Everyone => {
+            InputPrivacyRule::InputPrivacyValueAllowAll(InputPrivacyValueAllowAllConstructor {})
+        }
+        StoryPrivacyDto::Contacts => InputPrivacyRule::InputPrivacyValueAllowContacts(
+            InputPrivacyValueAllowContactsConstructor {},
+        ),
+        StoryPrivacyDto::CloseFriends => InputPrivacyRule::InputPrivacyValueAllowCloseFriends(
+            InputPrivacyValueAllowCloseFriendsConstructor {},
+        ),
+        StoryPrivacyDto::SelectedUsers(ids) => {
+            if ids.is_empty() {
+                return Err(MtprotoError::Message(
+                    "selected users privacy requires at least one user".into(),
+                ));
+            }
+            let mut users = Vec::with_capacity(ids.len());
+            for id in ids {
+                let cached = require_usable_peer(peers, *id)?;
+                if cached.kind != PeerKind::User || cached.id <= 0 {
+                    return Err(MtprotoError::Message(
+                        "selected story viewer must be a cached user".into(),
+                    ));
+                }
+                users.push(Box::new(InputUser::InputUser(InputUserConstructor {
+                    user_id: cached.id,
+                    access_hash: cached.access_hash,
+                })));
+            }
+            InputPrivacyRule::InputPrivacyValueAllowUsers(InputPrivacyValueAllowUsersConstructor {
+                users: Box::new(Vector::Vector(VectorConstructor {
+                    field_0: users.len() as u32,
+                    field_1: users,
+                })),
+            })
+        }
+    };
+    Ok(Box::new(Vector::Vector(VectorConstructor {
+        field_0: 1,
+        field_1: vec![Box::new(rule)],
+    })))
+}
+
+fn empty_entities() -> Box<Vector<Box<MessageEntity>>> {
+    Box::new(Vector::Vector(VectorConstructor {
+        field_0: 0,
+        field_1: Vec::new(),
+    }))
+}
+
+fn build_send_story_request(
+    peer: InputPeer,
+    media: InputMedia,
+    options: &SendStoryOptionsDto,
+    peers: &mono_proto_types::collections::HashMap<i64, CachedPeer>,
+) -> Result<StoriesSendStoryRequest, MtprotoError> {
+    validate_story_period(options.period)?;
+    let privacy_rules = build_privacy_rules(&options.privacy, peers)?;
+    let caption = options
+        .caption
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned);
+    let (_, entities) = input_entities_from_json(options.entities_json.as_deref(), peers)?;
+    let entities = if caption.is_some() { entities } else { None };
+    let flags = (u32::from(options.pinned) * StoriesSendStoryRequest::PINNED_FLAG)
+        | (u32::from(options.noforwards) * StoriesSendStoryRequest::NOFORWARDS_FLAG)
+        | (u32::from(caption.is_some()) * StoriesSendStoryRequest::CAPTION_FLAG)
+        | (u32::from(entities.is_some()) * StoriesSendStoryRequest::ENTITIES_FLAG)
+        | (u32::from(options.period.is_some()) * StoriesSendStoryRequest::PERIOD_FLAG);
+    Ok(StoriesSendStoryRequest {
+        flags,
+        pinned: options
+            .pinned
+            .then(|| Box::new(True::True(TrueConstructor {}))),
+        noforwards: options
+            .noforwards
+            .then(|| Box::new(True::True(TrueConstructor {}))),
+        fwd_modified: None,
+        peer: Box::new(peer),
+        media: Box::new(media),
+        media_areas: None,
+        caption,
+        entities,
+        privacy_rules,
+        random_id: options.random_id,
+        period: options.period,
+        fwd_from_id: None,
+        fwd_from_story: None,
+        albums: None,
+        music: None,
+    })
+}
+
+fn build_edit_story_request(
+    peer: InputPeer,
+    story_id: i32,
+    options: &EditStoryOptionsDto,
+    peers: &mono_proto_types::collections::HashMap<i64, CachedPeer>,
+) -> Result<StoriesEditStoryRequest, MtprotoError> {
+    let privacy_rules = options
+        .privacy
+        .as_ref()
+        .map(|privacy| build_privacy_rules(privacy, peers))
+        .transpose()?;
+    // In stories.editStory, caption and entities share flag bit 1.
+    let update_caption = options.caption.is_some() || options.entities_json.is_some();
+    let (caption, entities) = if update_caption {
+        let text = options.caption.clone().unwrap_or_default();
+        let (_, parsed) = input_entities_from_json(options.entities_json.as_deref(), peers)?;
+        (Some(text), Some(parsed.unwrap_or_else(empty_entities)))
+    } else {
+        (None, None)
+    };
+    let flags = (u32::from(update_caption) * StoriesEditStoryRequest::CAPTION_FLAG)
+        | (u32::from(privacy_rules.is_some()) * StoriesEditStoryRequest::PRIVACY_RULES_FLAG);
+    Ok(StoriesEditStoryRequest {
+        flags,
+        peer: Box::new(peer),
+        id: story_id,
+        media: None,
+        media_areas: None,
+        caption,
+        entities,
+        privacy_rules,
+        music: None,
+    })
 }
 
 /// `stories.getAllStories`. First call: `state=None, next=false`.

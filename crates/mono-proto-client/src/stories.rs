@@ -1,10 +1,13 @@
-//! Stories backend (`stories.*`): feed, per-peer stories, read marker and
-//! story reactions. DTOs are plain data for the desktop worker; media
-//! download itself stays with the existing media lanes.
+//! Stories backend (`stories.*`): feed, per-peer stories, read marker,
+//! story reactions and replies, and story media download. DTOs are plain
+//! data for the desktop worker; media bytes move through the existing
+//! download lanes without entering the message media index, where a story
+//! id would collide with a message id of the same peer.
 
 use mono_proto::latest::api::{
-    Bool, BoolFalseConstructor, BoolTrueConstructor, Chat, Document, ExportedStoryLink, InputPeer,
-    MessageMedia, PeerStories, Photo, Reaction, ReactionCustomEmojiConstructor,
+    Bool, BoolFalseConstructor, BoolTrueConstructor, Chat, ChatPhoto, Document, ExportedStoryLink,
+    InputPeer, InputReplyTo, InputReplyToStoryConstructor, MessageMedia,
+    MessagesSendMessageRequest, PeerStories, Photo, Reaction, ReactionCustomEmojiConstructor,
     ReactionEmojiConstructor, ReactionEmptyConstructor, StoriesActivateStealthModeRequest,
     StoriesAllStories, StoriesDeleteStoriesRequest, StoriesExportStoryLinkRequest,
     StoriesGetAllReadPeerStoriesRequest, StoriesGetAllStoriesRequest, StoriesGetPeerStoriesRequest,
@@ -14,7 +17,7 @@ use mono_proto::latest::api::{
     StoriesSendReactionRequest, StoriesStealthMode, StoriesStories, StoriesStoryViews,
     StoriesStoryViewsList, StoriesToggleAllStoriesHiddenRequest,
     StoriesTogglePeerStoriesHiddenRequest, StoriesTogglePinnedRequest, StoryItem, StoryView, True,
-    TrueConstructor, Updates, User, Vector, VectorConstructor,
+    TrueConstructor, Updates, User, UserProfilePhoto, Vector, VectorConstructor,
 };
 use mono_proto_types::MtprotoError;
 use mono_proto_types::peers::{
@@ -31,13 +34,31 @@ pub enum StoryMediaDto {
     Empty,
     Photo {
         photo_id: Option<i64>,
+        width: Option<i32>,
+        height: Option<i32>,
+        file_size: Option<i64>,
     },
     Document {
         document_id: Option<i64>,
         mime_type: Option<String>,
         size: Option<i64>,
+        width: Option<i32>,
+        height: Option<i32>,
+        duration_secs: Option<i32>,
     },
     Unsupported,
+}
+
+impl StoryMediaDto {
+    pub fn is_video(&self) -> bool {
+        matches!(
+            self,
+            Self::Document {
+                mime_type: Some(mime),
+                ..
+            } if mime.starts_with("video/")
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -69,6 +90,8 @@ pub struct PeerStoriesDto {
     pub chat_id: i64,
     pub title: Option<String>,
     pub username: Option<String>,
+    /// `avatar:{peer}:{photo}[:video]` key for the ribbon avatar poster.
+    pub avatar_cache_key: Option<String>,
     pub max_read_id: Option<i32>,
     pub stories: Vec<StoryDto>,
 }
@@ -219,6 +242,122 @@ pub fn send_story_reaction(
     })
 }
 
+/// Download one story's media to `dest_path` through the media lanes.
+/// The story is re-fetched by id first, so the file reference is fresh and
+/// nothing is written into the message media index. `thumb` fetches the
+/// poster rendition of a video story instead of the full file.
+pub fn download_story_media(
+    handle: u64,
+    chat_id: i64,
+    story_id: i32,
+    dest_path: &str,
+    thumb: bool,
+) -> Result<String, MtprotoError> {
+    if chat_id == 0 || story_id <= 0 {
+        return Err(MtprotoError::Message(
+            "a peer and positive story id are required".into(),
+        ));
+    }
+    let client = crate::registry::get_client(handle)?;
+    let _policy = mono_proto_runtime::transfer_policy::bind(std::sync::Arc::clone(&client.policy));
+    let fetch = |handle: u64| {
+        with_client_mut(handle, |client| {
+            call_with_migrate(client, |client| {
+                with_peer_refresh(client, chat_id, |client| {
+                    let peer = input_peer_from_cached(require_usable_peer(&client.peers, chat_id)?);
+                    let response: StoriesStories = mono_proto_runtime::api_invoke::invoke_api(
+                        &mut client.snapshot,
+                        client.api_id,
+                        StoriesGetStoriesByIdRequest {
+                            peer: Box::new(peer),
+                            id: story_ids(&[story_id])?,
+                        },
+                    )?;
+                    let StoriesStories::StoriesStories(body) = &response;
+                    cache_peers(client, &body.users, &body.chats);
+                    let media = vector_boxed_items(&body.stories)
+                        .find_map(|item| match item {
+                            StoryItem::StoryItem(story) if story.id == story_id => {
+                                mono_proto_media::index::extract_from_media(&story.media)
+                                    .map(|(media, _)| media)
+                            }
+                            _ => None,
+                        })
+                        .ok_or_else(|| {
+                            MtprotoError::Message("story has no downloadable media".into())
+                        })?;
+                    let kind = if thumb {
+                        mono_proto_media::location::MediaDownloadKind::Thumb
+                    } else {
+                        mono_proto_media::location::MediaDownloadKind::Full
+                    };
+                    let media = mono_proto_media::location::media_for_download(&media, kind)?;
+                    Ok((client.api_id, client.snapshot.clone(), media))
+                })
+            })
+        })
+    };
+    let (api_id, home, media) = fetch(handle)?;
+    let dest = std::path::Path::new(dest_path);
+    match crate::media_download::download_media_on_lane(
+        handle, &client, &home, api_id, &media, dest,
+    ) {
+        Err(error) if mono_proto_media::location::is_file_reference_error(&error) => {
+            let (api_id, home, media) = fetch(handle)?;
+            crate::media_download::download_media_on_lane(
+                handle, &client, &home, api_id, &media, dest,
+            )
+        }
+        result => result,
+    }
+}
+
+/// Reply to a story: `messages.sendMessage` with `inputReplyToStory`.
+/// Bypasses the outgoing journal, so there is no pending bubble; the
+/// caller surfaces success/failure directly.
+pub fn send_story_reply(
+    handle: u64,
+    chat_id: i64,
+    story_id: i32,
+    text: &str,
+    random_id: i64,
+) -> Result<(), MtprotoError> {
+    let text = text.trim();
+    if chat_id == 0 || story_id <= 0 || text.is_empty() {
+        return Err(MtprotoError::Message(
+            "a peer, positive story id and text are required".into(),
+        ));
+    }
+    let text = text.to_owned();
+    with_client_mut(handle, |client| {
+        call_with_migrate(client, |client| {
+            with_peer_refresh(client, chat_id, |client| {
+                let peer = input_peer_from_cached(require_usable_peer(&client.peers, chat_id)?);
+                let request = mono_proto_messages::messages::mapping::send_message_request(
+                    MessagesSendMessageRequest::REPLY_TO_FLAG,
+                    Box::new(peer.clone()),
+                    Some(Box::new(InputReplyTo::InputReplyToStory(
+                        InputReplyToStoryConstructor {
+                            peer: Box::new(peer),
+                            story_id,
+                        },
+                    ))),
+                    text.clone(),
+                    random_id,
+                    None,
+                );
+                let response: Updates = mono_proto_runtime::api_invoke::invoke_api(
+                    &mut client.snapshot,
+                    client.api_id,
+                    request,
+                )?;
+                crate::management::cache_response_peers(client, &response);
+                crate::management::enqueue_response(client.snapshot.dc_id, &response)
+            })
+        })
+    })
+}
+
 fn story_ids(ids: &[i32]) -> Result<Box<Vector<i32>>, MtprotoError> {
     if ids.is_empty() || ids.iter().any(|id| *id <= 0) {
         return Err(MtprotoError::Message(
@@ -246,11 +385,12 @@ fn boolean(value: bool) -> Box<Bool> {
 
 fn peer_stories_from_stories(chat_id: i64, response: &StoriesStories) -> PeerStoriesDto {
     let StoriesStories::StoriesStories(body) = response;
-    let (title, username) = peer_title(chat_id, &body.users, &body.chats);
+    let (title, username, avatar_cache_key) = peer_title(chat_id, &body.users, &body.chats);
     PeerStoriesDto {
         chat_id,
         title,
         username,
+        avatar_cache_key,
         max_read_id: None,
         stories: vector_boxed_items(&body.stories).map(parse_story).collect(),
     }
@@ -757,11 +897,12 @@ fn parse_peer_stories(
 ) -> PeerStoriesDto {
     let PeerStories::PeerStories(body) = peer_stories;
     let chat_id = peer_chat_id(&body.peer);
-    let (title, username) = peer_title(chat_id, users, chats);
+    let (title, username, avatar_cache_key) = peer_title(chat_id, users, chats);
     PeerStoriesDto {
         chat_id,
         title,
         username,
+        avatar_cache_key,
         max_read_id: body.max_read_id,
         stories: vector_boxed_items(&body.stories).map(parse_story).collect(),
     }
@@ -839,6 +980,7 @@ fn parse_story(item: &StoryItem) -> StoryDto {
 }
 
 fn parse_media(media: &MessageMedia) -> StoryMediaDto {
+    let metrics = mono_proto_media::index::extract_from_media(media).map(|(_, metrics)| metrics);
     match media {
         MessageMedia::MessageMediaEmpty(_) => StoryMediaDto::Empty,
         MessageMedia::MessageMediaPhoto(body) => StoryMediaDto::Photo {
@@ -846,17 +988,26 @@ fn parse_media(media: &MessageMedia) -> StoryMediaDto {
                 Photo::Photo(photo) => Some(photo.id),
                 Photo::PhotoEmpty(_) => None,
             }),
+            width: metrics.as_ref().and_then(|m| m.width),
+            height: metrics.as_ref().and_then(|m| m.height),
+            file_size: metrics.and_then(|m| m.file_size),
         },
         MessageMedia::MessageMediaDocument(body) => match body.document.as_deref() {
             Some(Document::Document(document)) => StoryMediaDto::Document {
                 document_id: Some(document.id),
                 mime_type: Some(document.mime_type.clone()),
                 size: Some(document.size),
+                width: metrics.as_ref().and_then(|m| m.width),
+                height: metrics.as_ref().and_then(|m| m.height),
+                duration_secs: metrics.and_then(|m| m.duration),
             },
             _ => StoryMediaDto::Document {
                 document_id: None,
                 mime_type: None,
                 size: None,
+                width: None,
+                height: None,
+                duration_secs: None,
             },
         },
         _ => StoryMediaDto::Unsupported,
@@ -886,51 +1037,79 @@ fn peer_title(
     chat_id: i64,
     users: &Vector<Box<User>>,
     chats: &Vector<Box<Chat>>,
-) -> (Option<String>, Option<String>) {
+) -> (Option<String>, Option<String>, Option<String>) {
     if chat_id > 0 {
         for user in vector_boxed_items(users) {
-            if let User::User(user) = user {
-                if user.id == chat_id {
-                    let title = [user.first_name.as_deref(), user.last_name.as_deref()]
-                        .into_iter()
-                        .flatten()
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    return ((!title.is_empty()).then_some(title), user.username.clone());
-                }
+            if let User::User(user) = user
+                && user.id == chat_id
+            {
+                let title = [user.first_name.as_deref(), user.last_name.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let avatar = match user.photo.as_deref() {
+                    Some(UserProfilePhoto::UserProfilePhoto(photo)) if photo.photo_id != 0 => {
+                        Some(mono_proto_media::index::avatar_cache_key(
+                            chat_id,
+                            photo.photo_id,
+                            photo.has_video.is_some(),
+                        ))
+                    }
+                    _ => None,
+                };
+                return (
+                    (!title.is_empty()).then_some(title),
+                    user.username.clone(),
+                    avatar,
+                );
             }
         }
     } else {
         for chat in vector_boxed_items(chats) {
-            let (id, title, username) = match chat {
+            let (id, title, username, photo) = match chat {
                 Chat::Chat(chat) => (
                     mono_proto_types::peers::chat_id_for_chat(chat.id),
                     Some(chat.title.clone()),
                     None,
+                    Some(&*chat.photo),
                 ),
                 Chat::ChatForbidden(chat) => (
                     mono_proto_types::peers::chat_id_for_chat(chat.id),
                     Some(chat.title.clone()),
+                    None,
                     None,
                 ),
                 Chat::Channel(chat) => (
                     mono_proto_types::peers::chat_id_for_channel(chat.id),
                     Some(chat.title.clone()),
                     chat.username.clone(),
+                    Some(&*chat.photo),
                 ),
                 Chat::ChannelForbidden(chat) => (
                     mono_proto_types::peers::chat_id_for_channel(chat.id),
                     Some(chat.title.clone()),
                     None,
+                    None,
                 ),
                 _ => continue,
             };
             if id == chat_id {
-                return (title, username);
+                let avatar = match photo {
+                    Some(ChatPhoto::ChatPhoto(photo)) if photo.photo_id != 0 => {
+                        Some(mono_proto_media::index::avatar_cache_key(
+                            chat_id,
+                            photo.photo_id,
+                            photo.has_video.is_some(),
+                        ))
+                    }
+                    _ => None,
+                };
+                return (title, username, avatar);
             }
         }
     }
-    (None, None)
+    (None, None, None)
 }
 
 #[cfg(test)]

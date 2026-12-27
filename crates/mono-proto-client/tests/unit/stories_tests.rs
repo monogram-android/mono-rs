@@ -230,7 +230,17 @@ fn invalid_story_operations_fail_before_accessing_a_session() {
             ttl_seconds: None,
             video: None,
         });
-    assert_eq!(parse_media(&media), StoryMediaDto::Photo { photo_id: None });
+    assert_eq!(
+        parse_media(&media),
+        StoryMediaDto::Photo {
+            photo_id: None,
+            width: None,
+            height: None,
+            file_size: None,
+        }
+    );
+    assert!(download_story_media(0, 42, 0, "/tmp/story", false).is_err());
+    assert!(send_story_reply(0, 42, 1, "  ", 7).is_err());
 }
 
 #[test]

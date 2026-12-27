@@ -2,10 +2,19 @@
 //! `messages.requestAppWebView`, `messages.getBotApp`, `messages.sendWebViewData`).
 
 use mono_proto::latest::api::{
-    DataJson, DataJsonConstructor, InputBotApp, InputPeer, InputUser,
+    BotApp, DataJson, DataJsonConstructor, InputBotApp, InputBotAppShortNameConstructor, InputPeer,
+    InputUser, InputUserConstructor, MessagesBotApp, MessagesGetBotAppRequest,
     MessagesRequestAppWebViewRequest, MessagesRequestSimpleWebViewRequest,
-    MessagesRequestWebViewRequest, True, TrueConstructor, WebViewResult,
+    MessagesRequestWebViewRequest, MessagesSendWebViewDataRequest, True, TrueConstructor, Updates,
+    WebViewResult,
 };
+use mono_proto_messages::peers::{input_peer_from_cached, require_usable_peer};
+use mono_proto_runtime::api_invoke;
+use mono_proto_types::MtprotoError;
+
+use crate::access::with_client_mut;
+use crate::media_download::with_peer_refresh;
+use crate::session::call_with_migrate;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebViewLaunchDto {
@@ -13,6 +22,16 @@ pub struct WebViewLaunchDto {
     pub query_id: Option<i64>,
     pub fullsize: bool,
     pub fullscreen: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotAppDto {
+    pub id: i64,
+    pub access_hash: i64,
+    pub short_name: String,
+    pub title: String,
+    pub description: String,
+    pub write_allowed: bool,
 }
 
 pub fn build_theme_params_json(
@@ -29,6 +48,7 @@ pub fn build_theme_params_json(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_request_web_view(
     peer: InputPeer,
     bot: InputUser,
@@ -159,69 +179,189 @@ pub fn map_web_view_result(result: WebViewResult) -> WebViewLaunchDto {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use mono_proto::latest::api::{
-        InputBotAppShortNameConstructor, InputPeerEmptyConstructor, InputUserConstructor,
-        WebViewResultUrlConstructor,
-    };
-
-    #[test]
-    fn builds_webview_request_flags_and_maps_result() {
-        let req = build_request_web_view(
-            InputPeer::InputPeerEmpty(InputPeerEmptyConstructor {}),
-            InputUser::InputUser(InputUserConstructor {
-                user_id: 10,
-                access_hash: 20,
-            }),
-            Some("https://example.app".into()),
-            Some("ref".into()),
-            Some(build_theme_params_json(
-                "#ffffff", "#000000", "#999999", "#2aabee", "#2aabee", "#ffffff", "#f1f1f1",
-            )),
-            "tdesktop",
-            true,
-            true,
-        );
-        let expected = MessagesRequestWebViewRequest::FROM_BOT_MENU_FLAG
-            | MessagesRequestWebViewRequest::FULLSCREEN_FLAG
-            | MessagesRequestWebViewRequest::URL_FLAG
-            | MessagesRequestWebViewRequest::START_PARAM_FLAG
-            | MessagesRequestWebViewRequest::THEME_PARAMS_FLAG;
-        assert_eq!(req.flags, expected);
-
-        let app_req = build_request_app_web_view(
-            InputPeer::InputPeerEmpty(InputPeerEmptyConstructor {}),
-            InputBotApp::InputBotAppShortName(InputBotAppShortNameConstructor {
-                bot_id: Box::new(InputUser::InputUser(InputUserConstructor {
-                    user_id: 10,
-                    access_hash: 20,
-                })),
-                short_name: "demo".into(),
-            }),
-            None,
-            None,
-            "tdesktop",
-            true,
-            false,
-        );
-        assert_eq!(
-            app_req.flags,
-            MessagesRequestAppWebViewRequest::WRITE_ALLOWED_FLAG
-        );
-
-        let mapped = map_web_view_result(WebViewResult::WebViewResultUrl(
-            WebViewResultUrlConstructor {
-                flags: 0,
-                fullsize: None,
-                fullscreen: None,
-                same_origin: None,
-                query_id: Some(77),
-                url: "https://example.app/#tgWebAppData=x".into(),
-            },
-        ));
-        assert_eq!(mapped.query_id, Some(77));
-        assert!(mapped.url.starts_with("https://example.app/"));
+pub fn map_bot_app_result(result: MessagesBotApp) -> Option<BotAppDto> {
+    let MessagesBotApp::MessagesBotApp(msg_app) = result;
+    let write_allowed = msg_app.inactive.is_none() && msg_app.request_write_access.is_none();
+    match *msg_app.app {
+        BotApp::BotApp(app) => Some(BotAppDto {
+            id: app.id,
+            access_hash: app.access_hash,
+            short_name: app.short_name,
+            title: app.title,
+            description: app.description,
+            write_allowed,
+        }),
+        BotApp::BotAppNotModified(_) => None,
     }
 }
+
+#[allow(clippy::too_many_arguments)]
+pub fn request_web_view(
+    handle: u64,
+    peer_id: i64,
+    bot_id: i64,
+    url: Option<String>,
+    start_param: Option<String>,
+    theme_params_json: Option<String>,
+    from_bot_menu: bool,
+    fullscreen: bool,
+) -> Result<WebViewLaunchDto, MtprotoError> {
+    with_client_mut(handle, |state| {
+        call_with_migrate(state, |state| {
+            with_peer_refresh(state, peer_id, |state| {
+                let peer = input_peer_from_cached(require_usable_peer(&state.peers, peer_id)?);
+                let bot_cached = require_usable_peer(&state.peers, bot_id)?;
+                let bot = InputUser::InputUser(InputUserConstructor {
+                    user_id: bot_cached.id,
+                    access_hash: bot_cached.access_hash,
+                });
+                let req = build_request_web_view(
+                    peer,
+                    bot,
+                    url.clone(),
+                    start_param.clone(),
+                    theme_params_json.clone(),
+                    "tdesktop",
+                    from_bot_menu,
+                    fullscreen,
+                );
+                let resp: WebViewResult =
+                    api_invoke::invoke_api(&mut state.snapshot, state.api_id, req)?;
+                Ok(map_web_view_result(resp))
+            })
+        })
+    })
+}
+
+pub fn request_simple_web_view(
+    handle: u64,
+    bot_id: i64,
+    url: Option<String>,
+    start_param: Option<String>,
+    theme_params_json: Option<String>,
+    from_side_menu: bool,
+    fullscreen: bool,
+) -> Result<WebViewLaunchDto, MtprotoError> {
+    with_client_mut(handle, |state| {
+        call_with_migrate(state, |state| {
+            with_peer_refresh(state, bot_id, |state| {
+                let bot_cached = require_usable_peer(&state.peers, bot_id)?;
+                let bot = InputUser::InputUser(InputUserConstructor {
+                    user_id: bot_cached.id,
+                    access_hash: bot_cached.access_hash,
+                });
+                let req = build_request_simple_web_view(
+                    bot,
+                    url.clone(),
+                    start_param.clone(),
+                    theme_params_json.clone(),
+                    "tdesktop",
+                    from_side_menu,
+                    fullscreen,
+                );
+                let resp: WebViewResult =
+                    api_invoke::invoke_api(&mut state.snapshot, state.api_id, req)?;
+                Ok(map_web_view_result(resp))
+            })
+        })
+    })
+}
+
+pub fn request_app_web_view(
+    handle: u64,
+    peer_id: i64,
+    bot_id: i64,
+    short_name: String,
+    start_param: Option<String>,
+    theme_params_json: Option<String>,
+    write_allowed: bool,
+    fullscreen: bool,
+) -> Result<WebViewLaunchDto, MtprotoError> {
+    with_client_mut(handle, |state| {
+        call_with_migrate(state, |state| {
+            with_peer_refresh(state, peer_id, |state| {
+                let peer = input_peer_from_cached(require_usable_peer(&state.peers, peer_id)?);
+                let bot_cached = require_usable_peer(&state.peers, bot_id)?;
+                let app = InputBotApp::InputBotAppShortName(InputBotAppShortNameConstructor {
+                    bot_id: Box::new(InputUser::InputUser(InputUserConstructor {
+                        user_id: bot_cached.id,
+                        access_hash: bot_cached.access_hash,
+                    })),
+                    short_name: short_name.clone(),
+                });
+                let req = build_request_app_web_view(
+                    peer,
+                    app,
+                    start_param.clone(),
+                    theme_params_json.clone(),
+                    "tdesktop",
+                    write_allowed,
+                    fullscreen,
+                );
+                let resp: WebViewResult =
+                    api_invoke::invoke_api(&mut state.snapshot, state.api_id, req)?;
+                Ok(map_web_view_result(resp))
+            })
+        })
+    })
+}
+
+pub fn get_bot_app(
+    handle: u64,
+    bot_id: i64,
+    short_name: String,
+) -> Result<Option<BotAppDto>, MtprotoError> {
+    with_client_mut(handle, |state| {
+        call_with_migrate(state, |state| {
+            with_peer_refresh(state, bot_id, |state| {
+                let bot_cached = require_usable_peer(&state.peers, bot_id)?;
+                let app = InputBotApp::InputBotAppShortName(InputBotAppShortNameConstructor {
+                    bot_id: Box::new(InputUser::InputUser(InputUserConstructor {
+                        user_id: bot_cached.id,
+                        access_hash: bot_cached.access_hash,
+                    })),
+                    short_name: short_name.clone(),
+                });
+                let req = MessagesGetBotAppRequest {
+                    app: Box::new(app),
+                    hash: 0,
+                };
+                let resp: MessagesBotApp =
+                    api_invoke::invoke_api(&mut state.snapshot, state.api_id, req)?;
+                Ok(map_bot_app_result(resp))
+            })
+        })
+    })
+}
+
+pub fn send_web_view_data(
+    handle: u64,
+    bot_id: i64,
+    random_id: i64,
+    button_text: String,
+    data: String,
+) -> Result<(), MtprotoError> {
+    with_client_mut(handle, |state| {
+        call_with_migrate(state, |state| {
+            with_peer_refresh(state, bot_id, |state| {
+                let bot_cached = require_usable_peer(&state.peers, bot_id)?;
+                let req = MessagesSendWebViewDataRequest {
+                    bot: Box::new(InputUser::InputUser(InputUserConstructor {
+                        user_id: bot_cached.id,
+                        access_hash: bot_cached.access_hash,
+                    })),
+                    random_id,
+                    button_text: button_text.clone(),
+                    data: data.clone(),
+                };
+                let _resp: Updates =
+                    api_invoke::invoke_api(&mut state.snapshot, state.api_id, req)?;
+                Ok(())
+            })
+        })
+    })
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/mini_apps_tests.rs"]
+mod tests;

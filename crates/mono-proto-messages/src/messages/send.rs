@@ -334,12 +334,29 @@ pub fn forward_messages(
     message_ids: Vec<i32>,
     to_chat_id: i64,
     drop_author: bool,
+    drop_media_captions: bool,
 ) -> Result<Vec<MessageDto>, MtprotoError> {
     if message_ids.is_empty() || message_ids.iter().any(|&message_id| message_id <= 0) {
         return Err(MtprotoError::Message("valid message ids required".into()));
     }
     let from = peers::require_usable_peer(peers, from_chat_id)?;
     let to = peers::require_usable_peer(peers, to_chat_id)?;
+    let request = forward_messages_request(from, to, message_ids, drop_author, drop_media_captions);
+    let updates: Updates = api_invoke::invoke_api(snapshot, api_id, request)?;
+    Ok(messages_from_forward_updates(
+        updates,
+        to_chat_id,
+        media_index,
+    ))
+}
+
+fn forward_messages_request(
+    from: &CachedPeer,
+    to: &CachedPeer,
+    message_ids: Vec<i32>,
+    drop_author: bool,
+    drop_media_captions: bool,
+) -> MessagesForwardMessagesRequest {
     let message_count = message_ids.len() as u32;
     let ids = Box::new(Vector::Vector(VectorConstructor {
         field_0: message_count,
@@ -349,17 +366,20 @@ pub fn forward_messages(
         field_0: message_count,
         field_1: (0..message_count).map(|_| random_id()).collect(),
     }));
-    let request = MessagesForwardMessagesRequest {
-        flags: if drop_author {
-            MessagesForwardMessagesRequest::DROP_AUTHOR_FLAG
-        } else {
-            0
-        },
+    let mut flags = 0;
+    if drop_author {
+        flags |= MessagesForwardMessagesRequest::DROP_AUTHOR_FLAG;
+    }
+    if drop_media_captions {
+        flags |= MessagesForwardMessagesRequest::DROP_MEDIA_CAPTIONS_FLAG;
+    }
+    MessagesForwardMessagesRequest {
+        flags,
         silent: None,
         background: None,
         with_my_score: None,
         drop_author: drop_author.then(|| Box::new(True::True(TrueConstructor {}))),
-        drop_media_captions: None,
+        drop_media_captions: drop_media_captions.then(|| Box::new(True::True(TrueConstructor {}))),
         noforwards: None,
         allow_paid_floodskip: None,
         from_peer: Box::new(input_peer_from_cached(from)),
@@ -377,13 +397,7 @@ pub fn forward_messages(
         allow_paid_stars: None,
         suggested_post: None,
         from_ephemeral: None,
-    };
-    let updates: Updates = api_invoke::invoke_api(snapshot, api_id, request)?;
-    Ok(messages_from_forward_updates(
-        updates,
-        to_chat_id,
-        media_index,
-    ))
+    }
 }
 
 pub fn messages_from_forward_updates(
@@ -469,3 +483,7 @@ pub fn collect_new_messages(
     }
     out
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/messages_forward_tests.rs"]
+mod forward_tests;

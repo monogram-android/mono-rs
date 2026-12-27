@@ -27,6 +27,8 @@ fn item(path: &std::path::Path, kind: &str) -> UploadItemDto {
         width: 0,
         height: 0,
         random_id: 0,
+        spoiler: false,
+        ttl_seconds: None,
     }
 }
 
@@ -719,4 +721,195 @@ fn voice_upload_builds_audio_attribute_with_mime_and_optional_waveform() {
     assert!(validate_album(&["voice", "voice"]).is_err());
 
     let _ = std::fs::remove_file(&wav_path);
+}
+
+fn input_file() -> InputFile {
+    InputFile::InputFile(InputFileConstructor {
+        id: 42,
+        parts: 1,
+        name: "fixture.bin".into(),
+        md5_checksum: String::new(),
+    })
+}
+
+#[test]
+fn input_media_applies_spoiler_and_ttl() {
+    for kind in ["photo", "video", "document"] {
+        let mut fixture = item(std::path::Path::new("fixture.bin"), kind);
+        fixture.spoiler = true;
+        fixture.ttl_seconds = Some(3600);
+        match input_media(&fixture, input_file()).unwrap() {
+            InputMedia::InputMediaUploadedPhoto(media) => {
+                assert_eq!(kind, "photo");
+                assert!(media.spoiler.is_some());
+                assert_eq!(media.ttl_seconds, Some(3600));
+                assert_eq!(
+                    media.flags,
+                    InputMediaUploadedPhotoConstructor::SPOILER_FLAG
+                        | InputMediaUploadedPhotoConstructor::TTL_SECONDS_FLAG
+                );
+            }
+            InputMedia::InputMediaUploadedDocument(media) => {
+                assert!(matches!(kind, "video" | "document"));
+                assert!(media.spoiler.is_some());
+                assert_eq!(media.ttl_seconds, Some(3600));
+                let mut expected = InputMediaUploadedDocumentConstructor::SPOILER_FLAG
+                    | InputMediaUploadedDocumentConstructor::TTL_SECONDS_FLAG;
+                if kind == "document" {
+                    expected |= InputMediaUploadedDocumentConstructor::FORCE_FILE_FLAG;
+                    assert!(media.force_file.is_some());
+                }
+                assert_eq!(media.flags, expected);
+            }
+            _ => panic!("uploaded media"),
+        }
+
+        fixture.spoiler = false;
+        fixture.ttl_seconds = None;
+        match input_media(&fixture, input_file()).unwrap() {
+            InputMedia::InputMediaUploadedPhoto(media) => {
+                assert!(media.spoiler.is_none());
+                assert_eq!(media.ttl_seconds, None);
+                assert_eq!(media.flags, 0);
+            }
+            InputMedia::InputMediaUploadedDocument(media) => {
+                assert!(media.spoiler.is_none());
+                assert_eq!(media.ttl_seconds, None);
+                assert_eq!(
+                    media.flags,
+                    if kind == "document" {
+                        InputMediaUploadedDocumentConstructor::FORCE_FILE_FLAG
+                    } else {
+                        0
+                    }
+                );
+            }
+            _ => panic!("uploaded media"),
+        }
+    }
+}
+
+#[test]
+fn input_media_rejects_voice_spoiler_ttl_and_out_of_range_ttl() {
+    let mut voice = item(std::path::Path::new("voice.ogg"), "voice");
+    voice.spoiler = true;
+    assert!(input_media(&voice, input_file()).is_err());
+    assert!(open_staging(&voice).is_err());
+    voice.spoiler = false;
+    voice.ttl_seconds = Some(60);
+    assert!(input_media(&voice, input_file()).is_err());
+    assert!(open_staging(&voice).is_err());
+
+    let mut photo = item(std::path::Path::new("fixture.jpg"), "photo");
+    for ttl in [0, -5, 86_401] {
+        photo.ttl_seconds = Some(ttl);
+        assert!(input_media(&photo, input_file()).is_err(), "ttl {ttl}");
+        assert!(open_staging(&photo).is_err(), "ttl {ttl}");
+    }
+    for ttl in [1, 86_400] {
+        photo.ttl_seconds = Some(ttl);
+        assert!(input_media(&photo, input_file()).is_ok(), "ttl {ttl}");
+    }
+}
+
+#[test]
+fn committed_album_media_preserves_spoiler_and_ttl() {
+    use mono_proto::latest::api::{
+        DocumentConstructor, MessageMediaDocumentConstructor, MessageMediaPhotoConstructor,
+        PhotoConstructor,
+    };
+
+    let photo_media = MessageMedia::MessageMediaPhoto(MessageMediaPhotoConstructor {
+        flags: 0,
+        spoiler: None,
+        live_photo: None,
+        photo: Some(Box::new(Photo::Photo(PhotoConstructor {
+            flags: 0,
+            has_stickers: None,
+            id: 11,
+            access_hash: 22,
+            file_reference: vec![1, 2, 3],
+            date: 0,
+            sizes: Box::new(Vector::Vector(VectorConstructor {
+                field_0: 0,
+                field_1: Vec::new(),
+            })),
+            video_sizes: None,
+            dc_id: 2,
+        }))),
+        ttl_seconds: None,
+        video: None,
+    });
+    let InputMedia::InputMediaPhoto(committed) =
+        committed_album_media(&photo_media, true, Some(60)).unwrap()
+    else {
+        panic!("committed photo");
+    };
+    assert!(committed.spoiler.is_some());
+    assert_eq!(committed.ttl_seconds, Some(60));
+    assert_eq!(
+        committed.flags,
+        InputMediaPhotoConstructor::SPOILER_FLAG | InputMediaPhotoConstructor::TTL_SECONDS_FLAG
+    );
+    let InputPhoto::InputPhoto(id) = *committed.id else {
+        panic!("input photo id");
+    };
+    assert_eq!((id.id, id.access_hash), (11, 22));
+    assert_eq!(id.file_reference, vec![1, 2, 3]);
+
+    let document_media = MessageMedia::MessageMediaDocument(MessageMediaDocumentConstructor {
+        flags: 0,
+        nopremium: None,
+        spoiler: None,
+        video: None,
+        round: None,
+        voice: None,
+        document: Some(Box::new(Document::Document(DocumentConstructor {
+            flags: 0,
+            id: 33,
+            access_hash: 44,
+            file_reference: vec![4, 5],
+            date: 0,
+            mime_type: "video/mp4".into(),
+            size: 100,
+            thumbs: None,
+            video_thumbs: None,
+            dc_id: 2,
+            attributes: Box::new(Vector::Vector(VectorConstructor {
+                field_0: 0,
+                field_1: Vec::new(),
+            })),
+        }))),
+        alt_documents: None,
+        video_cover: None,
+        video_timestamp: None,
+        ttl_seconds: None,
+    });
+    let InputMedia::InputMediaDocument(committed) =
+        committed_album_media(&document_media, true, Some(60)).unwrap()
+    else {
+        panic!("committed document");
+    };
+    assert!(committed.spoiler.is_some());
+    assert_eq!(committed.ttl_seconds, Some(60));
+    assert_eq!(
+        committed.flags,
+        InputMediaDocumentConstructor::SPOILER_FLAG
+            | InputMediaDocumentConstructor::TTL_SECONDS_FLAG
+    );
+    let InputDocument::InputDocument(id) = *committed.id else {
+        panic!("input document id");
+    };
+    assert_eq!((id.id, id.access_hash), (33, 44));
+    assert_eq!(id.file_reference, vec![4, 5]);
+
+    let InputMedia::InputMediaPhoto(plain) =
+        committed_album_media(&photo_media, false, None).unwrap()
+    else {
+        panic!("plain committed photo");
+    };
+    assert!(plain.spoiler.is_none());
+    assert_eq!(plain.ttl_seconds, None);
+    assert_eq!(plain.flags, 0);
+    assert!(committed_album_media(&photo_media, false, Some(86_401)).is_err());
 }

@@ -1930,6 +1930,8 @@ pub fn send_photo_message(
         width: 0,
         height: 0,
         random_id: 0,
+        spoiler: false,
+        ttl_seconds: None,
     };
     let client = get_client(handle)?;
     let api_id = client.data.lock().api_id;
@@ -2316,6 +2318,7 @@ pub fn forward_messages(
     message_ids: Vec<i32>,
     to_chat_id: i64,
     drop_author: bool,
+    drop_media_captions: bool,
 ) -> Result<Vec<MessageDto>, MtprotoError> {
     with_client_mut(handle, |state| {
         let sent = mono_proto_runtime::rpc::with_rpc_timeout_secs(15, || {
@@ -2329,6 +2332,7 @@ pub fn forward_messages(
                     message_ids.clone(),
                     to_chat_id,
                     drop_author,
+                    drop_media_captions,
                 )
             })
         })?;

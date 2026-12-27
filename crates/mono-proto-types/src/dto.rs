@@ -343,6 +343,8 @@ pub struct UploadItemDto {
     pub width: i32,
     pub height: i32,
     pub random_id: i64,
+    pub spoiler: bool,
+    pub ttl_seconds: Option<i32>,
 }
 
 #[derive(Debug, Clone)]

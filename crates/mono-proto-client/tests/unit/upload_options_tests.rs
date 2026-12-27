@@ -72,6 +72,8 @@ fn upload_owner_changes_stop_before_the_next_chunk_or_file_access() {
         width: 0,
         height: 0,
         random_id: 123,
+        spoiler: false,
+        ttl_seconds: None,
     };
     let mut chunks = 0;
     let result = save_items_with_owner(&client, 1, &[item.clone()], Some(owner), |_, _| {
@@ -114,6 +116,8 @@ fn upload_options_reject_unpersisted_ids_before_client_or_file_access() {
         width: 0,
         height: 0,
         random_id: 0,
+        spoiler: false,
+        ttl_seconds: None,
     };
     let result = send_uploaded_media_with_options(
         0,

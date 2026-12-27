@@ -203,6 +203,12 @@ pub fn send_uploaded_with_waveform(
             "upload options require a persisted random id".into(),
         ));
     }
+    // The waveform path bypasses input_media, so reject voice spoiler/ttl here too.
+    if item.kind == "voice" && (item.spoiler || item.ttl_seconds.is_some()) {
+        return Err(MtprotoError::Message(
+            "spoiler and ttl are not supported for voice".into(),
+        ));
+    }
     let cached = peers::require_usable_peer(peers, chat_id)?;
     let media = match voice_waveform {
         Some(waveform)
@@ -381,7 +387,14 @@ pub fn send_album_with_options(
     let mut multi = Vec::with_capacity(items.len());
     for (item, input) in items.iter().zip(inputs) {
         let uploaded = input_media(item, input.clone())?;
-        let media = commit_album_media(snapshot, api_id, cached, uploaded)?;
+        let media = commit_album_media(
+            snapshot,
+            api_id,
+            cached,
+            uploaded,
+            item.spoiler,
+            item.ttl_seconds,
+        )?;
         multi.push(Box::new(album_entry(item, media, peers)?));
     }
     let (reply_flag, reply_to) = input_reply_to_thread(reply_to_msg_id, top_msg_id);
@@ -455,6 +468,13 @@ pub fn open_staging_with_rtt(
     item: &UploadItemDto,
     rtt: Option<Duration>,
 ) -> Result<UploadStaging, MtprotoError> {
+    // Reject before uploading parts the send would refuse anyway.
+    validate_ttl_seconds(item.ttl_seconds)?;
+    if item.kind == "voice" && (item.spoiler || item.ttl_seconds.is_some()) {
+        return Err(MtprotoError::Message(
+            "spoiler and ttl are not supported for voice".into(),
+        ));
+    }
     let path = Path::new(&item.path);
     let size = std::fs::metadata(path)
         .map_err(|e| MtprotoError::Message(e.to_string()))?
@@ -805,6 +825,8 @@ fn commit_album_media(
     api_id: i32,
     cached: &CachedPeer,
     uploaded: InputMedia,
+    spoiler: bool,
+    ttl_seconds: Option<i32>,
 ) -> Result<InputMedia, MtprotoError> {
     let media: MessageMedia = api_invoke::invoke_api(
         snapshot,
@@ -816,12 +838,21 @@ fn commit_album_media(
             media: Box::new(uploaded),
         },
     )?;
-    match &media {
+    committed_album_media(&media, spoiler, ttl_seconds)
+}
+
+/// uploadMedia returns plain media; sendMultiMedia needs spoiler/ttl set again.
+fn committed_album_media(
+    media: &MessageMedia,
+    spoiler: bool,
+    ttl_seconds: Option<i32>,
+) -> Result<InputMedia, MtprotoError> {
+    let mut committed = match media {
         MessageMedia::MessageMediaPhoto(p) => {
             let Some(Photo::Photo(ph)) = p.photo.as_ref().map(|inner| inner.as_ref()) else {
                 return Err(MtprotoError::Message("MEDIA_INVALID".into()));
             };
-            Ok(InputMedia::InputMediaPhoto(InputMediaPhotoConstructor {
+            InputMedia::InputMediaPhoto(InputMediaPhotoConstructor {
                 flags: 0,
                 spoiler: None,
                 live_photo: None,
@@ -832,31 +863,31 @@ fn commit_album_media(
                 })),
                 ttl_seconds: None,
                 video: None,
-            }))
+            })
         }
         MessageMedia::MessageMediaDocument(d) => {
             let Some(Document::Document(doc)) = d.document.as_ref().map(|inner| inner.as_ref())
             else {
                 return Err(MtprotoError::Message("MEDIA_INVALID".into()));
             };
-            Ok(InputMedia::InputMediaDocument(
-                InputMediaDocumentConstructor {
-                    flags: 0,
-                    spoiler: None,
-                    id: Box::new(InputDocument::InputDocument(InputDocumentConstructor {
-                        id: doc.id,
-                        access_hash: doc.access_hash,
-                        file_reference: doc.file_reference.clone(),
-                    })),
-                    video_cover: None,
-                    video_timestamp: None,
-                    ttl_seconds: None,
-                    query: None,
-                },
-            ))
+            InputMedia::InputMediaDocument(InputMediaDocumentConstructor {
+                flags: 0,
+                spoiler: None,
+                id: Box::new(InputDocument::InputDocument(InputDocumentConstructor {
+                    id: doc.id,
+                    access_hash: doc.access_hash,
+                    file_reference: doc.file_reference.clone(),
+                })),
+                video_cover: None,
+                video_timestamp: None,
+                ttl_seconds: None,
+                query: None,
+            })
         }
-        _ => Err(MtprotoError::Message("MEDIA_INVALID".into())),
-    }
+        _ => return Err(MtprotoError::Message("MEDIA_INVALID".into())),
+    };
+    apply_spoiler_ttl(&mut committed, spoiler, ttl_seconds)?;
+    Ok(committed)
 }
 
 pub fn replacement_media_request(
@@ -875,34 +906,15 @@ pub fn replacement_media_request(
         || item.kind != original_kind
         || !item.caption.is_empty()
         || item.entities_json.is_some()
-        || ttl_seconds.is_some_and(|ttl| ttl <= 0)
     {
         return Err(MtprotoError::Message("invalid media replacement".into()));
     }
-    let mut media = input_media(item, file)?;
-    match &mut media {
-        InputMedia::InputMediaUploadedPhoto(photo) => {
-            photo.spoiler = spoiler.then(|| Box::new(True::True(TrueConstructor {})));
-            photo.ttl_seconds = ttl_seconds;
-            if spoiler {
-                photo.flags |= InputMediaUploadedPhotoConstructor::SPOILER_FLAG;
-            }
-            if ttl_seconds.is_some() {
-                photo.flags |= InputMediaUploadedPhotoConstructor::TTL_SECONDS_FLAG;
-            }
-        }
-        InputMedia::InputMediaUploadedDocument(document) => {
-            document.spoiler = spoiler.then(|| Box::new(True::True(TrueConstructor {})));
-            document.ttl_seconds = ttl_seconds;
-            if spoiler {
-                document.flags |= InputMediaUploadedDocumentConstructor::SPOILER_FLAG;
-            }
-            if ttl_seconds.is_some() {
-                document.flags |= InputMediaUploadedDocumentConstructor::TTL_SECONDS_FLAG;
-            }
-        }
-        _ => return Err(MtprotoError::Message("invalid media replacement".into())),
-    }
+    // The explicit spoiler/ttl arguments win over whatever the item carries.
+    let mut plain = item.clone();
+    plain.spoiler = false;
+    plain.ttl_seconds = None;
+    let mut media = input_media(&plain, file)?;
+    apply_spoiler_ttl(&mut media, spoiler, ttl_seconds)?;
     Ok(MessagesEditMessageRequest {
         flags: MessagesEditMessageRequest::MEDIA_FLAG
             | if invert_media {
@@ -927,25 +939,123 @@ pub fn replacement_media_request(
     })
 }
 
-fn input_media(item: &UploadItemDto, file: InputFile) -> Result<InputMedia, MtprotoError> {
-    match item.kind.as_str() {
-        "photo" => Ok(InputMedia::InputMediaUploadedPhoto(
-            InputMediaUploadedPhotoConstructor {
-                flags: 0,
-                spoiler: None,
-                live_photo: None,
-                file: Box::new(file),
-                stickers: None,
-                ttl_seconds: None,
-                video: None,
-            },
-        )),
-        "video" | "voice" => Ok(uploaded_document(item, file, false, None)),
-        "document" => Ok(uploaded_document(item, file, true, None)),
-        other => Err(MtprotoError::Message(format!(
-            "unsupported upload kind {other}"
-        ))),
+/// Self-destruct timers cap at one day.
+const MAX_TTL_SECONDS: i32 = 86_400;
+
+fn validate_ttl_seconds(ttl_seconds: Option<i32>) -> Result<(), MtprotoError> {
+    if ttl_seconds.is_some_and(|ttl| ttl <= 0 || ttl > MAX_TTL_SECONDS) {
+        return Err(MtprotoError::Message("invalid ttl_seconds".into()));
     }
+    Ok(())
+}
+
+fn true_flag(value: bool) -> Option<Box<True>> {
+    value.then(|| Box::new(True::True(TrueConstructor {})))
+}
+
+fn set_spoiler_ttl_flags(
+    flags: &mut u32,
+    spoiler_flag: u32,
+    ttl_flag: u32,
+    spoiler: bool,
+    ttl: bool,
+) {
+    *flags &= !(spoiler_flag | ttl_flag);
+    if spoiler {
+        *flags |= spoiler_flag;
+    }
+    if ttl {
+        *flags |= ttl_flag;
+    }
+}
+
+fn apply_spoiler_ttl(
+    media: &mut InputMedia,
+    spoiler: bool,
+    ttl_seconds: Option<i32>,
+) -> Result<(), MtprotoError> {
+    validate_ttl_seconds(ttl_seconds)?;
+    match media {
+        InputMedia::InputMediaUploadedPhoto(photo) => {
+            photo.spoiler = true_flag(spoiler);
+            photo.ttl_seconds = ttl_seconds;
+            set_spoiler_ttl_flags(
+                &mut photo.flags,
+                InputMediaUploadedPhotoConstructor::SPOILER_FLAG,
+                InputMediaUploadedPhotoConstructor::TTL_SECONDS_FLAG,
+                spoiler,
+                ttl_seconds.is_some(),
+            );
+        }
+        InputMedia::InputMediaPhoto(photo) => {
+            photo.spoiler = true_flag(spoiler);
+            photo.ttl_seconds = ttl_seconds;
+            set_spoiler_ttl_flags(
+                &mut photo.flags,
+                InputMediaPhotoConstructor::SPOILER_FLAG,
+                InputMediaPhotoConstructor::TTL_SECONDS_FLAG,
+                spoiler,
+                ttl_seconds.is_some(),
+            );
+        }
+        InputMedia::InputMediaUploadedDocument(document) => {
+            document.spoiler = true_flag(spoiler);
+            document.ttl_seconds = ttl_seconds;
+            set_spoiler_ttl_flags(
+                &mut document.flags,
+                InputMediaUploadedDocumentConstructor::SPOILER_FLAG,
+                InputMediaUploadedDocumentConstructor::TTL_SECONDS_FLAG,
+                spoiler,
+                ttl_seconds.is_some(),
+            );
+        }
+        InputMedia::InputMediaDocument(document) => {
+            document.spoiler = true_flag(spoiler);
+            document.ttl_seconds = ttl_seconds;
+            set_spoiler_ttl_flags(
+                &mut document.flags,
+                InputMediaDocumentConstructor::SPOILER_FLAG,
+                InputMediaDocumentConstructor::TTL_SECONDS_FLAG,
+                spoiler,
+                ttl_seconds.is_some(),
+            );
+        }
+        _ => {
+            return Err(MtprotoError::Message(
+                "spoiler and ttl are not supported for this media".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn input_media(item: &UploadItemDto, file: InputFile) -> Result<InputMedia, MtprotoError> {
+    validate_ttl_seconds(item.ttl_seconds)?;
+    if item.kind == "voice" && (item.spoiler || item.ttl_seconds.is_some()) {
+        return Err(MtprotoError::Message(
+            "spoiler and ttl are not supported for voice".into(),
+        ));
+    }
+    let mut media = match item.kind.as_str() {
+        "photo" => InputMedia::InputMediaUploadedPhoto(InputMediaUploadedPhotoConstructor {
+            flags: 0,
+            spoiler: None,
+            live_photo: None,
+            file: Box::new(file),
+            stickers: None,
+            ttl_seconds: None,
+            video: None,
+        }),
+        "video" | "voice" => uploaded_document(item, file, false, None),
+        "document" => uploaded_document(item, file, true, None),
+        other => {
+            return Err(MtprotoError::Message(format!(
+                "unsupported upload kind {other}"
+            )));
+        }
+    };
+    apply_spoiler_ttl(&mut media, item.spoiler, item.ttl_seconds)?;
+    Ok(media)
 }
 
 const MAX_WAV_WAVEFORM_BYTES: u64 = 64 * 1024 * 1024;

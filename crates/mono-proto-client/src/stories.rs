@@ -131,6 +131,11 @@ pub struct StoryViewerDto {
     pub date: i32,
     pub reaction: Option<ReactionChoiceDto>,
     pub blocked: bool,
+    /// Display name from the response's user list, when present.
+    pub title: Option<String>,
+    pub username: Option<String>,
+    /// `avatar:{peer}:{photo}[:video]` key for the viewer row poster.
+    pub avatar_cache_key: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -186,13 +191,14 @@ pub fn can_send_story(handle: u64, chat_id: i64) -> Result<i32, MtprotoError> {
         call_with_migrate(client, |client| {
             with_peer_refresh(client, chat_id, |client| {
                 let peer = input_peer_from_cached(require_usable_peer(&client.peers, chat_id)?);
-                let response: StoriesCanSendStoryCount = mono_proto_runtime::api_invoke::invoke_api(
-                    &mut client.snapshot,
-                    client.api_id,
-                    StoriesCanSendStoryRequest {
-                        peer: Box::new(peer),
-                    },
-                )?;
+                let response: StoriesCanSendStoryCount =
+                    mono_proto_runtime::api_invoke::invoke_api(
+                        &mut client.snapshot,
+                        client.api_id,
+                        StoriesCanSendStoryRequest {
+                            peer: Box::new(peer),
+                        },
+                    )?;
                 Ok(parse_can_send_story_count(&response))
             })
         })
@@ -226,7 +232,8 @@ pub fn send_story_with_progress(
         call_with_migrate(client, |client| {
             with_peer_refresh(client, chat_id, |client| {
                 let peer = input_peer_from_cached(require_usable_peer(&client.peers, chat_id)?);
-                let request = build_send_story_request(peer, media.clone(), &options, &client.peers)?;
+                let request =
+                    build_send_story_request(peer, media.clone(), &options, &client.peers)?;
                 let response: Updates = mono_proto_runtime::api_invoke::invoke_api(
                     &mut client.snapshot,
                     client.api_id,
@@ -294,7 +301,9 @@ fn validate_send_story_inputs(
         return Err(MtprotoError::Message("a peer is required".into()));
     }
     if options.random_id == 0 {
-        return Err(MtprotoError::Message("a non-zero random_id is required".into()));
+        return Err(MtprotoError::Message(
+            "a non-zero random_id is required".into(),
+        ));
     }
     if !matches!(item.kind.as_str(), "photo" | "video") {
         return Err(MtprotoError::Message(format!(
@@ -1087,12 +1096,19 @@ pub fn get_story_views_list(
                     reactions_count: body.reactions_count,
                     viewers: vector_boxed_items(&body.views)
                         .filter_map(|view| match view {
-                            StoryView::StoryView(view) => Some(StoryViewerDto {
-                                user_id: view.user_id,
-                                date: view.date,
-                                reaction: view.reaction.as_deref().and_then(parse_reaction),
-                                blocked: view.blocked.is_some(),
-                            }),
+                            StoryView::StoryView(view) => {
+                                let (title, username, avatar_cache_key) =
+                                    peer_title(view.user_id, &body.users, &body.chats);
+                                Some(StoryViewerDto {
+                                    user_id: view.user_id,
+                                    date: view.date,
+                                    reaction: view.reaction.as_deref().and_then(parse_reaction),
+                                    blocked: view.blocked.is_some(),
+                                    title,
+                                    username,
+                                    avatar_cache_key,
+                                })
+                            }
                             // Public forwards/reposts render as messages in
                             // tdesktop; they are not plain viewer rows.
                             _ => None,

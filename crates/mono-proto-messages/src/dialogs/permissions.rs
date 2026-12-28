@@ -5,7 +5,6 @@ pub fn banned_rights(
 ) -> Option<&mono_proto::latest::api::ChatBannedRightsConstructor> {
     match rights? {
         ChatBannedRights::ChatBannedRights(c) => Some(c),
-        _ => None,
     }
 }
 
@@ -14,7 +13,6 @@ pub fn admin_rights(
 ) -> Option<&mono_proto::latest::api::ChatAdminRightsConstructor> {
     match rights? {
         ChatAdminRights::ChatAdminRights(c) => Some(c),
-        _ => None,
     }
 }
 

@@ -31,7 +31,6 @@ pub fn photo_size_type(size: &PhotoSize) -> Option<(String, i32, Option<Vec<u8>>
             ))
         }
         PhotoSize::PhotoPathSize(_) | PhotoSize::PhotoSizeEmpty(_) => None,
-        _ => None,
     }
 }
 

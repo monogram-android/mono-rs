@@ -17,9 +17,7 @@ use mono_proto_storage::session_store::{
     FileSessionStore as StorageSessionStore, SessionSaveOrigin, cache_path,
 };
 use mono_proto_types::MtprotoError;
-use mono_proto_types::collections::{
-    HashMap as MonoHashMap, HashSet as MonoHashSet, HashSetExt as _,
-};
+use mono_proto_types::collections::{HashMap as MonoHashMap, HashSet as MonoHashSet};
 use mono_proto_types::peers::{CachedPeer, PeerKind, has_usable_access_hash};
 use std::collections::VecDeque;
 

@@ -147,21 +147,6 @@ pub fn map_messages_web_page(
             blocks_json: "[]".into(),
         },
         WebPage::WebPage(page) => map_web_page(page, media),
-        _ => InstantViewDto {
-            url: String::new(),
-            display_url: String::new(),
-            title: None,
-            site_name: None,
-            description: None,
-            webpage_type: None,
-            hash: 0,
-            has_instant_view: false,
-            part: false,
-            rtl: false,
-            v2: false,
-            not_modified: false,
-            blocks_json: "[]".into(),
-        },
     }
 }
 

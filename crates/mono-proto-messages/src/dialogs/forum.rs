@@ -78,11 +78,7 @@ pub fn page_from_forum_topics(
     peers: &mut HashMap<i64, CachedPeer>,
     media_index: &mut MediaIndex,
 ) -> Result<ForumTopicsPageDto, MtprotoError> {
-    let MessagesForumTopics::MessagesForumTopics(page) = response else {
-        return Err(MtprotoError::Message(
-            "unexpected messages.forumTopics".into(),
-        ));
-    };
+    let MessagesForumTopics::MessagesForumTopics(page) = response;
     cache_from_users_chats(
         peers,
         media_index,
@@ -182,27 +178,6 @@ pub fn map_forum_topic(topic: &ForumTopic, preview: Option<String>) -> ForumTopi
                 last_message_preview: preview,
             }
         }
-        _ => ForumTopicDto {
-            id: 0,
-            title: String::new(),
-            icon_color: 0,
-            icon_emoji_id: None,
-            top_message: 0,
-            top_message_date: 0,
-            date: 0,
-            unread_count: 0,
-            unread_mentions_count: 0,
-            unread_reactions_count: 0,
-            read_inbox_max_id: 0,
-            pinned: false,
-            closed: false,
-            hidden: false,
-            short: false,
-            deleted: true,
-            mute_until: None,
-            show_notification_previews: None,
-            last_message_preview: None,
-        },
     }
 }
 

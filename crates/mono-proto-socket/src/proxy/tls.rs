@@ -12,8 +12,9 @@ pub(crate) fn connect(
     proxy: &ProxyConfig,
     timeout: std::time::Duration,
 ) -> Result<TlsStream, ProxyError> {
-    let config =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    #[allow(deprecated)] // `ring` is the configured rustls provider in Cargo.toml.
+    let provider = rustls::crypto::ring::default_provider();
+    let config = ClientConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()
             .and_then(|builder| builder.with_platform_verifier())
             .map_err(|error| ProxyError::Tls(format!("TLS verifier setup failed: {error}")))?
@@ -53,8 +54,9 @@ pub fn https_get(
     timeout: std::time::Duration,
 ) -> Result<Vec<u8>, ProxyError> {
     use std::io::{Read, Write};
-    let config =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    #[allow(deprecated)] // `ring` is the configured rustls provider in Cargo.toml.
+    let provider = rustls::crypto::ring::default_provider();
+    let config = ClientConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()
             .and_then(|builder| builder.with_platform_verifier())
             .map_err(|error| ProxyError::Tls(format!("TLS verifier setup failed: {error}")))?

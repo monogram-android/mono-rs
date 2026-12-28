@@ -92,12 +92,11 @@ pub fn get_message_read_participants(
         };
     let mut participants = Vec::new();
     for entry in crate::peers::vector_boxed_items(&response) {
-        if let ReadParticipantDate::ReadParticipantDate(value) = entry {
-            participants.push(ReadParticipantDto {
-                peer_id: value.user_id,
-                date: value.date,
-            });
-        }
+        let ReadParticipantDate::ReadParticipantDate(value) = entry;
+        participants.push(ReadParticipantDto {
+            peer_id: value.user_id,
+            date: value.date,
+        });
     }
     Ok(ReadParticipantsDto {
         participants,
@@ -169,9 +168,7 @@ fn collect_read_receipt_config(value: &JsonValue, out: &mut ReadReceiptConfigDto
         return;
     };
     for entry in crate::peers::vector_boxed_items(&object.value) {
-        let JsonObjectValue::JsonObjectValue(entry) = entry else {
-            continue;
-        };
+        let JsonObjectValue::JsonObjectValue(entry) = entry;
         let number = match &*entry.value {
             JsonValue::JsonNumber(number) => number.value,
             _ => continue,

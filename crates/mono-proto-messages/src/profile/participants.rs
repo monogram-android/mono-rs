@@ -256,7 +256,6 @@ pub fn get_participants(
                     ChatParticipant::ChatParticipant(value) => {
                         (value.user_id, "member", value.rank.clone())
                     }
-                    _ => continue,
                 };
                 if let Some(entry) = member_json(media_index, &users, user_id, role, rank) {
                     members.push(entry);

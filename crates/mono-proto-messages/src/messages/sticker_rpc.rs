@@ -68,9 +68,7 @@ pub fn get_sticker_set(
             previews.push(id);
         }
         for pack_row in vector_boxed_items(pack.packs.as_ref()) {
-            let TlStickerPack::StickerPack(row) = pack_row else {
-                continue;
-            };
+            let TlStickerPack::StickerPack(row) = pack_row;
             for id in vector_items(row.documents.as_ref()).iter().copied() {
                 if !previews.contains(&id) {
                     previews.push(id);
@@ -157,9 +155,7 @@ fn catalog_from_all(
         MessagesAllStickers::MessagesAllStickers(body) => {
             let mut sets = Vec::new();
             for set in vector_boxed_items(body.sets.as_ref()) {
-                let StickerSet::StickerSet(set) = set else {
-                    continue;
-                };
+                let StickerSet::StickerSet(set) = set;
                 let preview = set.thumb_document_id.into_iter().collect();
                 sets.push(pack_from_set(set, preview));
             }

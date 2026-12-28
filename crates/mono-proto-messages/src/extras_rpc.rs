@@ -68,7 +68,6 @@ pub fn get_saved_gifs(
             }
             Ok((body.hash, out))
         }
-        _ => Ok((hash, Vec::new())),
     }
 }
 
@@ -270,9 +269,7 @@ pub fn get_discussion_message(
             msg_id: message_id,
         },
     )?;
-    let MessagesDiscussionMessage::MessagesDiscussionMessage(body) = response else {
-        return Err(MtprotoError::Message("unexpected discussionMessage".into()));
-    };
+    let MessagesDiscussionMessage::MessagesDiscussionMessage(body) = response;
     let users: Vec<User> = vector_boxed_items(&body.users).cloned().collect();
     let chats: Vec<TlChat> = vector_boxed_items(&body.chats).cloned().collect();
     crate::dialogs::cache_from_users_chats(
@@ -400,9 +397,7 @@ fn json_object_int(value: &JsonValue, key: &str) -> Option<i32> {
         return None;
     };
     for item in vector_boxed_items(&obj.value) {
-        let JsonObjectValue::JsonObjectValue(entry) = item else {
-            continue;
-        };
+        let JsonObjectValue::JsonObjectValue(entry) = item;
         if entry.key != key {
             continue;
         }
@@ -837,7 +832,6 @@ fn user_title(user: &User) -> (i64, crate::CompactString) {
             )
         }
         User::UserEmpty(u) => (u.id, crate::CompactString::from(format!("User {}", u.id))),
-        _ => (0, crate::CompactString::from("User")),
     }
 }
 
@@ -928,11 +922,7 @@ pub fn get_filtered_message_reactions_page(
         api_id,
         reaction_page_request(input_peer_from_cached(cached), message_id, offset, filter),
     )?;
-    let MessagesMessageReactionsList::MessagesMessageReactionsList(body) = response else {
-        return Err(MtprotoError::Message(
-            "unexpected messageReactionsList".into(),
-        ));
-    };
+    let MessagesMessageReactionsList::MessagesMessageReactionsList(body) = response;
     let mut titles: HashMap<i64, crate::CompactString> =
         vector_boxed_items(&body.users).map(user_title).collect();
     titles.extend(vector_boxed_items(&body.chats).filter_map(|chat| match chat {
@@ -942,9 +932,7 @@ pub fn get_filtered_message_reactions_page(
     }));
     let mut peers_out = Vec::new();
     for row in vector_boxed_items(&body.reactions) {
-        let MessagePeerReaction::MessagePeerReaction(item) = row else {
-            continue;
-        };
+        let MessagePeerReaction::MessagePeerReaction(item) = row;
         let peer_id = peers::peer_chat_id(&item.peer_id);
         let (emoticon, document_id) = match item.reaction.as_ref() {
             Reaction::ReactionEmoji(e) => (e.emoticon.clone(), 0),
@@ -1004,9 +992,7 @@ pub fn get_poll_votes_page(
         api_id,
         poll_page_request(input_peer_from_cached(cached), message_id, offset),
     )?;
-    let MessagesVotesList::MessagesVotesList(body) = response else {
-        return Err(MtprotoError::Message("unexpected votesList".into()));
-    };
+    let MessagesVotesList::MessagesVotesList(body) = response;
     let titles: HashMap<i64, crate::CompactString> =
         vector_boxed_items(&body.users).map(user_title).collect();
     let mut voters = Vec::new();

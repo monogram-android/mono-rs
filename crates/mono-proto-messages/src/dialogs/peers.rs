@@ -31,7 +31,6 @@ pub fn display_name(user: &User) -> crate::CompactString {
             }
         }
         User::UserEmpty(u) => crate::CompactString::from(format!("User {}", u.id)),
-        _ => crate::CompactString::from("User"),
     }
 }
 
@@ -62,7 +61,7 @@ pub fn cache_from_users_chats(
                     .is_none_or(|photo| matches!(photo, UserProfilePhoto::UserProfilePhotoEmpty(_)))
             {
                 if media_index.contains_key(&(chat_id, 0)) {
-                    media_index.remove(&(chat_id, 0));
+                    media_index.shift_remove(&(chat_id, 0));
                 }
             }
             if let Some(photo) = u.photo.as_ref()
@@ -92,7 +91,7 @@ pub fn cache_from_users_chats(
                 if matches!(c.photo.as_ref(), ChatPhoto::ChatPhotoEmpty(_))
                     && media_index.contains_key(&(chat_id, 0))
                 {
-                    media_index.remove(&(chat_id, 0));
+                    media_index.shift_remove(&(chat_id, 0));
                 }
                 if let ChatPhoto::ChatPhoto(p) = &*c.photo {
                     index_dialog_avatar(
@@ -125,7 +124,7 @@ pub fn cache_from_users_chats(
                     && matches!(c.photo.as_ref(), ChatPhoto::ChatPhotoEmpty(_))
                     && media_index.contains_key(&(chat_id, 0))
                 {
-                    media_index.remove(&(chat_id, 0));
+                    media_index.shift_remove(&(chat_id, 0));
                 }
                 if let ChatPhoto::ChatPhoto(p) = &*c.photo
                     && let Some(hash) = c.access_hash.filter(|&h| h != 0)
@@ -259,7 +258,6 @@ pub fn title_for_peer(
                 can_manage_topics: false,
                 autotranslation: false,
             }),
-        _ => user_chat_meta(crate::CompactString::from("Chat")),
     }
 }
 
@@ -276,7 +274,6 @@ pub fn index_users_chats(
             User::UserEmpty(u) => {
                 user_names.insert(u.id, crate::CompactString::from(format!("User {}", u.id)));
             }
-            _ => {}
         }
     }
     let mut chat_meta = HashMap::new();

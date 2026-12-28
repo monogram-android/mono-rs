@@ -70,16 +70,14 @@ pub fn map_response(
             _ => None,
         })
         .collect::<std::collections::HashMap<_, _>>();
-    if let Vector::Vector(items) = messages.as_mut() {
-        for message in &mut items.field_1 {
-            let id = match message.as_mut() {
-                Message::Message(value) => &mut value.id,
-                Message::MessageService(value) => &mut value.id,
-                Message::MessageEmpty(value) => &mut value.id,
-                _ => return Err(MtprotoError::Message("unexpected scheduled message".into())),
-            };
-            *id = crate::media::scheduled_media_id(*id)?;
-        }
+    let Vector::Vector(items) = messages.as_mut();
+    for message in &mut items.field_1 {
+        let id = match message.as_mut() {
+            Message::Message(value) => &mut value.id,
+            Message::MessageService(value) => &mut value.id,
+            Message::MessageEmpty(value) => &mut value.id,
+        };
+        *id = crate::media::scheduled_media_id(*id)?;
     }
     Ok(crate::dialogs::dtos_from_messages(response, peers, media)?
         .into_iter()

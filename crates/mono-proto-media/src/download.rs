@@ -6,7 +6,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 
-use crate::{HashMapExt, HashSet, HashSetExt};
+use crate::{HashSet, HashSetExt};
 
 use mono_proto::latest::api::{UploadFile, UploadGetFileRequest};
 use mono_proto_session::Snapshot;
@@ -325,9 +325,6 @@ pub fn download_media_range_with_fetch(
                 UploadFile::UploadFileCdnRedirect(redirect) => {
                     crate::media_cdn::store_cdn_redirect(&redirect, offset);
                     return Err(crate::media_cdn::cdn_redirect_error());
-                }
-                _ => {
-                    return Err(MtprotoError::Message("unexpected upload.file".into()));
                 }
             }
         }
@@ -1584,9 +1581,6 @@ pub fn download_media_range_batched_streaming_capped(
                         Ok(UploadFile::UploadFileCdnRedirect(redirect)) => {
                             crate::media_cdn::store_cdn_redirect(&redirect, part_offset);
                             return Err(crate::media_cdn::cdn_redirect_error());
-                        }
-                        Ok(_) => {
-                            return Err(MtprotoError::Message("unexpected media response".into()));
                         }
                         Err(err) => {
                             if !retried_limit

@@ -138,6 +138,7 @@ pub fn invoke_raw(snapshot: &mut Snapshot, request_body: Vec<u8>) -> Result<Vec<
 #[derive(Clone, Copy)]
 pub struct RpcRetryPolicy {
     pub backoff: ExponentialBackoff,
+    #[allow(dead_code)]
     pub replay_safe: bool,
 }
 

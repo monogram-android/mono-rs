@@ -8,9 +8,7 @@ pub fn reactions_to_json(reactions: Option<&MessageReactions>) -> Option<String>
     };
     let mut rows = Vec::new();
     for count in vector_boxed_items(&body.results) {
-        let ReactionCount::ReactionCount(rc) = count else {
-            continue;
-        };
+        let ReactionCount::ReactionCount(rc) = count;
         let chosen = rc.chosen_order.is_some();
         match rc.reaction.as_ref() {
             Reaction::ReactionEmoji(e) => rows.push(json!({

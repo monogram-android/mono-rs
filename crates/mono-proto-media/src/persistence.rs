@@ -1,4 +1,4 @@
-use crate::collections::{HashMap, HashMapExt, HashSet, HashSetExt};
+use crate::collections::{HashMap, HashMapExt, HashSet};
 use crate::media::{MediaIndex, MediaRef};
 
 pub fn media_key(chat_id: i64, message_id: i32) -> String {

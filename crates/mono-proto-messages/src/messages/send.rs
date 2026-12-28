@@ -3,7 +3,7 @@
 //! https://core.telegram.org/method/messages.deleteMessages
 //! https://core.telegram.org/method/messages.forwardMessages
 
-use crate::{HashMap, HashMapExt};
+use crate::HashMap;
 
 use mono_proto::latest::api::{
     ChannelsDeleteMessagesRequest, InputChannel, InputChannelConstructor, InputMedia,

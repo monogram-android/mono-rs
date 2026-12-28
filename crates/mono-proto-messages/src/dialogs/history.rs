@@ -332,7 +332,6 @@ pub fn messages_from_response(
         MessagesMessages::MessagesMessagesNotModified(_) => {
             Err(MtprotoError::Message("messages not modified".into()))
         }
-        _ => Err(MtprotoError::Message("unexpected messages.messages".into())),
     }
 }
 

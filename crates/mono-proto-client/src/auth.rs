@@ -99,7 +99,6 @@ pub fn export_login_token(handle: u64) -> Result<QrLoginDto, MtprotoError> {
                             },
                         )?;
                     }
-                    _ => return Err(MtprotoError::Message("unexpected login token".into())),
                 }
             }
             Err(MtprotoError::Message(

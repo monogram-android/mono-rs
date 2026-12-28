@@ -142,6 +142,7 @@ impl Drop for AuthAdapter {
 }
 
 impl AuthAdapter {
+    #[cfg(test)]
     fn new(dc_id: i32) -> Result<Self, MtprotoError> {
         Self::with_pem(dc_id, rsa_pem().to_string())
     }
@@ -272,11 +273,7 @@ impl AuthorizationAdapter for AuthAdapter {
     fn accept_dh(&mut self, response: &[u8]) -> Result<Vec<u8>, mono_proto_engine::Error> {
         let params = decode_boxed::<ServerDhParams>(response)
             .map_err(|e| mono_proto_engine::Error::Authorization(e.to_string()))?;
-        let ServerDhParams::ServerDhParamsOk(ok) = params else {
-            return Err(mono_proto_engine::Error::Authorization(
-                "server_DH_params_fail".into(),
-            ));
-        };
+        let ServerDhParams::ServerDhParamsOk(ok) = params;
         let server_nonce = self.server_nonce.ok_or_else(|| {
             mono_proto_engine::Error::Authorization("missing server_nonce".into())
         })?;
@@ -306,11 +303,7 @@ impl AuthorizationAdapter for AuthAdapter {
                 "DH answer SHA1 mismatch (bad AES key/nonce?)".into(),
             ));
         }
-        let ServerDhInnerData::ServerDhInnerData(inner) = inner else {
-            return Err(mono_proto_engine::Error::Authorization(
-                "unexpected server_DH_inner_data".into(),
-            ));
-        };
+        let ServerDhInnerData::ServerDhInnerData(inner) = inner;
 
         if inner.nonce != self.nonce || inner.server_nonce != server_nonce {
             return Err(mono_proto_engine::Error::Authorization(

@@ -113,9 +113,6 @@ fn reply_button(button: &KeyboardButton) -> Value {
             obj.insert("t".into(), json!("web"));
             obj.insert("u".into(), json!(web.url));
         }
-        _ => {
-            obj.insert("t".into(), json!("other"));
-        }
     }
     Value::Object(obj)
 }

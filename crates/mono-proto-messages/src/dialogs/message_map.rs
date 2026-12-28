@@ -375,9 +375,7 @@ pub fn fwd_from_label(
     header: Option<&MessageFwdHeader>,
     titles: &HashMap<i64, crate::CompactString>,
 ) -> Option<String> {
-    let MessageFwdHeader::MessageFwdHeader(h) = header? else {
-        return None;
-    };
+    let MessageFwdHeader::MessageFwdHeader(h) = header?;
     if let Some(name) = h.from_name.as_ref().filter(|s| !s.is_empty()) {
         return Some(name.clone());
     }
@@ -432,7 +430,6 @@ pub fn collect_peer_labels(
                     crate::CompactString::from(format!("User {}", u.id)),
                 );
             }
-            _ => {}
         }
     }
     for chat in chats {
@@ -566,7 +563,6 @@ pub(super) fn map_page(
         ),
         MessagesMessages::MessagesChannelMessages(m) => (m.messages, m.users, m.chats, 0, m.count),
         MessagesMessages::MessagesMessagesNotModified(_) => return Ok((Vec::new(), 0, 0)),
-        _ => return Err(MtprotoError::Message("unexpected messages.messages".into())),
     };
     let user_list = vector_boxed_items(&users).cloned().collect::<Vec<_>>();
     let chat_list = vector_boxed_items(&chats).cloned().collect::<Vec<_>>();

@@ -145,14 +145,11 @@ pub fn cdn_file_bytes(file: UploadCdnFile) -> Result<Result<Vec<u8>, Vec<u8>>, M
     match file {
         UploadCdnFile::UploadCdnFile(body) => Ok(Ok(body.bytes)),
         UploadCdnFile::UploadCdnFileReuploadNeeded(body) => Ok(Err(body.request_token)),
-        _ => Err(MtprotoError::Message("unexpected upload.cdnFile".into())),
     }
 }
 
 pub fn hash_matches(file_hash: &FileHash, offset: i64, data: &[u8]) -> bool {
-    let FileHash::FileHash(hash) = file_hash else {
-        return false;
-    };
+    let FileHash::FileHash(hash) = file_hash;
     if hash.offset != offset {
         return false;
     }
@@ -181,9 +178,7 @@ pub fn verify_cdn_part(hashes: &[FileHash], offset: i64, data: &[u8]) -> bool {
         if !hash_matches(hash, at, &data[consumed..]) {
             return false;
         }
-        let FileHash::FileHash(hash) = hash else {
-            return false;
-        };
+        let FileHash::FileHash(hash) = hash;
         consumed += hash.limit as usize;
     }
     true

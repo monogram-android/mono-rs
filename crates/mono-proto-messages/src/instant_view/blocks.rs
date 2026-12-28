@@ -153,7 +153,6 @@ pub fn map_block(block: &PageBlock, ctx: &PageContext<'_>) -> Value {
             "k": "buttons",
             "items": vector_boxed_items(&b.buttons).filter_map(page_button).collect::<Vec<_>>(),
         }),
-        _ => json!({"k": "unsupported"}),
     }
 }
 
@@ -196,7 +195,6 @@ pub fn list_item(item: &PageListItem, ctx: &PageContext<'_>) -> Value {
             "checked": t.checked.is_some(),
             "blocks": map_blocks(vector_boxed_items(&t.blocks), ctx),
         }),
-        _ => json!({"t": ""}),
     }
 }
 
@@ -215,7 +213,6 @@ pub fn ordered_item(item: &PageListOrderedItem, ctx: &PageContext<'_>) -> Value 
             "num": t.num,
             "blocks": map_blocks(vector_boxed_items(&t.blocks), ctx),
         }),
-        _ => json!({"t": ""}),
     }
 }
 

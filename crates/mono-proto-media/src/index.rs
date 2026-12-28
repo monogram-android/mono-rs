@@ -1070,7 +1070,7 @@ pub fn index_message_media(msg: &Message, index: &mut MediaIndex) -> IndexedMess
         return IndexedMessageMedia::default();
     };
     let chat_id = peer_chat_id(&m.peer_id);
-    index.remove(&(chat_id, m.id));
+    index.shift_remove(&(chat_id, m.id));
     let Some(media) = m.media.as_ref() else {
         return match m.rich_message.as_ref().map(|rich| rich.as_ref()) {
             Some(RichMessage::RichMessage(body)) => {

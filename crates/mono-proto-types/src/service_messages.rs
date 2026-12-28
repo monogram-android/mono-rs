@@ -156,7 +156,6 @@ fn action_parts(
         MessageAction::MessageActionNoPaidMessagesTokenUsed(_) => {
             ("paid_token_used", String::new())
         }
-        _ => ("unknown", String::new()),
     }
 }
 

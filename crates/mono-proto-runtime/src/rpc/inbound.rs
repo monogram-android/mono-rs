@@ -176,6 +176,7 @@ pub fn take_new_session_metadata() -> Option<NewSessionMetadata> {
     LAST_NEW_SESSION.with(|value| value.borrow_mut().take())
 }
 
+#[cfg(test)]
 pub fn parse_service_or_result(body: &[u8]) -> Result<Vec<InboundEvent>, MtprotoError> {
     parse_service_at_depth(body, 0)
 }

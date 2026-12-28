@@ -22,7 +22,6 @@ use crate::{ChatDto, FolderDto, MtprotoError, media::MediaIndex};
 pub fn folder_title(title: &TextWithEntities) -> String {
     match title {
         TextWithEntities::TextWithEntities(t) => t.text.clone(),
-        _ => "Folder".into(),
     }
 }
 
@@ -41,12 +40,7 @@ fn load_filters(
     api_id: i32,
 ) -> Result<Box<Vector<Box<DialogFilter>>>, MtprotoError> {
     let MessagesDialogFilters::MessagesDialogFilters(filters) =
-        api_invoke::invoke_api(snapshot, api_id, MessagesGetDialogFiltersRequest {})?
-    else {
-        return Err(MtprotoError::Message(
-            "unexpected messages.dialogFilters".into(),
-        ));
-    };
+        api_invoke::invoke_api(snapshot, api_id, MessagesGetDialogFiltersRequest {})?;
     Ok(filters.filters)
 }
 
@@ -181,7 +175,6 @@ pub fn folder_from_filter(filter: &DialogFilter, self_id: Option<i64>) -> Option
                 pinned_chat_ids,
             })
         }
-        _ => None,
     }
 }
 

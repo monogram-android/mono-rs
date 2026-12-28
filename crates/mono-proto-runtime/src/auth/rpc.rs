@@ -154,7 +154,6 @@ fn user_id(user: &User) -> Result<i64, MtprotoError> {
     match user {
         User::User(u) => Ok(u.id),
         User::UserEmpty(u) => Ok(u.id),
-        _ => Err(MtprotoError::Message("unexpected user constructor".into())),
     }
 }
 
@@ -170,7 +169,6 @@ pub fn authorization_to_signed(
         AuthAuthorization::AuthAuthorizationSignUpRequired(_) => {
             Err(MtprotoError::RegistrationRequired)
         }
-        _ => Err(MtprotoError::Message("unexpected authorization".into())),
     }
 }
 
@@ -307,9 +305,7 @@ pub fn get_password_hint(
 ) -> Result<Option<String>, MtprotoError> {
     let pwd: AccountPassword =
         api_invoke::invoke_api(snapshot, api_id, AccountGetPasswordRequest {})?;
-    let AccountPassword::AccountPassword(pwd) = pwd else {
-        return Err(MtprotoError::Message("unexpected account.password".into()));
-    };
+    let AccountPassword::AccountPassword(pwd) = pwd;
     Ok(pwd.hint.filter(|hint| !hint.is_empty()))
 }
 
@@ -347,9 +343,7 @@ fn check_password_once(
 ) -> Result<AuthSignedIn, MtprotoError> {
     let pwd: AccountPassword =
         api_invoke::invoke_api(snapshot, api_id, AccountGetPasswordRequest {})?;
-    let AccountPassword::AccountPassword(pwd) = pwd else {
-        return Err(MtprotoError::Message("unexpected account.password".into()));
-    };
+    let AccountPassword::AccountPassword(pwd) = pwd;
     let Some(algo) = pwd.current_algo else {
         return Err(MtprotoError::Message("no current password algo".into()));
     };

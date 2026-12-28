@@ -21,7 +21,6 @@ use crate::registry::get_client;
 use crate::session::*;
 use crate::state::{ClientData, ClientState};
 use mono_proto_session::Snapshot;
-use mono_proto_types::collections::HashMapExt;
 use mono_proto_types::{message::MessageDto, peers};
 use std::sync::atomic::Ordering;
 

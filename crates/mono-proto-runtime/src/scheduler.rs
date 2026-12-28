@@ -196,6 +196,7 @@ impl LaneFamilyWait {
         self.wait_for_aging(generation, Some(Duration::from_millis(AGING_INTERVAL_MS)));
     }
 
+    #[cfg(test)]
     fn wait_for(&self, generation: u64, timeout: Duration) -> bool {
         !self
             .signal

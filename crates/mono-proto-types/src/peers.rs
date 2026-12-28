@@ -30,7 +30,6 @@ pub fn peer_chat_id(peer: &Peer) -> i64 {
         Peer::PeerUser(u) => u.user_id,
         Peer::PeerChat(c) => -c.chat_id,
         Peer::PeerChannel(c) => -(CHANNEL_OFFSET + c.channel_id),
-        _ => 0,
     }
 }
 

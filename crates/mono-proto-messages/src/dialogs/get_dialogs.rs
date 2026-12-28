@@ -30,9 +30,7 @@ pub const DIALOGS_FIRST_PAGE: i32 = 20;
 pub const DIALOGS_PAGE: i32 = 100;
 
 fn mute_deadline(settings: &PeerNotifySettings) -> Option<i32> {
-    let PeerNotifySettings::PeerNotifySettings(s) = settings else {
-        return None;
-    };
+    let PeerNotifySettings::PeerNotifySettings(s) = settings;
     s.mute_until
 }
 
@@ -278,7 +276,6 @@ pub(super) fn map_dialogs_page(
         MessagesDialogs::MessagesDialogs(d) => (d.dialogs, d.messages, d.chats, d.users, false),
         MessagesDialogs::MessagesDialogsSlice(d) => (d.dialogs, d.messages, d.chats, d.users, true),
         MessagesDialogs::MessagesDialogsNotModified(_) => return Ok(DialogsPageDto::default()),
-        _ => return Err(MtprotoError::Message("unexpected messages.dialogs".into())),
     };
     let archive_unread_chats = archive_unread_chats(&dialogs);
     let raw_count = vector_items(&dialogs).len() as i32;

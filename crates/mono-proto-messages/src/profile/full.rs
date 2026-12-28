@@ -68,9 +68,7 @@ pub(crate) fn first_username(
         let names = usernames.as_ref()?;
         let mut fallback = None;
         for item in vector_boxed_items(names) {
-            let Username::Username(n) = item else {
-                continue;
-            };
+            let Username::Username(n) = item;
             if n.username.is_empty() {
                 continue;
             }
@@ -100,7 +98,6 @@ pub(crate) fn display_user(user: &User) -> (String, Option<String>) {
             (title, username)
         }
         User::UserEmpty(u) => (format!("User {}", u.id), None),
-        _ => ("User".into(), None),
     }
 }
 
@@ -133,7 +130,6 @@ pub(crate) fn user_from_list(users: impl Iterator<Item = User>, id: i64) -> Opti
     users.into_iter().find(|u| match u {
         User::User(x) => x.id == id,
         User::UserEmpty(x) => x.id == id,
-        _ => false,
     })
 }
 
@@ -276,12 +272,8 @@ pub(crate) fn fetch_user_full(
             id: Box::new(input),
         },
     )?;
-    let UsersUserFull::UsersUserFull(full) = response else {
-        return Err(MtprotoError::Message("unexpected users.userFull".into()));
-    };
-    let UserFull::UserFull(info) = *full.full_user else {
-        return Err(MtprotoError::Message("unexpected userFull".into()));
-    };
+    let UsersUserFull::UsersUserFull(full) = response;
+    let UserFull::UserFull(info) = *full.full_user;
     let users: Vec<User> = vector_boxed_items(&full.users).cloned().collect();
     let user = expected_id
         .and_then(|id| user_from_list(users.iter().cloned(), id))
@@ -290,7 +282,6 @@ pub(crate) fn fetch_user_full(
     let id = match &user {
         User::User(u) => u.id,
         User::UserEmpty(u) => u.id,
-        _ => info.id,
     };
     let peer_id = chat_id_for_user(id);
     let (title, mut username) = display_user(&user);
@@ -384,9 +375,7 @@ pub(crate) fn fetch_basic_chat(
 ) -> Result<ProfileDto, MtprotoError> {
     let response: MessagesChatFull =
         api_invoke::invoke_api(snapshot, api_id, MessagesGetFullChatRequest { chat_id })?;
-    let MessagesChatFull::MessagesChatFull(full) = response else {
-        return Err(MtprotoError::Message("unexpected messages.chatFull".into()));
-    };
+    let MessagesChatFull::MessagesChatFull(full) = response;
     let about = match full.full_chat.as_ref() {
         ChatFull::ChatFull(c) => Some(c.about.clone()).filter(|s| !s.is_empty()),
         ChatFull::ChannelFull(c) => Some(c.about.clone()).filter(|s| !s.is_empty()),
@@ -473,11 +462,7 @@ pub(crate) fn fetch_channel(
             })),
         },
     )?;
-    let MessagesChatFull::MessagesChatFull(full) = response else {
-        return Err(MtprotoError::Message(
-            "unexpected channels.getFullChannel result".into(),
-        ));
-    };
+    let MessagesChatFull::MessagesChatFull(full) = response;
     let (about, members_count, online_count, can_view_participants) = match full.full_chat.as_ref()
     {
         ChatFull::ChannelFull(c) => (

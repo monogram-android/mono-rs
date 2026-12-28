@@ -270,7 +270,6 @@ fn web_thumb_url(doc: Option<&WebDocument>) -> Option<String> {
     match doc? {
         WebDocument::WebDocument(body) => Some(body.url.clone()),
         WebDocument::WebDocumentNoProxy(body) => Some(body.url.clone()),
-        _ => None,
     }
     .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
 }

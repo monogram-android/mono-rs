@@ -34,9 +34,7 @@ pub fn webpage_plain(page: &WebPage) -> Option<String> {
 
 #[allow(dead_code)]
 pub fn page_plain(page: &Page) -> String {
-    let Page::Page(p) = page else {
-        return String::new();
-    };
+    let Page::Page(p) = page;
     page_blocks_formatted(vector_boxed_items(&p.blocks)).text
 }
 
@@ -281,7 +279,6 @@ fn push_block(block: &PageBlock, out: &mut FormattedText, photos: &[Photo]) {
             }
         }
         PageBlock::PageBlockUnsupported(_) => {}
-        _ => {}
     }
 }
 

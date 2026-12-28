@@ -100,9 +100,7 @@ fn sound_name(sound: Option<&NotificationSound>) -> String {
 }
 
 fn settings_dto(settings: &PeerNotifySettings) -> NotifySettingsDto {
-    let PeerNotifySettings::PeerNotifySettings(body) = settings else {
-        return NotifySettingsDto::default();
-    };
+    let PeerNotifySettings::PeerNotifySettings(body) = settings;
     NotifySettingsDto {
         show_previews: body
             .show_previews
@@ -125,9 +123,7 @@ pub fn update_mute_specified(update: &Update) -> bool {
     let Update::UpdateNotifySettings(body) = update else {
         return false;
     };
-    let PeerNotifySettings::PeerNotifySettings(settings) = body.notify_settings.as_ref() else {
-        return false;
-    };
+    let PeerNotifySettings::PeerNotifySettings(settings) = body.notify_settings.as_ref();
     settings.mute_until.is_some()
 }
 

@@ -179,6 +179,7 @@ fn media_request(
     }
 }
 
+#[cfg(test)]
 fn text_request(
     messages: &Vector<Box<Message>>,
     peer: InputPeer,

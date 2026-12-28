@@ -422,9 +422,7 @@ fn config_home_options(home_dc: i32, cfg: Config) -> Result<(Vec<TxtEndpoint>, i
         .unwrap_or_else(|e| e.into_inner())
         .clear();
     for opt in vector_boxed_items(cfg.dc_options.as_ref()) {
-        let DcOption::DcOption(o) = opt else {
-            continue;
-        };
+        let DcOption::DcOption(o) = opt;
         let addr = if o.ipv6.is_some() && !o.ip_address.starts_with('[') {
             format!("[{}]:{}", o.ip_address, o.port)
         } else {

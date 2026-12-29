@@ -850,3 +850,57 @@ fn folder_payloads_preserve_delta_order_and_unknown_invalidation() {
     let restored: Vec<UpdateEventDto> = serde_json::from_slice(&json).unwrap();
     assert_eq!(serde_json::to_vec(&restored).unwrap(), json);
 }
+
+#[test]
+fn phone_and_secret_updates_are_unsequenced_and_payload_free() {
+    use mono_proto::latest::api::{
+        EncryptedChat, EncryptedChatEmptyConstructor, PhoneCall, PhoneCallEmptyConstructor,
+        UpdateEncryptedChatTypingConstructor, UpdateEncryptedMessagesReadConstructor,
+        UpdateEncryptionConstructor, UpdatePhoneCallConstructor,
+        UpdatePhoneCallSignalingDataConstructor,
+    };
+    let updates = vec![
+        Update::UpdatePhoneCall(UpdatePhoneCallConstructor {
+            phone_call: Box::new(PhoneCall::PhoneCallEmpty(PhoneCallEmptyConstructor {
+                id: 1,
+            })),
+        }),
+        Update::UpdatePhoneCallSignalingData(UpdatePhoneCallSignalingDataConstructor {
+            phone_call_id: 1,
+            data: vec![9, 9, 9],
+        }),
+        Update::UpdateEncryption(UpdateEncryptionConstructor {
+            chat: Box::new(EncryptedChat::EncryptedChatEmpty(
+                EncryptedChatEmptyConstructor { id: 2 },
+            )),
+            date: 101,
+        }),
+        Update::UpdateEncryptedChatTyping(UpdateEncryptedChatTypingConstructor { chat_id: 2 }),
+        Update::UpdateEncryptedMessagesRead(UpdateEncryptedMessagesReadConstructor {
+            chat_id: 2,
+            max_date: 100,
+            date: 101,
+        }),
+    ];
+    let mut state = cursor();
+    let before = (state.pts, state.qts);
+    let events = apply(&packet(4, updates), &mut state).unwrap();
+    assert_eq!((state.pts, state.qts), before);
+    let kinds: Vec<&str> = events
+        .iter()
+        .map(|event| match event {
+            UpdateEventDto::Ignored { kind } => kind.as_str(),
+            _ => "other",
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "phone_call",
+            "phone_call_signaling",
+            "secret_chat",
+            "secret_chat_typing",
+            "secret_messages_read"
+        ]
+    );
+}

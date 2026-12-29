@@ -89,6 +89,8 @@ fn next_page_uses_last_message_and_rate() {
         photo_candidate: None,
         photo_save_eligible: None,
         media_preview_restricted: None,
+        media_spoiler: None,
+        media_ttl_seconds: None,
         chat_id: -1_000_000_000_042,
         id: 88,
         sender_id: None,

@@ -419,6 +419,8 @@ pub fn first_new_from_short(updates: Updates, chat_id: i64) -> Option<MessageDto
             photo_candidate: None,
             photo_save_eligible: None,
             media_preview_restricted: None,
+            media_spoiler: None,
+            media_ttl_seconds: None,
             chat_id,
             id: s.id,
             sender_id: None,

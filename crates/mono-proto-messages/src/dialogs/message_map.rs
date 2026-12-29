@@ -95,6 +95,8 @@ pub fn message_to_dto_named(
                 media_preview_restricted: media_preview_restricted(m.media.as_deref()).map(
                     |restricted| restricted || m.noforwards.is_some() || m.ttl_period.is_some(),
                 ),
+                media_spoiler: media_spoiler(m.media.as_deref()),
+                media_ttl_seconds: media_ttl_seconds(m.media.as_deref()),
                 chat_id,
                 id: m.id,
                 is_rich: Some(m.rich_message.is_some()),
@@ -173,6 +175,8 @@ pub fn message_to_dto_named(
                 photo_candidate: None,
                 photo_save_eligible: None,
                 media_preview_restricted: None,
+                media_spoiler: None,
+                media_ttl_seconds: None,
                 chat_id,
                 id: m.id,
                 sender_id,
@@ -226,6 +230,22 @@ pub fn message_to_dto_named(
                 reply_media_kind: None,
             })
         }
+        _ => None,
+    }
+}
+
+fn media_spoiler(media: Option<&MessageMedia>) -> Option<bool> {
+    match media {
+        Some(MessageMedia::MessageMediaPhoto(photo)) => Some(photo.spoiler.is_some()),
+        Some(MessageMedia::MessageMediaDocument(document)) => Some(document.spoiler.is_some()),
+        _ => None,
+    }
+}
+
+fn media_ttl_seconds(media: Option<&MessageMedia>) -> Option<i32> {
+    match media {
+        Some(MessageMedia::MessageMediaPhoto(photo)) => photo.ttl_seconds,
+        Some(MessageMedia::MessageMediaDocument(document)) => document.ttl_seconds,
         _ => None,
     }
 }

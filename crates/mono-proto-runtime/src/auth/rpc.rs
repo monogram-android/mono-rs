@@ -225,7 +225,7 @@ pub fn resend_code(
     sent_code_to_dto(phone, sent)
 }
 
-fn sent_code_to_dto(phone: String, sent: AuthSentCode) -> Result<AuthCodeSent, MtprotoError> {
+pub fn sent_code_to_dto(phone: String, sent: AuthSentCode) -> Result<AuthCodeSent, MtprotoError> {
     let (hash, code_type, code_length) = match sent {
         AuthSentCode::AuthSentCode(s) => (
             s.phone_code_hash,

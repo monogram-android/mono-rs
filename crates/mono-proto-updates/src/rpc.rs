@@ -238,6 +238,11 @@ fn check_push_update(
         | Update::UpdateChannelUserTyping(_)
         | Update::UpdateUserEmojiStatus(_)
         | Update::UpdateUserStatus(_)
+        | Update::UpdatePhoneCall(_)
+        | Update::UpdatePhoneCallSignalingData(_)
+        | Update::UpdateEncryption(_)
+        | Update::UpdateEncryptedChatTyping(_)
+        | Update::UpdateEncryptedMessagesRead(_)
         | Update::UpdateReadChannelOutbox(_) => Ok(apply_unsequenced),
         _ => Err(PushCheckError::RecoveryRequired),
     }
@@ -868,6 +873,28 @@ fn collect_other_updates_with_users<'a>(
             Update::UpdateMessageId(u) => {
                 events.push(UpdateEventDto::Ignored {
                     kind: format!("UpdateMessageId:{}:{}", u.random_id, u.id),
+                });
+            }
+            // Payloads carry key material; never format them into events or logs.
+            Update::UpdatePhoneCall(_) => events.push(UpdateEventDto::Ignored {
+                kind: "phone_call".into(),
+            }),
+            Update::UpdatePhoneCallSignalingData(_) => {
+                events.push(UpdateEventDto::Ignored {
+                    kind: "phone_call_signaling".into(),
+                });
+            }
+            Update::UpdateEncryption(_) => events.push(UpdateEventDto::Ignored {
+                kind: "secret_chat".into(),
+            }),
+            Update::UpdateEncryptedChatTyping(_) => {
+                events.push(UpdateEventDto::Ignored {
+                    kind: "secret_chat_typing".into(),
+                });
+            }
+            Update::UpdateEncryptedMessagesRead(_) => {
+                events.push(UpdateEventDto::Ignored {
+                    kind: "secret_messages_read".into(),
                 });
             }
             other => {

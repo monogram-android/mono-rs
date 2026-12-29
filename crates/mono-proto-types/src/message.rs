@@ -174,6 +174,13 @@ pub struct MessageDto {
     /// `None` means the cached record predates media privacy metadata.
     #[serde(default)]
     pub media_preview_restricted: Option<bool>,
+    /// Media spoiler flag from `messageMediaPhoto`/`messageMediaDocument`.
+    /// `None` means the cached record predates spoiler metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_spoiler: Option<bool>,
+    /// Self-destruct timer in seconds; `i32::MAX` is view-once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_ttl_seconds: Option<i32>,
     /// Snapshot eligibility for ordinary photo saving; not transfer authorization.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub photo_save_eligible: Option<bool>,

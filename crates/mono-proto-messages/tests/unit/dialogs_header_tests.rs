@@ -847,6 +847,8 @@ fn notification_media_privacy_keeps_unknown_distinct_from_spoilers_and_expiry() 
     old.as_object_mut()
         .unwrap()
         .remove("media_preview_restricted");
+    old.as_object_mut().unwrap().remove("media_spoiler");
+    old.as_object_mut().unwrap().remove("media_ttl_seconds");
     assert!(
         serde_json::from_value::<MessageDto>(old)
             .unwrap()
@@ -894,6 +896,8 @@ fn notification_media_privacy_keeps_unknown_distinct_from_spoilers_and_expiry() 
                 mapped.media_preview_restricted,
                 Some(spoiler || ttl.is_some())
             );
+            assert_eq!(mapped.media_spoiler, Some(spoiler));
+            assert_eq!(mapped.media_ttl_seconds, ttl);
             if let Message::Message(ref mut inner) = message {
                 inner.ttl_period = Some(60);
             }

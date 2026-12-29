@@ -54,6 +54,7 @@ pub use mono_proto_types::auth::DeviceSessionDto;
 pub use updates::start_updates;
 
 pub mod access;
+pub mod account;
 pub mod auth;
 pub mod bind_temp;
 pub mod chat_invites;

@@ -78,6 +78,7 @@ You need your own `api_id` and `api_hash` from [my.telegram.org](https://my.tele
 |-----------------------------------------------|-------------------------------------------------------------------------|
 | [CLIENT](docs/CLIENT.md)                      | Set up a standalone build and see how the client fits together          |
 | [USAGE](docs/USAGE.md)                        | Sign in, handle updates, send messages, download media, handle errors   |
+| [CLIENT_FEATURES](docs/CLIENT_FEATURES.md)     | Channel feeds, forums, AI Compose, bot widgets, models and wallet APIs  |
 | [ARCHITECTURE](docs/ARCHITECTURE.md)          | Understand the design and its invariants before changing the internals  |
 | [RUNTIME](docs/RUNTIME.md)                    | Learn how the protocol runtime works                                    |
 | [THIRD_PARTY_NOTICES](docs/THIRD_PARTY_NOTICES.md) | See schema snapshots and third-party licenses                      |

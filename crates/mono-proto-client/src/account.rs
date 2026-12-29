@@ -10,6 +10,11 @@
 //! https://core.telegram.org/api/themes
 //! https://core.telegram.org/api/import
 
+pub use crate::feature_rpc::account::{
+    get_notify_settings, report_not_spam, report_read_metrics, report_sim_bind_diagnostics,
+    update_notify_settings,
+};
+
 use std::io::Read;
 
 use mono_proto::latest::api::{

@@ -7,12 +7,12 @@ use crate::HashMap;
 
 use mono_proto::latest::api::{
     ChannelMessagesFilter, ChannelMessagesFilterEmptyConstructor, ChatParticipants, Dialog,
-    DialogPeer, FolderPeer, InputChannel, InputChannelConstructor, Message, Peer, Update,
-    UpdatesChannelDifference, UpdatesDifference, UpdatesGetChannelDifferenceRequest,
+    DialogPeer, FolderPeer, ForumTopic, InputChannel, InputChannelConstructor, Message, Peer,
+    Update, UpdatesChannelDifference, UpdatesDifference, UpdatesGetChannelDifferenceRequest,
     UpdatesGetDifferenceRequest, UpdatesGetStateRequest, UpdatesState, User, Vector,
 };
 use mono_proto_session::Snapshot;
-use mono_proto_types::events::STICKER_CATALOG_CHANGED;
+use mono_proto_types::events::{ProtocolMetadataDto, STICKER_CATALOG_CHANGED};
 
 use crate::api_invoke;
 use crate::dialogs::{cache_from_users_chats, message_to_dto};
@@ -467,7 +467,10 @@ fn push_peer_typing(
 ) {
     let kind = action_kind(action);
     if kind.is_none()
-        && !matches!(action, mono_proto::latest::api::SendMessageAction::SendMessageCancelAction(_))
+        && !matches!(
+            action,
+            mono_proto::latest::api::SendMessageAction::SendMessageCancelAction(_)
+        )
     {
         return;
     }
@@ -594,7 +597,30 @@ fn collect_other_updates_with_users<'a>(
                 });
             }
             Update::UpdateChannelTooLong(u) => {
-                pending_channels.push(chat_id_for_channel(u.channel_id));
+                let chat_id = chat_id_for_channel(u.channel_id);
+                pending_channels.push(chat_id);
+                if u.pts.is_some() || u.last_msg_id.is_some() || u.last_message.is_some() {
+                    push_protocol_metadata(
+                        events,
+                        ProtocolMetadataDto::ChannelTooLong {
+                            chat_id,
+                            hint: Box::new(u.clone()),
+                        },
+                    );
+                }
+            }
+            Update::UpdateBotProfileWidgetQuery(_)
+            | Update::UpdateBotProfileWidgetData(_)
+            | Update::UpdateBotProfileWidget(_)
+            | Update::UpdateReadFeed(_)
+            | Update::UpdateSimBindState(_)
+            | Update::UpdateForYouSettings(_) => {
+                push_protocol_metadata(
+                    events,
+                    ProtocolMetadataDto::Unsequenced {
+                        update: Box::new(update.clone()),
+                    },
+                );
             }
             Update::UpdateDialogFilter(update) => {
                 let folder = update
@@ -914,6 +940,28 @@ fn collect_other_updates_with_users<'a>(
     }
 }
 
+fn push_protocol_metadata(events: &mut Vec<UpdateEventDto>, update: ProtocolMetadataDto) {
+    events.push(UpdateEventDto::ProtocolMetadata {
+        update: Box::new(update),
+    });
+}
+
+fn push_difference_topics(
+    events: &mut Vec<UpdateEventDto>,
+    channel_chat_id: Option<i64>,
+    topics: Option<Box<Vector<Box<ForumTopic>>>>,
+) {
+    if let Some(topics) = topics {
+        push_protocol_metadata(
+            events,
+            ProtocolMetadataDto::ForumTopics {
+                channel_chat_id,
+                topics,
+            },
+        );
+    }
+}
+
 fn push_user_dialog_refresh(events: &mut Vec<UpdateEventDto>, user_id: i64) {
     if user_id > 0 {
         push_dialog_refresh(events, chat_id_for_user(user_id));
@@ -965,6 +1013,22 @@ pub fn drain_difference(
     };
     let response: UpdatesDifference =
         api_invoke::invoke_api_allow_updates(snapshot, api_id, request)?;
+    Ok(apply_difference_response(
+        peers,
+        media_index,
+        cursor,
+        pending_channels,
+        response,
+    ))
+}
+
+fn apply_difference_response(
+    peers: &mut HashMap<i64, CachedPeer>,
+    media_index: &mut MediaIndex,
+    cursor: &mut UpdatesStateDto,
+    pending_channels: &mut Vec<i64>,
+    response: UpdatesDifference,
+) -> (Vec<UpdateEventDto>, bool) {
     let has_more = matches!(&response, UpdatesDifference::UpdatesDifferenceSlice(_));
     let mut events = Vec::new();
     match response {
@@ -991,6 +1055,7 @@ pub fn drain_difference(
                 pending_channels,
                 &mut events,
             );
+            push_difference_topics(&mut events, None, diff.topics);
             let UpdatesState::UpdatesState(s) = *diff.state;
             cursor.pts = s.pts;
             cursor.qts = s.qts;
@@ -1016,6 +1081,7 @@ pub fn drain_difference(
                 pending_channels,
                 &mut events,
             );
+            push_difference_topics(&mut events, None, diff.topics);
             let UpdatesState::UpdatesState(s) = *diff.intermediate_state;
             cursor.pts = s.pts;
             cursor.qts = s.qts;
@@ -1026,7 +1092,7 @@ pub fn drain_difference(
             apply_difference_too_long(cursor, t.pts, &mut events);
         }
     }
-    Ok((events, has_more))
+    (events, has_more)
 }
 
 pub struct ChannelDifferencePage {
@@ -1117,6 +1183,7 @@ fn apply_channel_difference_response(
                 &mut pending_channels,
                 &mut events,
             );
+            push_difference_topics(&mut events, Some(chat_id), diff.topics);
             // The caller queues these channel gaps individually. This response
             // still accounts for the current channel's messages and cursor.
             next_pts = diff.pts;
@@ -1142,6 +1209,7 @@ fn apply_channel_difference_response(
                     events.push(UpdateEventDto::NewMessage { message: dto });
                 }
             }
+            push_difference_topics(&mut events, Some(chat_id), t.topics);
         }
     }
     ChannelDifferencePage {

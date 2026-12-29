@@ -50,6 +50,7 @@ pub use mono_proto_types::{
 pub use auth::{connect, is_authorized, send_auth_code, sign_in};
 pub use construct::{create_client, create_encrypted_client};
 pub use dispatch::{get_chats, get_history, get_notification_dialog};
+pub use feature_rpc::{ai_compose, bots, feed, metadata, wallet};
 pub use mono_proto_types::auth::DeviceSessionDto;
 pub use updates::start_updates;
 
@@ -66,6 +67,7 @@ pub mod contacts;
 pub mod dispatch;
 pub mod drafts;
 pub mod extras;
+mod feature_rpc;
 pub mod forum_management;
 pub mod group_management;
 pub mod lanes;
@@ -93,3 +95,4 @@ pub mod stories;
 pub mod text_tools;
 pub mod transcription;
 pub mod updates;
+pub mod voip_models;

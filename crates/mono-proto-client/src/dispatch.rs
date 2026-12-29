@@ -742,6 +742,64 @@ pub fn get_forum_topics(
     })
 }
 
+pub use mono_proto_messages::dialogs::{ForumTopicFilter, ForumTopicsPageWithMetadata};
+
+/// Fetch forum topics with server-side filters and top icon metadata.
+pub fn get_forum_topics_filtered(
+    handle: u64,
+    chat_id: i64,
+    offset_date: i32,
+    offset_id: i32,
+    offset_topic: i32,
+    limit: i32,
+    filter: ForumTopicFilter,
+) -> Result<ForumTopicsPageWithMetadata, MtprotoError> {
+    with_client_mut(handle, |state| {
+        mono_proto_runtime::rpc::with_rpc_timeout_secs(15, || {
+            call_with_migrate(state, |state| {
+                with_peer_refresh(state, chat_id, |state| {
+                    dialogs::get_forum_topics_filtered(
+                        &mut state.snapshot,
+                        state.api_id,
+                        &mut state.peers,
+                        &mut state.media,
+                        chat_id,
+                        offset_date,
+                        offset_id,
+                        offset_topic,
+                        limit,
+                        filter.clone(),
+                    )
+                })
+            })
+        })
+    })
+}
+
+/// Fetch specific forum topics and retain top icon metadata when present.
+pub fn get_forum_topics_by_id_with_metadata(
+    handle: u64,
+    chat_id: i64,
+    topic_ids: Vec<i32>,
+) -> Result<ForumTopicsPageWithMetadata, MtprotoError> {
+    with_client_mut(handle, |state| {
+        mono_proto_runtime::rpc::with_rpc_timeout_secs(15, || {
+            call_with_migrate(state, |state| {
+                with_peer_refresh(state, chat_id, |state| {
+                    dialogs::get_forum_topics_by_id_with_metadata(
+                        &mut state.snapshot,
+                        state.api_id,
+                        &mut state.peers,
+                        &mut state.media,
+                        chat_id,
+                        &topic_ids,
+                    )
+                })
+            })
+        })
+    })
+}
+
 pub fn get_forum_topics_by_id(
     handle: u64,
     chat_id: i64,

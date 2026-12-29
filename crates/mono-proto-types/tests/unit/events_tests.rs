@@ -54,11 +54,43 @@ fn malformed_legacy_message_id_stays_ignored() {
 }
 
 #[test]
+fn protocol_metadata_replays_without_breaking_legacy_journal_readers() {
+    use super::{ProtocolMetadataDto, journal_api::UpdateChannelTooLongConstructor};
+
+    #[derive(serde::Deserialize)]
+    enum LegacyEvent {
+        Ignored { kind: String },
+    }
+
+    let event = UpdateEventDto::ProtocolMetadata {
+        update: Box::new(ProtocolMetadataDto::ChannelTooLong {
+            chat_id: -1_000_000_000_042,
+            hint: Box::new(UpdateChannelTooLongConstructor {
+                flags: UpdateChannelTooLongConstructor::LAST_MSG_ID_FLAG,
+                channel_id: 42,
+                pts: None,
+                last_msg_id: Some(31),
+                last_msg_date: Some(101),
+                last_message: None,
+            }),
+        }),
+    };
+    let json = serde_json::to_string(&event).unwrap();
+    let LegacyEvent::Ignored { kind } = serde_json::from_str(&json).unwrap();
+    assert_eq!(kind, "protocol_metadata");
+    let UpdateEventDto::ProtocolMetadata { update } = serde_json::from_str(&json).unwrap() else {
+        panic!("expected a typed event after journal replay");
+    };
+    assert!(
+        matches!(update.as_ref(), ProtocolMetadataDto::ChannelTooLong { chat_id, hint }
+        if *chat_id == -1_000_000_000_042 && hint.last_msg_id == Some(31) && hint.last_msg_date == Some(101))
+    );
+}
+
+#[test]
 fn rich_draft_from_previous_layer_decodes_when_encoding_is_unchanged() {
     use mono_proto::codec::{Encoder, TlEncode};
-    use mono_proto::latest::api::{
-        RichMessage, RichMessageConstructor, Vector, VectorConstructor,
-    };
+    use mono_proto::latest::api::{RichMessage, RichMessageConstructor, Vector, VectorConstructor};
 
     let document = RichMessage::RichMessage(RichMessageConstructor {
         flags: 0,

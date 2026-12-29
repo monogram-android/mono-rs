@@ -150,18 +150,30 @@ fn only_explicit_cancel_clears_chat_activity() {
         SendMessageHistoryImportActionConstructor, SendMessageUploadPhotoActionConstructor,
         UpdateUserTypingConstructor,
     };
-    let from = |action| Update::UpdateUserTyping(UpdateUserTypingConstructor {
-        flags: 0, user_id: 8, top_msg_id: None, action: Box::new(action),
-    });
+    let from = |action| {
+        Update::UpdateUserTyping(UpdateUserTypingConstructor {
+            flags: 0,
+            user_id: 8,
+            top_msg_id: None,
+            action: Box::new(action),
+        })
+    };
     let upload = from(SendMessageAction::SendMessageUploadPhotoAction(
         SendMessageUploadPhotoActionConstructor { progress: 30 },
     ));
     let unsupported = from(SendMessageAction::SendMessageHistoryImportAction(
         SendMessageHistoryImportActionConstructor { progress: 80 },
     ));
-    let cancel = from(SendMessageAction::SendMessageCancelAction(SendMessageCancelActionConstructor {}));
+    let cancel = from(SendMessageAction::SendMessageCancelAction(
+        SendMessageCancelActionConstructor {},
+    ));
     let mut events = Vec::new();
-    collect_other_updates([&upload, &unsupported, &cancel].into_iter(), &mut MediaIndex::default(), &mut Vec::new(), &mut events);
+    collect_other_updates(
+        [&upload, &unsupported, &cancel].into_iter(),
+        &mut MediaIndex::default(),
+        &mut Vec::new(),
+        &mut events,
+    );
     assert!(matches!(events.as_slice(), [
         UpdateEventDto::PeerTyping { typing: true, action, .. },
         UpdateEventDto::PeerTyping { typing: false, .. },
@@ -192,17 +204,152 @@ fn difference_too_long_advances_authoritative_pts_and_emits_cache_invalidation()
     ));
 }
 
+fn vector<T>(items: Vec<T>) -> Box<Vector<T>> {
+    Box::new(Vector::Vector(VectorConstructor {
+        field_0: items.len() as u32,
+        field_1: items,
+    }))
+}
+
+fn difference_topics() -> Box<Vector<Box<ForumTopic>>> {
+    use mono_proto::latest::api::{
+        ForumTopicConstructor, ForumTopicDeletedConstructor, PeerChannelConstructor,
+        PeerNotifySettings, PeerNotifySettingsConstructor,
+    };
+
+    vector(vec![
+        Box::new(ForumTopic::ForumTopic(ForumTopicConstructor {
+            flags: ForumTopicConstructor::ICON_EMOJI_ID_FLAG,
+            my: None,
+            closed: None,
+            pinned: None,
+            short: None,
+            hidden: None,
+            title_missing: None,
+            id: 41,
+            date: 100,
+            peer: Box::new(Peer::PeerChannel(PeerChannelConstructor { channel_id: 7 })),
+            title: "release".into(),
+            icon_color: 1,
+            icon_emoji_id: Some(42),
+            top_message: 43,
+            read_inbox_max_id: 40,
+            read_outbox_max_id: 39,
+            unread_count: 1,
+            unread_mentions_count: 0,
+            unread_reactions_count: 0,
+            unread_poll_votes_count: 2,
+            from_id: Box::new(Peer::PeerUser(PeerUserConstructor { user_id: 3 })),
+            notify_settings: Box::new(PeerNotifySettings::PeerNotifySettings(
+                PeerNotifySettingsConstructor {
+                    flags: 0,
+                    show_previews: None,
+                    silent: None,
+                    mute_until: None,
+                    ios_sound: None,
+                    android_sound: None,
+                    other_sound: None,
+                    stories_muted: None,
+                    stories_hide_sender: None,
+                    stories_ios_sound: None,
+                    stories_android_sound: None,
+                    stories_other_sound: None,
+                },
+            )),
+            draft: None,
+        })),
+        Box::new(ForumTopic::ForumTopicDeleted(
+            ForumTopicDeletedConstructor { id: 5 },
+        )),
+    ])
+}
+
+fn assert_difference_topics(
+    event: &UpdateEventDto,
+    channel: Option<i64>,
+    expected: &Vector<Box<ForumTopic>>,
+) {
+    let UpdateEventDto::ProtocolMetadata { update } = event else {
+        panic!("expected protocol metadata");
+    };
+    let ProtocolMetadataDto::ForumTopics {
+        channel_chat_id,
+        topics,
+    } = update.as_ref()
+    else {
+        panic!("expected difference topics");
+    };
+    assert_eq!(*channel_chat_id, channel);
+    assert_eq!(topics.as_ref(), expected);
+}
+
 #[test]
-fn normal_channel_difference_schedules_nested_gap_without_global_invalidation() {
+fn global_full_and_sliced_differences_deliver_topics_without_changing_pagination() {
+    use mono_proto::latest::api::{
+        UpdatesDifferenceConstructor, UpdatesDifferenceSliceConstructor, UpdatesStateConstructor,
+    };
+
+    for sliced in [false, true] {
+        let topics = difference_topics();
+        let state = Box::new(UpdatesState::UpdatesState(UpdatesStateConstructor {
+            pts: 42,
+            qts: 8,
+            date: 111,
+            seq: 9,
+            unread_count: 2,
+        }));
+        let response = if sliced {
+            UpdatesDifference::UpdatesDifferenceSlice(UpdatesDifferenceSliceConstructor {
+                flags: UpdatesDifferenceSliceConstructor::TOPICS_FLAG,
+                topics: Some(topics.clone()),
+                new_messages: vector(vec![]),
+                new_encrypted_messages: vector(vec![]),
+                other_updates: vector(vec![]),
+                chats: vector(vec![]),
+                users: vector(vec![]),
+                intermediate_state: state,
+            })
+        } else {
+            UpdatesDifference::UpdatesDifference(UpdatesDifferenceConstructor {
+                flags: UpdatesDifferenceConstructor::TOPICS_FLAG,
+                topics: Some(topics.clone()),
+                new_messages: vector(vec![]),
+                new_encrypted_messages: vector(vec![]),
+                other_updates: vector(vec![]),
+                chats: vector(vec![]),
+                users: vector(vec![]),
+                state,
+            })
+        };
+        let mut cursor = cursor();
+        let mut pending = Vec::new();
+        let (events, has_more) = apply_difference_response(
+            &mut HashMap::new(),
+            &mut MediaIndex::default(),
+            &mut cursor,
+            &mut pending,
+            response,
+        );
+        assert_eq!(has_more, sliced);
+        assert!(pending.is_empty());
+        assert_eq!(
+            (cursor.pts, cursor.qts, cursor.date, cursor.seq),
+            (42, 8, 111, 9)
+        );
+        let [event] = events.as_slice() else {
+            panic!("expected only topics");
+        };
+        assert_difference_topics(event, None, &topics);
+        let replay = serde_json::from_slice(&serde_json::to_vec(event).unwrap()).unwrap();
+        assert_difference_topics(&replay, None, &topics);
+    }
+}
+
+#[test]
+fn normal_channel_difference_schedules_nested_gap_and_delivers_topics() {
     use mono_proto::latest::api::UpdatesChannelDifferenceConstructor;
 
-    fn vector<T>(items: Vec<T>) -> Box<Vector<T>> {
-        Box::new(Vector::Vector(VectorConstructor {
-            field_0: items.len() as u32,
-            field_1: items,
-        }))
-    }
-
+    let topics = difference_topics();
     let pending = Update::UpdateChannelTooLong(UpdateChannelTooLongConstructor {
         flags: 0,
         channel_id: 8,
@@ -213,11 +360,11 @@ fn normal_channel_difference_schedules_nested_gap_without_global_invalidation() 
     });
     let response =
         UpdatesChannelDifference::UpdatesChannelDifference(UpdatesChannelDifferenceConstructor {
-            flags: 0,
+            flags: UpdatesChannelDifferenceConstructor::TOPICS_FLAG,
             final_: None,
             pts: 40,
             timeout: None,
-            topics: None,
+            topics: Some(topics.clone()),
             new_messages: vector(Vec::new()),
             other_updates: vector(vec![Box::new(pending)]),
             chats: vector(Vec::new()),
@@ -232,21 +379,28 @@ fn normal_channel_difference_schedules_nested_gap_without_global_invalidation() 
     );
     assert_eq!(page.pts, 40);
     assert_eq!(page.pending_channels, vec![chat_id_for_channel(8)]);
-    assert!(page.events.is_empty());
+    let [event] = page.events.as_slice() else {
+        panic!("expected only topics");
+    };
+    assert_difference_topics(event, Some(chat_id_for_channel(7)), &topics);
 }
 
 #[test]
 fn channel_too_long_response_invalidates_before_recovered_messages() {
-    use mono_proto::codec::{Boxed, Decoder, Limits, TlDecode};
+    use mono_proto::codec::{Decoder, Limits, TlDecode};
     use mono_proto::latest::api::{
-        DialogConstructor, MessageActionHistoryClearConstructor, MessageServiceConstructor,
-        PeerChannelConstructor, PeerNotifySettingsConstructor,
+        DialogConstructor, ForumTopicDeletedConstructor, MessageActionHistoryClearConstructor,
+        MessageServiceConstructor, PeerChannelConstructor, PeerNotifySettingsConstructor,
         UpdatesChannelDifferenceTooLongConstructor,
     };
     let words: Vec<u32> = vec![
         UpdatesChannelDifferenceTooLongConstructor::ID,
-        3,
+        UpdatesChannelDifferenceTooLongConstructor::TOPICS_FLAG | 3,
         30,
+        VectorConstructor::<Box<ForumTopic>>::ID,
+        1,
+        ForumTopicDeletedConstructor::ID,
+        5,
         DialogConstructor::ID,
         1,
         PeerChannelConstructor::ID,
@@ -293,10 +447,19 @@ fn channel_too_long_response_invalidates_before_recovered_messages() {
     assert!(page.final_page);
     assert_eq!(page.timeout, Some(30));
     assert!(page.pending_channels.is_empty());
-    assert!(matches!(page.events.as_slice(), [
+    let [
         UpdateEventDto::ChannelHistoryLost { chat_id: lost },
         UpdateEventDto::NewMessage { message },
-    ] if *lost == chat_id && message.chat_id == chat_id && message.id == 41));
+        topics,
+    ] = page.events.as_slice()
+    else {
+        panic!("expected invalidation before recovered messages and topics");
+    };
+    assert_eq!((*lost, message.chat_id, message.id), (chat_id, chat_id, 41));
+    let expected = vector(vec![Box::new(ForumTopic::ForumTopicDeleted(
+        ForumTopicDeletedConstructor { id: 5 },
+    ))]);
+    assert_difference_topics(topics, Some(chat_id), &expected);
 }
 
 #[test]
@@ -674,31 +837,52 @@ fn push_channel_gaps_defer_channel_but_apply_common_updates() {
 
 #[test]
 fn push_channel_too_long_and_malformed_payload() {
+    use mono_proto::latest::api::MessageEmptyConstructor;
+
     let mut state = cursor();
+    let chat_id = chat_id_for_channel(42);
+    let before = (state.pts, state.qts, state.seq);
+    let mut channels = HashMap::from_iter([(chat_id, 10)]);
     let mut pending = Vec::new();
+    let hint = UpdateChannelTooLongConstructor {
+        flags: UpdateChannelTooLongConstructor::PTS_FLAG
+            | UpdateChannelTooLongConstructor::LAST_MSG_ID_FLAG
+            | UpdateChannelTooLongConstructor::LAST_MESSAGE_FLAG,
+        channel_id: 42,
+        pts: Some(50),
+        last_msg_id: Some(29),
+        last_msg_date: Some(100),
+        last_message: Some(Box::new(Message::MessageEmpty(MessageEmptyConstructor {
+            flags: 0,
+            id: 29,
+            peer_id: None,
+        }))),
+    };
     let bytes = encode(Updates::UpdateShort(UpdateShortConstructor {
-        update: Box::new(Update::UpdateChannelTooLong(
-            UpdateChannelTooLongConstructor {
-                flags: 0,
-                channel_id: 42,
-                pts: None,
-                last_msg_id: None,
-                last_msg_date: None,
-                last_message: None,
-            },
-        )),
+        update: Box::new(Update::UpdateChannelTooLong(hint.clone())),
         date: 101,
     }));
-    apply_push(
+    let events = apply_push(
         &bytes,
         &mut HashMap::new(),
         &mut MediaIndex::default(),
         &mut state,
-        &mut HashMap::new(),
+        &mut channels,
         &mut pending,
     )
     .unwrap();
-    assert_eq!(pending, vec![chat_id_for_channel(42)]);
+    assert_eq!(pending, vec![chat_id]);
+    assert_eq!(channels[&chat_id], 10);
+    assert_eq!((state.pts, state.qts, state.seq), before);
+    let replay: Vec<UpdateEventDto> =
+        serde_json::from_slice(&serde_json::to_vec(&events).unwrap()).unwrap();
+    let [UpdateEventDto::ProtocolMetadata { update }] = replay.as_slice() else {
+        panic!("expected recovery metadata, not a NewMessage event");
+    };
+    assert!(
+        matches!(update.as_ref(), ProtocolMetadataDto::ChannelTooLong { chat_id: id, hint: value }
+        if *id == chat_id && value.as_ref() == &hint)
+    );
     let mut malformed = packet(4, vec![delete(11)]);
     malformed.push(0);
     assert!(apply(&malformed, &mut state).is_err());
@@ -915,7 +1099,7 @@ fn phone_and_secret_updates_are_unsequenced_and_payload_free() {
 }
 
 #[test]
-fn layer_238_updates_are_unsequenced() {
+fn feed_widget_and_sim_updates_are_unsequenced() {
     use mono_proto::latest::api::{
         AccountSimBindState, AccountSimBindStateConstructor, FeedPosition, FeedPositionConstructor,
         FeedSettings, FeedSettingsConstructor, UpdateBotProfileWidgetConstructor,
@@ -987,12 +1171,18 @@ fn layer_238_updates_are_unsequenced() {
     ];
     let mut state = cursor();
     let before = (state.pts, state.qts);
-    let events = apply(&packet(4, updates), &mut state).unwrap();
+    let events = apply(&packet(4, updates.clone()), &mut state).unwrap();
     assert_eq!((state.pts, state.qts), before);
-    assert_eq!(events.len(), 6);
-    assert!(
-        events
-            .iter()
-            .all(|event| matches!(event, UpdateEventDto::Ignored { .. }))
-    );
+    let replay: Vec<UpdateEventDto> =
+        serde_json::from_slice(&serde_json::to_vec(&events).unwrap()).unwrap();
+    assert_eq!(replay.len(), updates.len());
+    for (event, expected) in replay.iter().zip(updates.iter()) {
+        let UpdateEventDto::ProtocolMetadata { update } = event else {
+            panic!("expected protocol metadata");
+        };
+        assert!(
+            matches!(update.as_ref(), ProtocolMetadataDto::Unsequenced { update }
+            if update.as_ref() == expected)
+        );
+    }
 }

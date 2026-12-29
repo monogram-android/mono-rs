@@ -1,3 +1,6 @@
+// Keep persisted TL payloads bound to the schema that first encoded them.
+use mono_proto::layer_238::api as journal_api;
+
 use crate::message_types::{ChatDto, MessageDto};
 
 /// In-memory origin evidence. Reordering or replay must not synthesize it.
@@ -87,9 +90,61 @@ pub enum OutgoingMessageResult {
     Scheduled { message: ScheduledMessageDto },
 }
 
-/// Journal wire form stays the legacy `Ignored` encoding for
-/// `OutgoingMessageId`, so a journal written by this build still decodes in an
-/// older binary (and a legacy batch replays as the typed event here).
+/// Incremental metadata delivered alongside ordinary updates. Generated payloads
+/// preserve fields not projected into application DTOs, such as topic drafts
+/// and widget data.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
+pub enum ProtocolMetadataDto {
+    ForumTopics {
+        /// The channel requested by `getChannelDifference`, if any. In a global
+        /// difference, a full topic has its own peer but a deletion has only an ID.
+        channel_chat_id: Option<i64>,
+        #[serde(with = "journal_tl")]
+        topics: Box<journal_api::Vector<Box<journal_api::ForumTopic>>>,
+    },
+    /// A recovery hint, not a message delivery or an authoritative cursor.
+    ChannelTooLong {
+        chat_id: i64,
+        #[serde(with = "journal_tl")]
+        hint: Box<journal_api::UpdateChannelTooLongConstructor>,
+    },
+    /// Feed, bot-profile-widget and SIM binding updates with no PTS/QTS delta.
+    Unsequenced {
+        #[serde(with = "journal_tl")]
+        update: Box<journal_api::Update>,
+    },
+}
+
+mod journal_tl {
+    use mono_proto::codec::{Decoder, Encoder, Limits, TlDecode, TlEncode};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<T: TlEncode, S: Serializer>(
+        value: &T,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut encoder = Encoder::new();
+        value
+            .encode(&mut encoder)
+            .map_err(serde::ser::Error::custom)?;
+        encoder.into_bytes().serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, T: TlDecode, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<T, D::Error> {
+        let bytes = Vec::<u8>::deserialize(deserializer)?;
+        let mut decoder =
+            Decoder::new(&bytes, Limits::default()).map_err(serde::de::Error::custom)?;
+        let value = T::decode(&mut decoder).map_err(serde::de::Error::custom)?;
+        decoder.finish().map_err(serde::de::Error::custom)?;
+        Ok(value)
+    }
+}
+
+/// Newer metadata events use a backward-readable `Ignored` wire envelope so
+/// older binaries can still open an update journal containing them.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(from = "UpdateEventWire", into = "UpdateEventWire")]
 pub enum UpdateEventDto {
@@ -195,6 +250,9 @@ pub enum UpdateEventDto {
     /// Edge-triggered catch-up signal. True while difference or channel recovery is in flight.
     SyncState {
         is_syncing: bool,
+    },
+    ProtocolMetadata {
+        update: Box<ProtocolMetadataDto>,
     },
     Ignored {
         kind: String,
@@ -309,6 +367,8 @@ enum UpdateEventWire {
     },
     Ignored {
         kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        protocol_metadata: Option<Box<ProtocolMetadataDto>>,
     },
     FolderChanged {
         id: i32,
@@ -318,6 +378,8 @@ enum UpdateEventWire {
         order: Vec<i32>,
     },
 }
+
+const PROTOCOL_METADATA_KIND: &str = "protocol_metadata";
 
 fn parse_legacy_message_id(kind: &str) -> Option<UpdateEventDto> {
     let mut parts = kind.strip_prefix("UpdateMessageId:")?.split(':');
@@ -333,7 +395,7 @@ fn parse_legacy_message_id(kind: &str) -> Option<UpdateEventDto> {
 }
 
 macro_rules! convert_event {
-    ($value:expr, $from:ident, $to:ident) => {
+    ($value:expr, $from:ident, $to:ident, $($extra:tt)*) => {
         match $value {
             $from::PollChanged { poll_id } => $to::PollChanged { poll_id },
             $from::ChatsChanged => $to::ChatsChanged,
@@ -443,7 +505,7 @@ macro_rules! convert_event {
             },
             $from::DialogsPatched { chats } => $to::DialogsPatched { chats },
             $from::SyncState { is_syncing } => $to::SyncState { is_syncing },
-            $from::Ignored { kind } => $to::Ignored { kind },
+            $($extra)*
             $from::FolderChanged { id, folder } => $to::FolderChanged { id, folder },
             $from::FolderOrderChanged { order } => $to::FolderOrderChanged { order },
         }
@@ -452,12 +514,12 @@ macro_rules! convert_event {
 
 impl From<UpdateEventWire> for UpdateEventDto {
     fn from(value: UpdateEventWire) -> Self {
-        if let UpdateEventWire::Ignored { kind } = &value
-            && let Some(event) = parse_legacy_message_id(kind)
-        {
-            return event;
-        }
-        convert_event!(value, UpdateEventWire, UpdateEventDto)
+        convert_event!(value, UpdateEventWire, UpdateEventDto,
+            UpdateEventWire::Ignored { kind, protocol_metadata } => match protocol_metadata {
+                Some(update) if kind == PROTOCOL_METADATA_KIND => Self::ProtocolMetadata { update },
+                _ => parse_legacy_message_id(&kind).unwrap_or(Self::Ignored { kind }),
+            },
+        )
     }
 }
 
@@ -470,9 +532,16 @@ impl From<UpdateEventDto> for UpdateEventWire {
         {
             return UpdateEventWire::Ignored {
                 kind: format!("UpdateMessageId:{random_id}:{message_id}"),
+                protocol_metadata: None,
             };
         }
-        convert_event!(value, UpdateEventDto, UpdateEventWire)
+        convert_event!(value, UpdateEventDto, UpdateEventWire,
+            UpdateEventDto::ProtocolMetadata { update } => Self::Ignored {
+                kind: PROTOCOL_METADATA_KIND.into(),
+                protocol_metadata: Some(update),
+            },
+            UpdateEventDto::Ignored { kind } => Self::Ignored { kind, protocol_metadata: None },
+        )
     }
 }
 

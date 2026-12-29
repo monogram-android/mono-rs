@@ -91,4 +91,5 @@ pub mod shared_folders;
 pub mod state;
 pub mod stories;
 pub mod text_tools;
+pub mod transcription;
 pub mod updates;

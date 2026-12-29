@@ -70,6 +70,7 @@ fn cloud_draft_changes_are_typed_serializable_events_instead_of_ignored_updates(
             DraftMessageEmptyConstructor {
                 flags: 1,
                 date: Some(123),
+                ai_style: None,
             },
         )),
     });
@@ -206,6 +207,9 @@ fn normal_channel_difference_schedules_nested_gap_without_global_invalidation() 
         flags: 0,
         channel_id: 8,
         pts: None,
+        last_msg_id: None,
+        last_msg_date: None,
+        last_message: None,
     });
     let response =
         UpdatesChannelDifference::UpdatesChannelDifference(UpdatesChannelDifferenceConstructor {
@@ -213,6 +217,7 @@ fn normal_channel_difference_schedules_nested_gap_without_global_invalidation() 
             final_: None,
             pts: 40,
             timeout: None,
+            topics: None,
             new_messages: vector(Vec::new()),
             other_updates: vector(vec![Box::new(pending)]),
             chats: vector(Vec::new()),
@@ -677,6 +682,9 @@ fn push_channel_too_long_and_malformed_payload() {
                 flags: 0,
                 channel_id: 42,
                 pts: None,
+                last_msg_id: None,
+                last_msg_date: None,
+                last_message: None,
             },
         )),
         date: 101,
@@ -903,5 +911,88 @@ fn phone_and_secret_updates_are_unsequenced_and_payload_free() {
             "secret_chat_typing",
             "secret_messages_read"
         ]
+    );
+}
+
+#[test]
+fn layer_238_updates_are_unsequenced() {
+    use mono_proto::latest::api::{
+        AccountSimBindState, AccountSimBindStateConstructor, FeedPosition, FeedPositionConstructor,
+        FeedSettings, FeedSettingsConstructor, UpdateBotProfileWidgetConstructor,
+        UpdateBotProfileWidgetDataConstructor, UpdateBotProfileWidgetQueryConstructor,
+        UpdateForYouSettingsConstructor, UpdateReadFeedConstructor, UpdateSimBindStateConstructor,
+        WidgetQueryType, WidgetQueryTypeDataConstructor,
+    };
+    let updates = vec![
+        Update::UpdateBotProfileWidgetQuery(UpdateBotProfileWidgetQueryConstructor {
+            flags: 0,
+            query_id: 1,
+            query_type: Box::new(WidgetQueryType::WidgetQueryTypeData(
+                WidgetQueryTypeDataConstructor {
+                    flags: 0,
+                    with_wallet: None,
+                },
+            )),
+            user_id: 2,
+            data: vec![1],
+            wallet_card: None,
+        }),
+        Update::UpdateBotProfileWidgetData(UpdateBotProfileWidgetDataConstructor {
+            bot_id: 3,
+            chat_data: String::new(),
+        }),
+        Update::UpdateBotProfileWidget(UpdateBotProfileWidgetConstructor {
+            flags: 0,
+            bot_id: 3,
+            widget: None,
+        }),
+        Update::UpdateReadFeed(UpdateReadFeedConstructor {
+            flags: 0,
+            filter_id: 0,
+            max_position: Box::new(FeedPosition::FeedPosition(FeedPositionConstructor {
+                date: 101,
+                peer: Box::new(Peer::PeerUser(PeerUserConstructor { user_id: 2 })),
+                id: 4,
+            })),
+            unread_count: None,
+            unread_muted_count: None,
+        }),
+        Update::UpdateSimBindState(UpdateSimBindStateConstructor {
+            state: Box::new(AccountSimBindState::AccountSimBindState(
+                AccountSimBindStateConstructor {
+                    flags: 0,
+                    bound: None,
+                    primary: None,
+                    weak: None,
+                    required: None,
+                    restricted: None,
+                    until_date: None,
+                },
+            )),
+        }),
+        Update::UpdateForYouSettings(UpdateForYouSettingsConstructor {
+            settings: Box::new(FeedSettings::FeedSettings(FeedSettingsConstructor {
+                flags: 0,
+                exclude_archive: None,
+                open_added: None,
+                expanded_view: None,
+                filter_ids: Box::new(Vector::Vector(VectorConstructor {
+                    field_0: 0,
+                    field_1: Vec::new(),
+                })),
+                for_you_translate_to_lang: None,
+                for_you_do_not_translate_langs: None,
+            })),
+        }),
+    ];
+    let mut state = cursor();
+    let before = (state.pts, state.qts);
+    let events = apply(&packet(4, updates), &mut state).unwrap();
+    assert_eq!((state.pts, state.qts), before);
+    assert_eq!(events.len(), 6);
+    assert!(
+        events
+            .iter()
+            .all(|event| matches!(event, UpdateEventDto::Ignored { .. }))
     );
 }

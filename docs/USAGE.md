@@ -1068,7 +1068,7 @@ All functions take the client handle first. Kotlin names are shown.
 | Auth key            | The long-term MTProto key of an authorization                          |
 | Session             | The session file plus the server-side authorization                    |
 | DC                  | Telegram datacenter. The account DC and a file's DC can differ         |
-| TL layer            | Version of Telegram's schema. This build is pinned to layer 233        |
+| TL layer            | Version of Telegram's schema. This build is pinned to layer 238        |
 | DTO                 | A record or enum that crosses the binding boundary                     |
 | Dispatch class      | Thread-local value (0..7) that picks the lane family and priority      |
 | Lane                | An internal session used for one kind of request                       |
@@ -1108,8 +1108,8 @@ The Telegram pages this library follows, grouped by topic.
 | Topic                 | Page                                                           |
 |-----------------------|----------------------------------------------------------------|
 | Schema explorer       | [schema.jppgr.am](https://schema.jppgr.am/)                    |
-| Pinned layer 233      | [layers/233.tl](https://schema.jppgr.am/layers/233.tl)         |
-| Layer 232 to 233 diff | [diff/232-233](https://schema.jppgr.am/diff/232-233)           |
+| Pinned layer 238      | [layers/238.tl](https://schema.jppgr.am/layers/238.tl)         |
+| Layer 233 to 238 diff | [diff/233-238](https://schema.jppgr.am/diff/233-238)           |
 | Layer changelog feed  | [api/feed](https://schema.jppgr.am/api/feed)                   |
 
 **Authorization and account**

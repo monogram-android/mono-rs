@@ -24,6 +24,7 @@ fn dialog(peer: Peer, mute_until: Option<i32>) -> Dialog {
         pinned: None,
         unread_mark: None,
         view_forum_as_messages: None,
+        spam: None,
         peer: Box::new(peer),
         top_message: 10,
         read_inbox_max_id: 7,
@@ -82,6 +83,8 @@ fn reply(
     users: Vec<User>,
 ) -> MessagesPeerDialogsConstructor {
     MessagesPeerDialogsConstructor {
+        flags: 0,
+        topics: None,
         dialogs: vector(dialogs),
         // An unrelated preview must not affect exact dialog metadata.
         messages: vector(vec![Message::MessageEmpty(MessageEmptyConstructor {

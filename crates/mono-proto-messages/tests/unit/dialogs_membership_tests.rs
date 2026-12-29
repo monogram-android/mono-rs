@@ -349,6 +349,7 @@ fn chat_dialog(chat_id: i64) -> Dialog {
         pinned: None,
         unread_mark: None,
         view_forum_as_messages: None,
+        spam: None,
         peer: Box::new(Peer::PeerChat(PeerChatConstructor { chat_id })),
         top_message: 1,
         read_inbox_max_id: 1,
@@ -416,6 +417,8 @@ fn dialogs_page_continues_from_raw_slice_but_not_full_response() {
     let mut channel_pts = HashMap::new();
     let first = get_dialogs::map_dialogs_page(
         MessagesDialogs::MessagesDialogsSlice(MessagesDialogsSliceConstructor {
+            flags: 0,
+            topics: None,
             count: 80,
             dialogs: boxed_vec(dialogs),
             messages: boxed_vec(vec![
@@ -446,6 +449,8 @@ fn dialogs_page_continues_from_raw_slice_but_not_full_response() {
 
     let last = get_dialogs::map_dialogs_page(
         MessagesDialogs::MessagesDialogs(MessagesDialogsConstructor {
+            flags: 0,
+            topics: None,
             dialogs: boxed_vec((40..80).map(chat_dialog).collect()),
             messages: boxed_vec(vec![service_message(79, 1, 50)]),
             chats: boxed_vec((40..80).map(|id| group(id, false, false)).collect()),
@@ -500,6 +505,8 @@ fn first_dialogs_page_requires_pinned_dialogs_after_get_dialogs_succeeds() {
     let mut channel_pts = HashMap::new();
     let page = get_dialogs::map_dialogs_page(
         MessagesDialogs::MessagesDialogs(MessagesDialogsConstructor {
+            flags: 0,
+            topics: None,
             dialogs: boxed_vec(vec![chat_dialog(11)]),
             messages: boxed_vec(vec![]),
             chats: boxed_vec(vec![basic_group(false, false)]),
@@ -586,6 +593,7 @@ fn dialog_keeps_the_server_draft_text_peer_and_revision() {
             effect: None,
             suggested_post: None,
             rich_message: None,
+            ai_style: None,
         },
     )));
     let out = map_peer_dialogs(

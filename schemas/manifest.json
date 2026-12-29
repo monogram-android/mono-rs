@@ -30,6 +30,11 @@
       "layer": 233,
       "url": "https://schema.jppgr.am/layers/233.tl",
       "sha256": "980e66fb74d1f36b1225e72f2f209abdb7e54a2eeb7f72ac3646af1e3b6cabf2"
+    },
+    {
+      "layer": 238,
+      "url": "https://schema.jppgr.am/layers/238.tl",
+      "sha256": "6cb555082694cfc9ff35165a24fe8b54a68a1e9d6dbd637750a9693c701eddc4"
     }
   ]
 }

@@ -243,6 +243,12 @@ fn check_push_update(
         | Update::UpdateEncryption(_)
         | Update::UpdateEncryptedChatTyping(_)
         | Update::UpdateEncryptedMessagesRead(_)
+        | Update::UpdateBotProfileWidgetQuery(_)
+        | Update::UpdateBotProfileWidgetData(_)
+        | Update::UpdateBotProfileWidget(_)
+        | Update::UpdateReadFeed(_)
+        | Update::UpdateSimBindState(_)
+        | Update::UpdateForYouSettings(_)
         | Update::UpdateReadChannelOutbox(_) => Ok(apply_unsequenced),
         _ => Err(PushCheckError::RecoveryRequired),
     }

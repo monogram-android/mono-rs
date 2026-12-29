@@ -156,6 +156,12 @@ fn action_parts(
         MessageAction::MessageActionNoPaidMessagesTokenUsed(_) => {
             ("paid_token_used", String::new())
         }
+        MessageAction::MessageActionStarGiftOnchainOffer(_) => {
+            ("star_gift_onchain_offer", String::new())
+        }
+        MessageAction::MessageActionBotInvite(value) => {
+            ("bot_invite", name_of(value.inviter_id, titles))
+        }
     }
 }
 

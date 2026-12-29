@@ -114,6 +114,7 @@ fn clearing_a_thread_draft_keeps_its_thread_and_deletion_timestamp() {
                 DraftMessageEmptyConstructor {
                     flags: u32::from(date.is_some()),
                     date,
+                    ai_style: None,
                 },
             )),
             123,
@@ -144,6 +145,7 @@ fn decoded_formatting_round_trips_and_lossy_entities_are_protected() {
         effect: None,
         suggested_post: None,
         rich_message: None,
+        ai_style: None,
     };
     let result = draft_from_update(&update(DraftMessage::DraftMessage(remote.clone())), 0);
     assert_eq!(result.reply_to_message_id, 42);
@@ -182,6 +184,8 @@ fn decoded_formatting_round_trips_and_lossy_entities_are_protected() {
     assert_eq!(payload.decode().unwrap(), document);
     let mut invalid = payload;
     invalid.layer -= 1;
+    assert_eq!(invalid.decode().unwrap(), document);
+    invalid.layer = mono_proto::LATEST_API_LAYER + 1;
     assert!(invalid.decode().is_err());
     invalid.layer = mono_proto::LATEST_API_LAYER;
     invalid.tl.push(0);
@@ -276,6 +280,7 @@ fn drafts_from_updates_extracts_root_topic_and_short_updates() {
             effect: None,
             suggested_post: None,
             rich_message: None,
+            ai_style: None,
         })),
     });
     let topic_clear = Update::UpdateDraftMessage(UpdateDraftMessageConstructor {
@@ -287,6 +292,7 @@ fn drafts_from_updates_extracts_root_topic_and_short_updates() {
             DraftMessageEmptyConstructor {
                 flags: 0,
                 date: None,
+                ai_style: None,
             },
         )),
     });

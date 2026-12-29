@@ -104,6 +104,7 @@ fn test_layers() -> Result<(), String> {
         "layer-231",
         "layer-232",
         "layer-233",
+        "layer-238",
     ] {
         run(
             "cargo",

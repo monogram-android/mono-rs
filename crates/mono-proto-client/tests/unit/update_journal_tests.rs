@@ -2768,6 +2768,8 @@ fn idle_reconnect_recovers_missed_updates_without_duplicates_and_resumes_push_de
         );
         // Include duplicate id=10 and missed id=11 in recovery difference.
         let diff2_res = encode_boxed_bytes(&UpdatesDifferenceConstructor {
+            flags: 0,
+            topics: None,
             new_messages: Box::new(Vector::Vector(VectorConstructor {
                 field_0: 2,
                 field_1: vec![

@@ -1,17 +1,15 @@
 //! On-device voice transcription models (`messages.getTranscriptionModels`)
 //! and the `speech_to_text` app-config gate.
 //!
-//! The method and `transcriptionModel` arrived in API layer 238; this crate
-//! pins layer 233, so both are hand-written TL here instead of bumping the
-//! generated schema. The `Document` inside a model is the generated layer
-//! 233 type. Model documents may be gzip-compressed; they are downloaded
-//! as-is and unpacked by the caller.
+//! Model documents may be gzip-compressed; they are downloaded as-is and
+//! unpacked by the caller.
 
 use std::path::Path;
 
-use mono_proto::codec::{self, Boxed, Decoder, Encoder, TlDecode, TlEncode};
 use mono_proto::latest::api::{
-    Document, HelpAppConfig, HelpGetAppConfigRequest, JsonObjectValue, JsonValue, Vector,
+    Document, HelpAppConfig, HelpGetAppConfigRequest, JsonObjectValue, JsonValue,
+    MessagesGetTranscriptionModelsRequest, TranscriptionModel, TranscriptionModelConstructor,
+    Vector,
 };
 use mono_proto_media::index::media_ref_from_document;
 use mono_proto_media::location::{MediaRef, is_file_reference_error};
@@ -22,51 +20,6 @@ use mono_proto_types::peers::{vector_boxed_items, vector_items};
 use crate::access::{ensure_ready, with_client_mut};
 use crate::registry::get_client;
 use crate::session::call_with_migrate;
-
-/// `messages.getTranscriptionModels#81f6321 version:int = Vector<TranscriptionModel>`
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct MessagesGetTranscriptionModelsRequest {
-    version: i32,
-}
-
-impl TlEncode for MessagesGetTranscriptionModelsRequest {
-    fn encode(&self, encoder: &mut Encoder) -> Result<(), codec::Error> {
-        self.version.encode(encoder)
-    }
-}
-
-impl Boxed for MessagesGetTranscriptionModelsRequest {
-    const CONSTRUCTOR_ID: u32 = 0x081f_6321;
-}
-
-/// `transcriptionModel#c16f15 document:Document languages:Vector<string> version:int`
-#[derive(Clone, Debug, PartialEq)]
-struct TranscriptionModelTl {
-    document: Box<Document>,
-    languages: Box<Vector<String>>,
-    version: i32,
-}
-
-impl TranscriptionModelTl {
-    const CONSTRUCTOR_ID: u32 = 0x00c1_6f15;
-}
-
-impl TlDecode for TranscriptionModelTl {
-    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, codec::Error> {
-        let offset = decoder.offset();
-        match decoder.read_u32()? {
-            Self::CONSTRUCTOR_ID => Ok(Self {
-                document: TlDecode::decode(decoder)?,
-                languages: TlDecode::decode(decoder)?,
-                version: TlDecode::decode(decoder)?,
-            }),
-            constructor => Err(codec::Error::UnknownConstructor {
-                constructor,
-                offset,
-            }),
-        }
-    }
-}
 
 /// One downloadable transcription model. Obtain it from
 /// [`get_transcription_models`] and pass it back to
@@ -85,7 +38,10 @@ pub struct TranscriptionModelDto {
     pub(crate) library_version: i32,
 }
 
-fn model_dto(model: &TranscriptionModelTl, library_version: i32) -> Option<TranscriptionModelDto> {
+fn model_dto(
+    model: &TranscriptionModelConstructor,
+    library_version: i32,
+) -> Option<TranscriptionModelDto> {
     let Document::Document(document) = model.document.as_ref() else {
         return None;
     };
@@ -112,7 +68,7 @@ pub fn get_transcription_models(
     with_client_mut(handle, |state| {
         ensure_ready(state)?;
         call_with_migrate(state, |state| {
-            let response: Vector<TranscriptionModelTl> = invoke_api(
+            let response: Vector<TranscriptionModel> = invoke_api(
                 &mut state.snapshot,
                 state.api_id,
                 MessagesGetTranscriptionModelsRequest {
@@ -121,7 +77,11 @@ pub fn get_transcription_models(
             )?;
             Ok(vector_items(&response)
                 .iter()
-                .filter_map(|model| model_dto(model, library_version))
+                .filter_map(|model| match model {
+                    TranscriptionModel::TranscriptionModel(model) => {
+                        model_dto(model, library_version)
+                    }
+                })
                 .collect())
         })
     })

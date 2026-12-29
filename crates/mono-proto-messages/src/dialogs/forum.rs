@@ -35,6 +35,8 @@ pub fn get_forum_topics(
         flags: 0,
         peer,
         q: None,
+        icon_emoji_id: None,
+        closed: None,
         offset_date,
         offset_id,
         offset_topic,

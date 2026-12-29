@@ -52,3 +52,44 @@ fn malformed_legacy_message_id_stays_ignored() {
         );
     }
 }
+
+#[test]
+fn rich_draft_from_previous_layer_decodes_when_encoding_is_unchanged() {
+    use mono_proto::codec::{Encoder, TlEncode};
+    use mono_proto::latest::api::{
+        RichMessage, RichMessageConstructor, Vector, VectorConstructor,
+    };
+
+    let document = RichMessage::RichMessage(RichMessageConstructor {
+        flags: 0,
+        rtl: None,
+        part: None,
+        blocks: Box::new(Vector::Vector(VectorConstructor {
+            field_0: 0,
+            field_1: Vec::new(),
+        })),
+        photos: Box::new(Vector::Vector(VectorConstructor {
+            field_0: 0,
+            field_1: Vec::new(),
+        })),
+        documents: Box::new(Vector::Vector(VectorConstructor {
+            field_0: 0,
+            field_1: Vec::new(),
+        })),
+    });
+    let mut encoder = Encoder::new();
+    document.encode(&mut encoder).unwrap();
+    let draft = super::CloudRichDraft {
+        layer: 233,
+        tl: encoder.into_bytes(),
+    };
+    assert_eq!(draft.decode().unwrap(), document);
+    assert!(
+        super::CloudRichDraft {
+            layer: mono_proto::LATEST_API_LAYER + 1,
+            tl: draft.tl,
+        }
+        .decode()
+        .is_err()
+    );
+}

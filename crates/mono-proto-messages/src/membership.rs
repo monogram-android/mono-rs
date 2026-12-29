@@ -36,6 +36,8 @@ pub fn join_chat(
             state.snapshot,
             state.api_id,
             ChannelsJoinChannelRequest {
+                flags: 0,
+                for_news: None,
                 channel: Box::new(InputChannel::InputChannel(InputChannelConstructor {
                     channel_id: cached.id,
                     access_hash: cached.access_hash,

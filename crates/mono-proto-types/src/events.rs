@@ -41,10 +41,12 @@ pub struct CloudRichDraft {
 
 impl CloudRichDraft {
     pub fn decode(&self) -> Result<mono_proto::latest::api::RichMessage, crate::MtprotoError> {
-        use mono_proto::codec::{Decoder, Limits, TlDecode};
+        use mono_proto::codec::{Decoder, Encoder, Limits, TlDecode, TlEncode};
         use mono_proto::latest::api::RichMessage;
 
-        if self.layer != mono_proto::LATEST_API_LAYER {
+        // A payload from an older layer is accepted only when the current
+        // schema reproduces its complete encoding byte-for-byte.
+        if self.layer == 0 || self.layer > mono_proto::LATEST_API_LAYER {
             return Err(crate::MtprotoError::Message(
                 "unsupported rich draft layer".into(),
             ));
@@ -55,6 +57,13 @@ impl CloudRichDraft {
         let mut decoder = Decoder::new(&self.tl, Limits::default()).map_err(codec_error)?;
         let document = RichMessage::decode(&mut decoder).map_err(codec_error)?;
         decoder.finish().map_err(codec_error)?;
+        let mut encoder = Encoder::new();
+        document.encode(&mut encoder).map_err(codec_error)?;
+        if encoder.into_bytes() != self.tl {
+            return Err(crate::MtprotoError::Message(
+                "rich draft encoding changed".into(),
+            ));
+        }
         Ok(document)
     }
 }

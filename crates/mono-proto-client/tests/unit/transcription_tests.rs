@@ -1,5 +1,7 @@
 use super::*;
-use mono_proto::codec::{BoxedDecode, Decoder, Limits, VECTOR_CONSTRUCTOR};
+use mono_proto::codec::{
+    Boxed, BoxedDecode, Decoder, Encoder, Limits, TlEncode, VECTOR_CONSTRUCTOR,
+};
 use mono_proto::latest::api::{
     DocumentConstructor, DocumentEmptyConstructor, HelpAppConfigConstructor,
     HelpAppConfigNotModifiedConstructor, JsonNumberConstructor, JsonObjectConstructor,
@@ -39,7 +41,7 @@ fn models_response(models: &[(Document, &[&str], i32)]) -> Vec<u8> {
     encoder.write_u32(VECTOR_CONSTRUCTOR);
     encoder.write_u32(models.len() as u32);
     for (document, langs, version) in models {
-        encoder.write_u32(TranscriptionModelTl::CONSTRUCTOR_ID);
+        encoder.write_u32(TranscriptionModelConstructor::ID);
         document.encode(&mut encoder).unwrap();
         languages(langs).encode(&mut encoder).unwrap();
         version.encode(&mut encoder).unwrap();
@@ -71,10 +73,15 @@ fn transcription_models_response_decodes_document_languages_and_version() {
         ),
     ]);
     let mut decoder = Decoder::new(&bytes, Limits::default()).unwrap();
-    let response = Vector::<TranscriptionModelTl>::decode_boxed(&mut decoder).unwrap();
+    let response = Vector::<TranscriptionModel>::decode_boxed(&mut decoder).unwrap();
     decoder.finish().unwrap();
 
-    let models = vector_items(&response);
+    let models = vector_items(&response)
+        .iter()
+        .map(|model| match model {
+            TranscriptionModel::TranscriptionModel(model) => model,
+        })
+        .collect::<Vec<_>>();
     assert_eq!(models.len(), 2);
     assert_eq!(models[0].version, 5);
     assert_eq!(vector_items(&models[0].languages), ["en", "ru"]);
@@ -108,7 +115,7 @@ fn transcription_models_response_rejects_unknown_model_constructor() {
     // Corrupt the model constructor id right after the vector header.
     bytes[8] ^= 0xff;
     let mut decoder = Decoder::new(&bytes, Limits::default()).unwrap();
-    assert!(Vector::<TranscriptionModelTl>::decode_boxed(&mut decoder).is_err());
+    assert!(Vector::<TranscriptionModel>::decode_boxed(&mut decoder).is_err());
 }
 
 #[test]

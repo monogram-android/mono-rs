@@ -156,3 +156,34 @@ fn only_state_mutations_are_durable() {
         kind: "unread_mentions_delta:5:1".into()
     }));
 }
+
+#[test]
+fn outgoing_message_id_is_durable_and_legacy_journal_replays_typed() {
+    assert!(is_durable(&UpdateEventDto::OutgoingMessageId {
+        random_id: 99,
+        message_id: 44,
+    }));
+    // Journal as written before the typed variant existed.
+    let legacy = r#"{"account_generation":7,"next_batch_id":3,"batches":[
+        {"batch_id":2,"events":[{"Ignored":{"kind":"UpdateMessageId:99:44"}},"ChatsChanged"],
+         "cursor_after":{"pts":42,"qts":0,"date":1,"seq":1},"channel_pts_after":[],"approx_bytes":64}
+    ]}"#;
+    let journal: UpdateJournal = serde_json::from_str(legacy).unwrap();
+    let replay = journal.pending();
+    assert_eq!(replay.len(), 1);
+    assert!(matches!(
+        replay[0].events.as_slice(),
+        [
+            UpdateEventDto::OutgoingMessageId {
+                random_id: 99,
+                message_id: 44
+            },
+            UpdateEventDto::ChatsChanged
+        ]
+    ));
+    // Re-encoding keeps the legacy shape, so an older binary can still
+    // decode (and acknowledge) this journal after a downgrade.
+    let encoded = serde_json::to_string(&journal).unwrap();
+    assert!(encoded.contains(r#"{"Ignored":{"kind":"UpdateMessageId:99:44"}}"#));
+    assert!(!encoded.contains("OutgoingMessageId"));
+}

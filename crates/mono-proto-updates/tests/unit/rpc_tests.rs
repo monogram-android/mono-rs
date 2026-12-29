@@ -433,12 +433,13 @@ fn update_message_id_emits_random_mapping() {
         &mut Vec::new(),
         &mut events,
     );
-    match events.as_slice() {
-        [UpdateEventDto::Ignored { kind }] => {
-            assert_eq!(kind, "UpdateMessageId:99:44");
-        }
-        other => panic!("{other:?}"),
-    }
+    assert!(matches!(
+        events.as_slice(),
+        [UpdateEventDto::OutgoingMessageId {
+            random_id: 99,
+            message_id: 44
+        }]
+    ));
 }
 
 fn cursor() -> UpdatesStateDto {

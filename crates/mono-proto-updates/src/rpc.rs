@@ -871,8 +871,9 @@ fn collect_other_updates_with_users<'a>(
                 });
             }
             Update::UpdateMessageId(u) => {
-                events.push(UpdateEventDto::Ignored {
-                    kind: format!("UpdateMessageId:{}:{}", u.random_id, u.id),
+                events.push(UpdateEventDto::OutgoingMessageId {
+                    random_id: u.random_id,
+                    message_id: u.id,
                 });
             }
             // Payloads carry key material; never format them into events or logs.

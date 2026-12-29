@@ -117,7 +117,7 @@ An application may keep its own binding declarations and platform adapter, but i
 1. The host supplies a fresh random id and calls a send function.
 2. The request goes out on the main lane (for media, the upload lanes go first).
 3. The call returns the message, or fails with an error that says whether delivery is uncertain.
-4. Independently, `UpdateMessageId:<randomId>:<messageId>` arrives as a normal update, so even a lost response gets resolved.
+4. Independently, `updateMessageID` arrives as a normal update and is delivered as the typed, durable `UpdateEventDto::OutgoingMessageId { random_id, message_id }`, so even a lost response gets resolved — including after a restart, via journal replay.
 
 ## Source map
 
@@ -301,7 +301,7 @@ Non-durable events (typing, presence, sync edges) are returned in `liveEvents` a
 
 **Channels.** Channel `pts` is tracked per channel. Lagging channels enter a recovery queue processed at a measured rate, so catching up after a long offline period doesn't hammer the server or starve other traffic. `updateLazySyncConfig` keeps off-screen gaps durable without recovering them immediately, and exception chat ids stay eager.
 
-**Vocabulary.** `UpdateEventDto` is a closed vocabulary: messages, edits, deletions, typing, presence and emoji status, read receipts, reactions, discussion reads, dialog patches, folder and chat changes, saved GIFs and `SyncState`. Unknown constructors become `Ignored { kind }`. A pending-send confirmation is `UpdateMessageId:<randomId>:<messageId>`.
+**Vocabulary.** `UpdateEventDto` is a closed vocabulary: messages, edits, deletions, typing, presence and emoji status, read receipts, reactions, discussion reads, dialog patches, folder and chat changes, saved GIFs, `SyncState` and `OutgoingMessageId { random_id, message_id }`. Unknown constructors become `Ignored { kind }`. `OutgoingMessageId` is durable and journaled like a message event. Its journal encoding deliberately keeps the legacy `Ignored { kind: "UpdateMessageId:<randomId>:<messageId>" }` shape: a journal written by a newer build still decodes in an older binary after a downgrade, and a legacy batch replays as the typed event in a newer build. No journal version bump is needed for this variant.
 
 ### Why a journal
 
@@ -475,7 +475,7 @@ Performance telemetry is opt-in. `perf_set_enabled(true)` records fixed-name spa
 | Server says `bad_server_salt`                | Cache the salt windows and resend                                         |
 | Timing or sequence `bad_msg_notification`    | Session-id recovery; codes 19 and 64 abort                                |
 | Request goes silent                          | `msgs_state_req` probe; a mutation is not resent                          |
-| Reply may have been lost for a send          | Matched later by `UpdateMessageId` and the random id                      |
+| Reply may have been lost for a send          | Matched later by `OutgoingMessageId` and the random id                      |
 | Authorization revoked or key duplicated      | Session marked dead; calls fail fast; caller signs in again               |
 | Wrong session key or damaged file            | Restore fails; the stored session is left unchanged                       |
 | Session write fails repeatedly               | Persistence marked exhausted; calls are not blocked                       |
@@ -575,7 +575,7 @@ After a change, run the narrowest relevant test plus the layer above it. Protoco
 ## Invariants
 
 - The permanent auth key belongs to one handle in one process. Temporary lane keys are bound from it and never shared.
-- Outgoing random ids are fresh per logical message, and the caller keeps pending sends until `UpdateMessageId` arrives.
+- Outgoing random ids are fresh per logical message, and the caller keeps pending sends until `OutgoingMessageId` arrives.
 - Cursors advance only through applied difference. Channel `pts` is separate state.
 - A transport whose auth key, session id or DC changed is dropped, never pooled.
 - Merge-back stays field-diffed. Assigning state wholesale brings back lost-update races between lanes.

@@ -59,7 +59,8 @@ impl Default for UpdateJournal {
 }
 
 /// Typing, presence and sync edges are recomputed from live traffic; everything
-/// that mutates stored application state must be replayable.
+/// that mutates stored application state must be replayable. That includes
+/// `OutgoingMessageId`: a pending send must resolve even across a restart.
 pub fn is_durable(event: &UpdateEventDto) -> bool {
     !matches!(
         event,

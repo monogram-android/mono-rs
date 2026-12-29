@@ -349,9 +349,9 @@ Making handlers idempotent is usually easy:
 
 ### Events
 
-`UpdateEventDto` covers new, edited and deleted messages, typing, presence and emoji status, read receipts, reactions, discussion reads, dialog patches, folder and chat changes, saved GIFs and `SyncState`.
+`UpdateEventDto` covers new, edited and deleted messages, typing, presence and emoji status, read receipts, reactions, discussion reads, dialog patches, folder and chat changes, saved GIFs, `SyncState` and `OutgoingMessageId(randomId, messageId)`.
 
-Constructors the library doesn't map arrive as `Ignored(kind)`. Match on the kind string if you need one. One of them, `UpdateMessageId:<randomId>:<messageId>`, confirms a pending send.
+Constructors the library doesn't map arrive as `Ignored(kind)`. Match on the kind string if you need one. A pending-send confirmation is typed instead: `OutgoingMessageId(randomId, messageId)` (Telegram's `updateMessageID`). It's durable, so it arrives in a journal batch and replays after a crash until you acknowledge it; resolving the same `randomId` twice must be a no-op.
 
 `SyncState` marks the edges of recovery work. Use it to show an "Updating..." indicator while the client catches up after being offline.
 
@@ -377,9 +377,8 @@ fun send(chatId: Long, text: String) {
 }
 
 fun onEvent(e: UpdateEventDto) {
-    if (e is UpdateEventDto.Ignored && e.kind.startsWith("UpdateMessageId:")) {
-        val (_, randomId, messageId) = e.kind.split(":")
-        markSent(randomId.toLong(), messageId.toInt())  // 3. confirmed
+    if (e is UpdateEventDto.OutgoingMessageId) {
+        markSent(e.randomId, e.messageId)  // 3. confirmed
     }
 }
 ```
@@ -417,7 +416,7 @@ val message = sendTextMessage(
 - `topMsgId` is the forum topic or thread root.
 - `webpageUrl` attaches a preview for an explicit URL.
 
-Keep the pending message in your own storage until `UpdateEventDto.Ignored("UpdateMessageId:<randomId>:<id>")` arrives. The library doesn't store drafts. Passing `0` as the random id makes the library generate one, but then you can't match the send to its confirmation.
+Keep the pending message in your own storage until `UpdateEventDto.OutgoingMessageId(randomId, messageId)` arrives. The library doesn't store drafts. Passing `0` as the random id makes the library generate one, but then you can't match the send to its confirmation.
 
 ### Photos
 

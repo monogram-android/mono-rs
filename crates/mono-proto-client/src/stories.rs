@@ -13,15 +13,15 @@ use mono_proto::latest::api::{
     Photo, Reaction, ReactionCustomEmojiConstructor, ReactionEmojiConstructor,
     ReactionEmptyConstructor, StoriesActivateStealthModeRequest, StoriesAllStories,
     StoriesCanSendStoryCount, StoriesCanSendStoryRequest, StoriesDeleteStoriesRequest,
-    StoriesEditStoryRequest, StoriesExportStoryLinkRequest, StoriesGetAllReadPeerStoriesRequest,
-    StoriesGetAllStoriesRequest, StoriesGetPeerStoriesRequest, StoriesGetPinnedStoriesRequest,
-    StoriesGetStoriesArchiveRequest, StoriesGetStoriesByIdRequest, StoriesGetStoriesViewsRequest,
-    StoriesGetStoryViewsListRequest, StoriesIncrementStoryViewsRequest, StoriesPeerStories,
-    StoriesReadStoriesRequest, StoriesSendReactionRequest, StoriesSendStoryRequest,
-    StoriesStealthMode, StoriesStories, StoriesStoryViews, StoriesStoryViewsList,
-    StoriesToggleAllStoriesHiddenRequest, StoriesTogglePeerStoriesHiddenRequest,
-    StoriesTogglePinnedRequest, StoryItem, StoryView, True, TrueConstructor, Updates, User,
-    UserProfilePhoto, Vector, VectorConstructor,
+    StoriesEditStoryRequest, StoriesExportStoryLinkRequest, StoriesGetAlbumStoriesRequest,
+    StoriesGetAllReadPeerStoriesRequest, StoriesGetAllStoriesRequest, StoriesGetPeerStoriesRequest,
+    StoriesGetPinnedStoriesRequest, StoriesGetStoriesArchiveRequest, StoriesGetStoriesByIdRequest,
+    StoriesGetStoriesViewsRequest, StoriesGetStoryViewsListRequest,
+    StoriesIncrementStoryViewsRequest, StoriesPeerStories, StoriesReadStoriesRequest,
+    StoriesSendReactionRequest, StoriesSendStoryRequest, StoriesStealthMode, StoriesStories,
+    StoriesStoryViews, StoriesStoryViewsList, StoriesToggleAllStoriesHiddenRequest,
+    StoriesTogglePeerStoriesHiddenRequest, StoriesTogglePinnedRequest, StoryItem, StoryView, True,
+    TrueConstructor, Updates, User, UserProfilePhoto, Vector, VectorConstructor,
 };
 use mono_proto_types::MtprotoError;
 use mono_proto_types::message_entities::input_entities_from_json;
@@ -51,6 +51,12 @@ pub enum StoryMediaDto {
         width: Option<i32>,
         height: Option<i32>,
         duration_secs: Option<i32>,
+    },
+    /// Live story: a group-call video stream (`messageMediaVideoStream`),
+    /// not a downloadable file. Watching needs group-call join + stream
+    /// channels, which this library does not implement.
+    LiveStream {
+        rtmp: bool,
     },
     Unsupported,
 }
@@ -772,6 +778,52 @@ pub fn get_stories_archive(
     stories_page(handle, chat_id, offset_id, limit, false)
 }
 
+pub fn build_get_album_stories_request(
+    peer: InputPeer,
+    album_id: i32,
+    offset: i32,
+    limit: i32,
+) -> StoriesGetAlbumStoriesRequest {
+    StoriesGetAlbumStoriesRequest {
+        peer: Box::new(peer),
+        album_id,
+        offset: offset.max(0),
+        limit: limit.clamp(1, 100),
+    }
+}
+
+/// `stories.getAlbumStories`: one page of a profile story album, paged by
+/// offset (not by story id).
+pub fn get_album_stories(
+    handle: u64,
+    chat_id: i64,
+    album_id: i32,
+    offset: i32,
+    limit: i32,
+) -> Result<PeerStoriesDto, MtprotoError> {
+    if chat_id == 0 || album_id <= 0 {
+        return Err(MtprotoError::Message(
+            "a peer and positive album id are required".into(),
+        ));
+    }
+    let limit = limit.clamp(1, 100);
+    with_client_mut(handle, |client| {
+        call_with_migrate(client, |client| {
+            with_peer_refresh(client, chat_id, |client| {
+                let peer = input_peer_from_cached(require_usable_peer(&client.peers, chat_id)?);
+                let response: StoriesStories = mono_proto_runtime::api_invoke::invoke_api(
+                    &mut client.snapshot,
+                    client.api_id,
+                    build_get_album_stories_request(peer, album_id, offset, limit),
+                )?;
+                let StoriesStories::StoriesStories(body) = &response;
+                cache_peers(client, &body.users, &body.chats);
+                Ok(peer_stories_from_stories(chat_id, &response))
+            })
+        })
+    })
+}
+
 fn stories_page(
     handle: u64,
     chat_id: i64,
@@ -1297,7 +1349,10 @@ fn parse_story(item: &StoryItem) -> StoryDto {
                 out: body.out.is_some(),
                 edited: body.edited.is_some(),
                 noforwards: body.noforwards.is_some(),
-                live: false,
+                live: matches!(
+                    body.media.as_ref(),
+                    MessageMedia::MessageMediaVideoStream(_)
+                ),
                 deleted: false,
                 skipped: false,
                 from_chat_id: body.from_id.as_deref().map(peer_chat_id),
@@ -1314,6 +1369,9 @@ fn parse_media(media: &MessageMedia) -> StoryMediaDto {
     let metrics = mono_proto_media::index::extract_from_media(media).map(|(_, metrics)| metrics);
     match media {
         MessageMedia::MessageMediaEmpty(_) => StoryMediaDto::Empty,
+        MessageMedia::MessageMediaVideoStream(body) => StoryMediaDto::LiveStream {
+            rtmp: body.rtmp_stream.is_some(),
+        },
         MessageMedia::MessageMediaPhoto(body) => StoryMediaDto::Photo {
             photo_id: body.photo.as_deref().and_then(|photo| match photo {
                 Photo::Photo(photo) => Some(photo.id),

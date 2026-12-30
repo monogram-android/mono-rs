@@ -46,3 +46,49 @@ fn maps_story_albums_and_not_modified() {
         .is_empty()
     );
 }
+
+#[test]
+fn saved_music_dto_carries_file_reference() {
+    use mono_proto::latest::api::{
+        DocumentAttributeAudioConstructor, DocumentConstructor, UsersSavedMusicConstructor,
+    };
+    let doc = Document::Document(DocumentConstructor {
+        flags: 0,
+        id: 55,
+        access_hash: 66,
+        file_reference: vec![1, 2, 3],
+        date: 1_700_000_000,
+        mime_type: "audio/mpeg".into(),
+        size: 1234,
+        thumbs: None,
+        video_thumbs: None,
+        dc_id: 2,
+        attributes: Box::new(Vector::Vector(VectorConstructor {
+            field_0: 1,
+            field_1: vec![Box::new(DocumentAttribute::DocumentAttributeAudio(
+                DocumentAttributeAudioConstructor {
+                    flags: 0,
+                    voice: None,
+                    duration: 180,
+                    title: Some("Song".into()),
+                    performer: Some("Singer".into()),
+                    waveform: None,
+                },
+            ))],
+        })),
+    });
+    let tracks = map_saved_music_response(UsersSavedMusic::UsersSavedMusic(
+        UsersSavedMusicConstructor {
+            count: 1,
+            documents: Box::new(Vector::Vector(VectorConstructor {
+                field_0: 1,
+                field_1: vec![Box::new(doc)],
+            })),
+        },
+    ));
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(tracks[0].file_reference, vec![1, 2, 3]);
+    assert_eq!(tracks[0].dc_id, 2);
+    assert_eq!(tracks[0].title, "Song");
+    assert_eq!(tracks[0].duration, 180);
+}

@@ -421,3 +421,44 @@ fn send_and_edit_story_requests_round_trip_flags_and_entities() {
         .is_err()
     );
 }
+
+#[test]
+fn album_stories_request_clamps_paging() {
+    use mono_proto::latest::api::{InputPeerUserConstructor, MessageMediaVideoStreamConstructor};
+    let req = build_get_album_stories_request(
+        InputPeer::InputPeerUser(InputPeerUserConstructor {
+            user_id: 5,
+            access_hash: 6,
+        }),
+        3,
+        -2,
+        500,
+    );
+    assert_eq!(req.album_id, 3);
+    assert_eq!(req.offset, 0);
+    assert_eq!(req.limit, 100);
+
+    // A live story carries a group-call video stream, not a file.
+    let mut live = story(11);
+    if let StoryItem::StoryItem(body) = &mut live {
+        body.media = Box::new(MessageMedia::MessageMediaVideoStream(
+            MessageMediaVideoStreamConstructor {
+                flags: 0,
+                rtmp_stream: None,
+                call: Box::new(mono_proto::latest::api::InputGroupCall::InputGroupCall(
+                    mono_proto::latest::api::InputGroupCallConstructor {
+                        id: 9,
+                        access_hash: 10,
+                    },
+                )),
+            },
+        ));
+    }
+    let dto = parse_story(&live);
+    assert!(dto.live);
+    assert!(matches!(
+        dto.media,
+        StoryMediaDto::LiveStream { rtmp: false }
+    ));
+    assert!(!parse_story(&story(12)).live);
+}

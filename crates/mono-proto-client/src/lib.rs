@@ -56,6 +56,7 @@ pub use updates::start_updates;
 
 pub mod access;
 pub mod account;
+pub mod admin_log;
 pub mod auth;
 pub mod bind_temp;
 pub mod chat_invites;

@@ -57,6 +57,7 @@ pub struct TwoStepStateDto {
     pub hint: Option<String>,
     pub has_recovery: bool,
     pub email_unconfirmed_pattern: Option<String>,
+    pub login_email_pattern: Option<String>,
     pub pending_reset_date: Option<i32>,
 }
 
@@ -159,6 +160,7 @@ pub fn get_two_step_state(handle: u64) -> Result<TwoStepStateDto, MtprotoError> 
                 hint: pwd.hint,
                 has_recovery: pwd.has_recovery.is_some(),
                 email_unconfirmed_pattern: pwd.email_unconfirmed_pattern,
+                login_email_pattern: pwd.login_email_pattern,
                 pending_reset_date: pwd.pending_reset_date,
             })
         })
@@ -185,6 +187,34 @@ pub fn get_two_step_email(
             Ok(settings.email)
         })
     })
+}
+
+/// New-password KDF with client entropy appended to the server salt, plus
+/// the password hash under that salt. The server salt alone must not decide
+/// the stored verifier.
+fn salted_new_password(
+    new_algo: &PasswordKdfAlgo,
+    password: &str,
+    entropy: &[u8; 32],
+) -> Result<(PasswordKdfAlgo, Vec<u8>), MtprotoError> {
+    let PasswordKdfAlgo::PasswordKdfAlgoSha256sha256pbkdf2hmacsha512iter100000Sha256ModPow(
+        algo_ctor,
+    ) = new_algo
+    else {
+        return Err(MtprotoError::Message(
+            "unsupported new password KDF (client outdated?)".into(),
+        ));
+    };
+    let mut algo_ctor = algo_ctor.clone();
+    algo_ctor.salt1.extend_from_slice(entropy);
+    let hash = mono_proto_runtime::srp::new_password_hash(password, &algo_ctor)
+        .map_err(MtprotoError::Message)?;
+    Ok((
+        PasswordKdfAlgo::PasswordKdfAlgoSha256sha256pbkdf2hmacsha512iter100000Sha256ModPow(
+            algo_ctor,
+        ),
+        hash,
+    ))
 }
 
 /// Set, change or remove the cloud password and/or recovery email.
@@ -215,19 +245,13 @@ pub fn update_two_step(
                     new_hint = Some(String::new());
                 }
                 Some(password) => {
-                    let algo = pwd.new_algo.as_ref();
-                    let PasswordKdfAlgo::PasswordKdfAlgoSha256sha256pbkdf2hmacsha512iter100000Sha256ModPow(
-                        algo_ctor,
-                    ) = algo
-                    else {
-                        return Err(MtprotoError::Message(
-                            "unsupported new password KDF (client outdated?)".into(),
-                        ));
-                    };
-                    let hash = mono_proto_runtime::srp::new_password_hash(password, algo_ctor)
-                        .map_err(MtprotoError::Message)?;
+                    let mut entropy = [0_u8; 32];
+                    mono_proto_crypto::fill_random(&mut entropy)
+                        .map_err(|error| MtprotoError::Message(error.to_string()))?;
+                    let (algo, hash) =
+                        salted_new_password(pwd.new_algo.as_ref(), password, &entropy)?;
                     flags |= AccountPasswordInputSettingsConstructor::NEW_ALGO_FLAG;
-                    new_algo = Some(pwd.new_algo.clone());
+                    new_algo = Some(Box::new(algo));
                     new_password_hash = Some(hash);
                     new_hint = Some(hint.clone());
                 }

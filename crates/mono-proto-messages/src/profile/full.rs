@@ -5,13 +5,13 @@
 use crate::HashMap;
 
 use mono_proto::latest::api::{
-    ChannelsGetFullChannelRequest, Chat as TlChat, ChatFull, ChatPhoto, ChatReactions, InputChannel,
-    InputChannelConstructor, InputUser, InputUserConstructor, InputUserSelfConstructor,
-    MessagesChatFull, MessagesGetFullChatRequest, Photo, User, UserFull, UserProfilePhoto,
-    Reaction, Username, UsersGetFullUserRequest, UsersUserFull, Vector,
+    ChannelsGetFullChannelRequest, Chat as TlChat, ChatFull, ChatPhoto, ChatReactions,
+    InputChannel, InputChannelConstructor, InputUser, InputUserConstructor,
+    InputUserSelfConstructor, MessagesChatFull, MessagesGetFullChatRequest, Photo, Reaction, User,
+    UserFull, UserProfilePhoto, Username, UsersGetFullUserRequest, UsersUserFull, Vector,
 };
-use mono_proto_types::dto_types::{PeerReactionPolicy, ReactionChoiceDto};
 use mono_proto_session::Snapshot;
+use mono_proto_types::dto_types::{PeerReactionPolicy, ReactionChoiceDto};
 use serde_json::json;
 
 use crate::api_invoke;
@@ -155,7 +155,9 @@ pub(crate) fn index_user_avatar(
         let still_sizes: Vec<_> = vector_boxed_items(&full_photo.sizes)
             .filter_map(photo_size_type)
             // Skip tiny thumbnails and sizes the bounded peer-poster cache rejects.
-            .filter(|(_, _, _, width, height)| width.min(height) >= &96 && width.max(height) <= &512)
+            .filter(|(_, _, _, width, height)| {
+                width.min(height) >= &96 && width.max(height) <= &512
+            })
             .map(|(kind, area, bytes, _, _)| (kind, area, bytes))
             .collect();
         if let Some((kind, bytes)) = pick_getfile_preview(&still_sizes) {
@@ -607,7 +609,7 @@ fn channel_kind(broadcast: bool, megagroup: bool) -> &'static str {
     }
 }
 
-fn chat_access(chat: &TlChat) -> Option<serde_json::Value> {
+pub(crate) fn chat_access(chat: &TlChat) -> Option<serde_json::Value> {
     let (_, meta) = crate::dialogs::chat_meta_from_tl(chat)?;
     if !meta.write_access_known {
         return None;
@@ -620,6 +622,14 @@ fn chat_access(chat: &TlChat) -> Option<serde_json::Value> {
     };
     if let Some(owner) = owner {
         access["creator"] = json!(owner);
+    }
+    let admin = match chat {
+        TlChat::Chat(chat) => Some(chat.creator.is_some() || chat.admin_rights.is_some()),
+        TlChat::Channel(chat) => Some(chat.creator.is_some() || chat.admin_rights.is_some()),
+        _ => None,
+    };
+    if let Some(admin) = admin {
+        access["admin"] = json!(admin);
     }
     Some(access)
 }

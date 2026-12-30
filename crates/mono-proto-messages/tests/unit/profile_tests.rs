@@ -75,3 +75,89 @@ fn extra_json_omits_empty_and_keeps_counts() {
     assert!(raw.contains("\"emoji\":9"));
     assert!(raw.contains("\"emoji_until\":1923456789"));
 }
+
+#[test]
+fn chat_access_reports_admin_only_for_creator_or_admin_rights() {
+    use mono_proto::codec::{Decoder, Limits, TlDecode};
+    use mono_proto::latest::api::{
+        ChannelConstructor, Chat, ChatAdminRights, ChatAdminRightsConstructor, ChatConstructor,
+        ChatPhoto, ChatPhotoEmptyConstructor, True, TrueConstructor,
+    };
+
+    let admin_rights = {
+        let mut bytes = ChatAdminRightsConstructor::ID.to_le_bytes().to_vec();
+        bytes.extend(ChatAdminRightsConstructor::POST_MESSAGES_FLAG.to_le_bytes());
+        Box::new(
+            ChatAdminRights::decode(&mut Decoder::new(&bytes, Limits::default()).unwrap()).unwrap(),
+        )
+    };
+    let channel = |flags: u32, with_rights: bool| {
+        let mut bytes = ChannelConstructor::ID.to_le_bytes().to_vec();
+        bytes.extend(flags.to_le_bytes());
+        bytes.extend(0_u32.to_le_bytes()); // flags2
+        bytes.extend(42_i64.to_le_bytes());
+        bytes.extend([0; 4]); // empty title
+        bytes.extend(ChatPhotoEmptyConstructor::ID.to_le_bytes());
+        bytes.extend(0_i32.to_le_bytes()); // date
+        if with_rights {
+            bytes.extend(ChatAdminRightsConstructor::ID.to_le_bytes());
+            bytes.extend(ChatAdminRightsConstructor::POST_MESSAGES_FLAG.to_le_bytes());
+        }
+        Chat::decode(&mut Decoder::new(&bytes, Limits::default()).unwrap()).unwrap()
+    };
+
+    let member_channel = channel(ChannelConstructor::BROADCAST_FLAG, false);
+    assert_eq!(
+        crate::profile::chat_access(&member_channel).unwrap()["admin"],
+        serde_json::json!(false)
+    );
+    let creator_channel = channel(
+        ChannelConstructor::BROADCAST_FLAG | ChannelConstructor::CREATOR_FLAG,
+        false,
+    );
+    assert_eq!(
+        crate::profile::chat_access(&creator_channel).unwrap()["admin"],
+        serde_json::json!(true)
+    );
+    let admin_channel = channel(
+        ChannelConstructor::BROADCAST_FLAG | ChannelConstructor::ADMIN_RIGHTS_FLAG,
+        true,
+    );
+    assert_eq!(
+        crate::profile::chat_access(&admin_channel).unwrap()["admin"],
+        serde_json::json!(true)
+    );
+
+    let basic = |creator: bool, rights: Option<Box<ChatAdminRights>>| {
+        Chat::Chat(ChatConstructor {
+            flags: 0,
+            creator: creator.then(|| Box::new(True::True(TrueConstructor {}))),
+            left: None,
+            deactivated: None,
+            call_active: None,
+            call_not_empty: None,
+            noforwards: None,
+            id: 7,
+            title: "Group".into(),
+            photo: Box::new(ChatPhoto::ChatPhotoEmpty(ChatPhotoEmptyConstructor {})),
+            participants_count: 3,
+            date: 0,
+            version: 1,
+            migrated_to: None,
+            admin_rights: rights,
+            default_banned_rights: None,
+        })
+    };
+    assert_eq!(
+        crate::profile::chat_access(&basic(false, None)).unwrap()["admin"],
+        serde_json::json!(false)
+    );
+    assert_eq!(
+        crate::profile::chat_access(&basic(true, None)).unwrap()["admin"],
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        crate::profile::chat_access(&basic(false, Some(admin_rights))).unwrap()["admin"],
+        serde_json::json!(true)
+    );
+}

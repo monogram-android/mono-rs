@@ -509,10 +509,30 @@ pub fn probe_proxy(proxy: mono_proto_socket::ProxyConfig) -> Result<i64, Transpo
     Ok(started.elapsed().as_millis().max(1) as i64)
 }
 
+pub fn connect_auth_dc(dc_id: i32) -> Result<ObfuscatedTcp, TransportError> {
+    let route =
+        if proxy().is_some_and(|config| config.kind == mono_proto_socket::ProxyKind::Mtproto) {
+            if !(1..10_000).contains(&dc_id) {
+                return Err(TransportError::Connection("invalid MTProxy DC".into()));
+            }
+            Some(
+                i16::try_from(crate::auth_key::inner_data_dc(dc_id))
+                    .map_err(|_| TransportError::Connection("invalid MTProxy DC".into()))?,
+            )
+        } else {
+            None
+        };
+    connect_endpoints(crate::dc::dc_endpoints(dc_id), route)
+}
+
 pub fn connect_obfuscated_dc(addrs: &[&str]) -> Result<ObfuscatedTcp, TransportError> {
+    connect_endpoints(addrs, None)
+}
+
+fn connect_endpoints(addrs: &[&str], route: Option<i16>) -> Result<ObfuscatedTcp, TransportError> {
     let mut last_err = None;
     for addr in addrs {
-        match connect_obfuscated(addr) {
+        match connect_obfuscated_timeout_obf(addr, 5, route, None) {
             Ok(conn) => return Ok(conn),
             Err(err) => last_err = Some(err),
         }

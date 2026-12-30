@@ -50,7 +50,7 @@ fn rsa_pem() -> &'static str {
 
 /// `p_q_inner_data_dc.dc`: add 10000 on test DCs.
 /// https://core.telegram.org/mtproto/auth_key
-fn inner_data_dc(dc_id: i32) -> i32 {
+pub(crate) fn inner_data_dc(dc_id: i32) -> i32 {
     if crate::rpc::use_test_dc() {
         dc_id + 10_000
     } else {
@@ -471,6 +471,13 @@ fn recv_plain(
         input.extend_from_slice(&buf[..n]);
         match framing.decode(&input) {
             Ok(packet) => {
+                if let Some(mono_proto_transport::Control::TransportError(code)) =
+                    mono_proto_transport::payload_control(&packet.payload)
+                {
+                    return Err(MtprotoError::Message(format!(
+                        "MTProto transport error {code}"
+                    )));
+                }
                 let payload = trim_padded_plain_packet(&packet.payload);
                 let plain = decode_plain_message(payload, 1024 * 1024)
                     .map_err(|e| MtprotoError::Message(e.to_string()))?;

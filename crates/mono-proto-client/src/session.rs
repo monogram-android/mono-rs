@@ -58,7 +58,7 @@ pub fn apply_home_auth(
 }
 
 use crate::{persist::persist, state::ClientState};
-use mono_proto_runtime::{auth_key::create_auth_key, rpc::dc_endpoints, tcp};
+use mono_proto_runtime::{auth_key::create_auth_key, tcp};
 use mono_proto_transport::PaddedIntermediate;
 use mono_proto_types::MtprotoError;
 
@@ -68,8 +68,8 @@ pub fn ensure_auth_key_on(snapshot: &mut Snapshot) -> Result<(), MtprotoError> {
     }
     // TCP connect + DH auth-key exchange, timed apart from the lane wait.
     let span = mono_proto_media::perf::span("handshake");
-    let mut conn = tcp::connect_obfuscated_dc(dc_endpoints(snapshot.dc_id))
-        .map_err(|e| MtprotoError::Message(e.to_string()))?;
+    let mut conn =
+        tcp::connect_auth_dc(snapshot.dc_id).map_err(|e| MtprotoError::Message(e.to_string()))?;
     let mut framing = PaddedIntermediate::default();
     create_auth_key(&mut conn, &mut framing, snapshot)?;
     drop(span);

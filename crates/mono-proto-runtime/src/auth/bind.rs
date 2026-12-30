@@ -72,8 +72,8 @@ pub fn negotiate_bound_temp(
     let mut snapshot =
         Snapshot::new(dc_id, &mut OsRandom).map_err(|e| MtprotoError::Message(e.to_string()))?;
     snapshot.time_offset_micros = time_offset_micros;
-    let mut conn = crate::tcp::connect_obfuscated_dc(crate::rpc::dc_endpoints(dc_id))
-        .map_err(|e| MtprotoError::Message(e.to_string()))?;
+    let mut conn =
+        crate::tcp::connect_auth_dc(dc_id).map_err(|e| MtprotoError::Message(e.to_string()))?;
     let mut conn = DeadlineConnection {
         inner: &mut conn,
         deadline,

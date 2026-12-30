@@ -67,7 +67,11 @@ pub fn build_get_payment_form(
     invoice: InputInvoice,
     theme_params_json: Option<String>,
 ) -> PaymentsGetPaymentFormRequest {
-    let flags = if theme_params_json.is_some() { 1 << 0 } else { 0 };
+    let flags = if theme_params_json.is_some() {
+        1 << 0
+    } else {
+        0
+    };
     PaymentsGetPaymentFormRequest {
         flags,
         invoice: Box::new(invoice),

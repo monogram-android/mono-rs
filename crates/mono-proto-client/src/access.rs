@@ -121,12 +121,16 @@ pub fn with_client_mut<T>(
 
 struct CapturedClientState {
     state: ClientState,
-    before_peers: CowArc<mono_proto_types::collections::HashMap<i64, mono_proto_types::peers::CachedPeer>>,
+    before_peers:
+        CowArc<mono_proto_types::collections::HashMap<i64, mono_proto_types::peers::CachedPeer>>,
     before_media: CowArc<mono_proto_media::media::MediaIndex>,
     before_channel_pts: CowArc<mono_proto_types::collections::HashMap<i64, i32>>,
-    before_recovery: CowArc<std::collections::VecDeque<mono_proto_runtime::client_session::ChannelRecovery>>,
+    before_recovery:
+        CowArc<std::collections::VecDeque<mono_proto_runtime::client_session::ChannelRecovery>>,
     before_seen: CowArc<mono_proto_types::collections::HashSet<(i64, i32)>>,
-    before_dc_auth_keys: CowArc<mono_proto_types::collections::HashMap<i32, mono_proto_runtime::client_session::DcAuthKey>>,
+    before_dc_auth_keys: CowArc<
+        mono_proto_types::collections::HashMap<i32, mono_proto_runtime::client_session::DcAuthKey>,
+    >,
     before_user_id: Option<i64>,
     before_updates: Option<mono_proto_types::updates_state::UpdatesStateDto>,
     before_logout: Vec<Vec<u8>>,
@@ -136,7 +140,12 @@ struct CapturedClientState {
     before_snapshot: Snapshot,
 }
 
-fn capture_client_state(d: &ClientData, io_snapshot: Snapshot, permanent: Option<Snapshot>, temp_expires_at: i32) -> CapturedClientState {
+fn capture_client_state(
+    d: &ClientData,
+    io_snapshot: Snapshot,
+    permanent: Option<Snapshot>,
+    temp_expires_at: i32,
+) -> CapturedClientState {
     let before_peers = d.peers.share();
     let before_media = d.media.share();
     let before_channel_pts = d.channel_pts.share();
@@ -216,8 +225,7 @@ pub fn with_client_mut_binding<T>(
             let d = client.data.lock();
             let valid_perm = match &perm {
                 Some((expires, _)) => {
-                    *expires == 0
-                        || crate::bind_temp::temp_key_valid(&mux.snapshot(), *expires)
+                    *expires == 0 || crate::bind_temp::temp_key_valid(&mux.snapshot(), *expires)
                 }
                 None => d.home_dc == mux.dc_id() && d.home_auth_key.as_deref() == mux.auth_key(),
             };
@@ -443,7 +451,15 @@ pub fn with_client_mut_binding<T>(
         &mono_proto_runtime::rpc::SystemClock,
         negotiate,
     )?;
-    let (mut state, before_peers, before_media, before_channel_pts, before_recovery, before_seen, before_dc_auth_keys) = {
+    let (
+        mut state,
+        before_peers,
+        before_media,
+        before_channel_pts,
+        before_recovery,
+        before_seen,
+        before_dc_auth_keys,
+    ) = {
         let d = client.data.lock();
         let before_peers = d.peers.share();
         let before_media = d.media.share();
@@ -533,9 +549,9 @@ pub fn with_client_mut_binding<T>(
         }
         io.pending_push = Default::default();
     } else if state.user_id.is_some()
-        && slot
-            .as_ref()
-            .is_some_and(|t| !t.endpoint.starts_with("127.0.0.1:") && !t.endpoint.starts_with("[::1]:"))
+        && slot.as_ref().is_some_and(|t| {
+            !t.endpoint.starts_with("127.0.0.1:") && !t.endpoint.starts_with("[::1]:")
+        })
     {
         let t = slot.expect("checked Some");
         match mono_proto_runtime::rpc::SessionMux::try_from_live(t, &io.snapshot) {
@@ -625,7 +641,8 @@ pub fn with_client_mut_binding<T>(
                 state.channel_recovery,
                 merge_changed_entries,
             );
-            let seen_changed = commit_cow_seen(&mut d.seen_messages, &before_seen, state.seen_messages);
+            let seen_changed =
+                commit_cow_seen(&mut d.seen_messages, &before_seen, state.seen_messages);
             d.updates = prefer_newer_cursor(d.updates.clone(), state.updates);
             d.updates_started |= state.updates_started;
             (
@@ -898,7 +915,8 @@ pub fn with_read_lane<T>(
                 state.channel_recovery,
                 merge_changed_entries,
             );
-            let seen_changed = commit_cow_seen(&mut d.seen_messages, &before_seen, state.seen_messages);
+            let seen_changed =
+                commit_cow_seen(&mut d.seen_messages, &before_seen, state.seen_messages);
             let updates = prefer_newer_cursor(d.updates.clone(), state.updates);
             let updates_changed = d.updates != updates;
             d.updates = updates;

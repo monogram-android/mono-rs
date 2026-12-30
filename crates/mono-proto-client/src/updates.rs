@@ -1259,154 +1259,182 @@ fn drain_updates_with_lazy(
                     mux.set_updates_caught_up_at(None);
                 }
             }
-        let cursor = match previous.clone() {
-            Some(cursor) => cursor,
-            None => trace_update_stage("initial cursor", || {
-                get_updates_state(&mut io.snapshot, api_id)
-            })
-            .inspect_err(|error| record_flood_wait(&mut io, error))?,
-        };
-        let pushes = if reserved_candidate.is_some() {
-            Some(Vec::new())
-        } else {
-            trace_update_stage("socket receive", || {
-                receive_pushes(&mut io.snapshot, needs_difference)
-            })?
-        };
-        let global_reserved = reserved_candidate
-            .as_ref()
-            .is_some_and(|((_, kind), _)| *kind == ReservedRecovery::Global);
-        needs_difference = global_reserved || (reserved_candidate.is_none() && pushes.is_none());
-        if needs_difference && recording.is_some() {
-            client
-                .data
-                .lock()
-                .recovery_ages
-                .start_global(monotonic_now());
-        }
-        if let Some(pushes) = pushes {
-            io.pending_push.append_packets(pushes);
-        }
-        let has_work =
-            needs_difference || !io.pending_push.is_empty() || due_recovery || lazy_pending;
-        if !has_work {
-            mono_proto_media::perf::count("updates.empty_fast_path");
-            return Ok((Vec::new(), None));
-        }
-        note_update_cache_clone();
-        let mut recovery;
-        let mut peers;
-        let mut media;
-        let mut channel_pts;
-        let mut seen_messages;
-        let before_channel_pts;
-        let before_recovery;
-        let before_seen_messages;
-        let mut lazy_queue;
-        let mut lazy_retry_at;
-        let lazy_enabled;
-        let lazy_exceptions;
-        let previous_gap;
-        {
-            let d = client.data.lock();
-            if d.session_dead {
-                return Err(MtprotoError::Message(format!(
-                    "session invalidated: {}",
-                    d.session_dead_reason.as_deref().unwrap_or("UNKNOWN")
-                )));
+            let cursor = match previous.clone() {
+                Some(cursor) => cursor,
+                None => trace_update_stage("initial cursor", || {
+                    get_updates_state(&mut io.snapshot, api_id)
+                })
+                .inspect_err(|error| record_flood_wait(&mut io, error))?,
+            };
+            let pushes = if reserved_candidate.is_some() {
+                Some(Vec::new())
+            } else {
+                trace_update_stage("socket receive", || {
+                    receive_pushes(&mut io.snapshot, needs_difference)
+                })?
+            };
+            let global_reserved = reserved_candidate
+                .as_ref()
+                .is_some_and(|((_, kind), _)| *kind == ReservedRecovery::Global);
+            needs_difference =
+                global_reserved || (reserved_candidate.is_none() && pushes.is_none());
+            if needs_difference && recording.is_some() {
+                client
+                    .data
+                    .lock()
+                    .recovery_ages
+                    .start_global(monotonic_now());
             }
-            if d.home_dc != home_dc
-                || d.home_auth_key != home_auth
-                || !session_lease_valid(&d, session_id)
+            if let Some(pushes) = pushes {
+                io.pending_push.append_packets(pushes);
+            }
+            let has_work =
+                needs_difference || !io.pending_push.is_empty() || due_recovery || lazy_pending;
+            if !has_work {
+                mono_proto_media::perf::count("updates.empty_fast_path");
+                return Ok((Vec::new(), None));
+            }
+            note_update_cache_clone();
+            let mut recovery;
+            let mut peers;
+            let mut media;
+            let mut channel_pts;
+            let mut seen_messages;
+            let before_channel_pts;
+            let before_recovery;
+            let before_seen_messages;
+            let mut lazy_queue;
+            let mut lazy_retry_at;
+            let lazy_enabled;
+            let lazy_exceptions;
+            let previous_gap;
             {
-                return Err(expired_session_lease());
+                let d = client.data.lock();
+                if d.session_dead {
+                    return Err(MtprotoError::Message(format!(
+                        "session invalidated: {}",
+                        d.session_dead_reason.as_deref().unwrap_or("UNKNOWN")
+                    )));
+                }
+                if d.home_dc != home_dc
+                    || d.home_auth_key != home_auth
+                    || !session_lease_valid(&d, session_id)
+                {
+                    return Err(expired_session_lease());
+                }
+                recovery = d.channel_recovery.share();
+                peers = d.peers.share();
+                media = d.media.share();
+                channel_pts = d.channel_pts.share();
+                seen_messages = d.seen_messages.share();
+                before_channel_pts = channel_pts.share();
+                before_recovery = recovery.share();
+                before_seen_messages = seen_messages.share();
+                lazy_queue = d.lazy_channel_recovery.clone();
+                lazy_retry_at = d.lazy_retry_at;
+                lazy_enabled = d.lazy_channel_updates;
+                lazy_exceptions = d.lazy_sync_exceptions.clone();
+                previous_gap = gap_scope.and(d.global_gap_trace.observation);
             }
-            recovery = d.channel_recovery.share();
-            peers = d.peers.share();
-            media = d.media.share();
-            channel_pts = d.channel_pts.share();
-            seen_messages = d.seen_messages.share();
-            before_channel_pts = channel_pts.share();
-            before_recovery = recovery.share();
-            before_seen_messages = seen_messages.share();
-            lazy_queue = d.lazy_channel_recovery.clone();
-            lazy_retry_at = d.lazy_retry_at;
-            lazy_enabled = d.lazy_channel_updates;
-            lazy_exceptions = d.lazy_sync_exceptions.clone();
-            previous_gap = gap_scope.and(d.global_gap_trace.observation);
-        }
-        let before_peers = peers.share();
-        let before_media = media.share();
-        let mut live = cursor;
-        let mut pending_channels = Vec::new();
-        let mut stopped_channel = None;
-        let mut events = Vec::new();
-        let mut gap_page = None;
-        let mut sync = DrainSync::default();
-        let already_syncing = client.data.lock().is_syncing;
-        if !already_syncing
-            && catch_up_active(
-                !needs_difference,
-                visible_gap_recovery_pending(&recovery, open_chat, &lazy_exceptions, lazy_enabled),
-                false,
-            )
-        {
-            sync.start(already_syncing, &mut events);
-        }
-        let mut unsolicited_messages = HashMap::default();
-        if !needs_difference && reserved_candidate.is_none() {
-            let _span = mono_proto_media::perf::span("updates.apply");
-            let mut first_gap = None;
-            let mut blocked = None;
-            let resolve = io
-                .pending_push
-                .resolve_packets(std::time::Instant::now(), |push| {
-                    match updates_rpc::apply_push_observing_gap(
-                        &push.body,
-                        &mut peers,
-                        &mut media,
-                        &mut live,
-                        &mut channel_pts,
-                        &mut pending_channels,
-                        |gap| {
-                            if gap_scope.is_some() {
-                                if let Some(prior) = previous_gap.filter(|(prior, _)| *prior == gap)
-                                {
-                                    blocked = Some(prior);
-                                } else {
-                                    blocked.get_or_insert_with(|| {
-                                        let first = *first_gap
-                                            .get_or_insert_with(|| (gap, monotonic_now()));
-                                        if first.0 == gap {
-                                            first
-                                        } else {
-                                            (gap, monotonic_now())
-                                        }
-                                    });
+            let before_peers = peers.share();
+            let before_media = media.share();
+            let mut live = cursor;
+            let mut pending_channels = Vec::new();
+            let mut stopped_channel = None;
+            let mut events = Vec::new();
+            let mut gap_page = None;
+            let mut sync = DrainSync::default();
+            let already_syncing = client.data.lock().is_syncing;
+            if !already_syncing
+                && catch_up_active(
+                    !needs_difference,
+                    visible_gap_recovery_pending(
+                        &recovery,
+                        open_chat,
+                        &lazy_exceptions,
+                        lazy_enabled,
+                    ),
+                    false,
+                )
+            {
+                sync.start(already_syncing, &mut events);
+            }
+            let mut unsolicited_messages = HashMap::default();
+            if !needs_difference && reserved_candidate.is_none() {
+                let _span = mono_proto_media::perf::span("updates.apply");
+                let mut first_gap = None;
+                let mut blocked = None;
+                let resolve = io
+                    .pending_push
+                    .resolve_packets(std::time::Instant::now(), |push| {
+                        match updates_rpc::apply_push_observing_gap(
+                            &push.body,
+                            &mut peers,
+                            &mut media,
+                            &mut live,
+                            &mut channel_pts,
+                            &mut pending_channels,
+                            |gap| {
+                                if gap_scope.is_some() {
+                                    if let Some(prior) =
+                                        previous_gap.filter(|(prior, _)| *prior == gap)
+                                    {
+                                        blocked = Some(prior);
+                                    } else {
+                                        blocked.get_or_insert_with(|| {
+                                            let first = *first_gap
+                                                .get_or_insert_with(|| (gap, monotonic_now()));
+                                            if first.0 == gap {
+                                                first
+                                            } else {
+                                                (gap, monotonic_now())
+                                            }
+                                        });
+                                    }
                                 }
+                            },
+                        ) {
+                            Ok(applied) => {
+                                // After any progress the buffer revisits all remaining packets.
+                                // Confirm the same missing cursor in the last pass before
+                                // carrying its age into difference or the next drain.
+                                blocked = None;
+                                if matches!(
+                                    push.origin,
+                                    UpdatePacketOrigin::AuthenticatedUnsolicited { .. }
+                                ) {
+                                    unsolicited_messages.extend(
+                                        applied.iter().enumerate().filter_map(|(index, event)| {
+                                            matches!(event, UpdateEventDto::NewMessage { .. })
+                                                .then_some((events.len() + index, push.origin))
+                                        }),
+                                    );
+                                }
+                                events.extend(applied);
+                                Ok(true)
                             }
-                        },
-                    ) {
-                        Ok(applied) => {
-                            // After any progress the buffer revisits all remaining packets.
-                            // Confirm the same missing cursor in the last pass before
-                            // carrying its age into difference or the next drain.
-                            blocked = None;
-                            if matches!(
-                                push.origin,
-                                UpdatePacketOrigin::AuthenticatedUnsolicited { .. }
-                            ) {
-                                unsolicited_messages.extend(applied.iter().enumerate().filter_map(
-                                    |(index, event)| {
-                                        matches!(event, UpdateEventDto::NewMessage { .. })
-                                            .then_some((events.len() + index, push.origin))
-                                    },
-                                ));
+                            Err(MtprotoError::Message(message)) if message == "updates gap" => {
+                                if recording.is_some() {
+                                    client
+                                        .data
+                                        .lock()
+                                        .recovery_ages
+                                        .start_global(monotonic_now());
+                                }
+                                Ok(false)
                             }
-                            events.extend(applied);
-                            Ok(true)
+                            Err(error) => Err(error),
                         }
-                        Err(MtprotoError::Message(message)) if message == "updates gap" => {
+                    });
+                if gap_scope.is_some()
+                    && let Some(trace) = client.data.lock().global_gap_trace(gap_scope)
+                {
+                    trace.observe(resolve.is_ok().then_some(blocked).flatten());
+                }
+                match resolve {
+                    Ok(recovery_required) => {
+                        needs_difference = recovery_required;
+                        if recovery_required {
                             if recording.is_some() {
                                 client
                                     .data
@@ -1414,20 +1442,27 @@ fn drain_updates_with_lazy(
                                     .recovery_ages
                                     .start_global(monotonic_now());
                             }
-                            Ok(false)
+                            mono_proto_runtime::rpc::set_update_catch_up(io.snapshot.dc_id, None);
+                            if let Some(mux) = mux_handle.as_ref() {
+                                mux.set_updates_caught_up_at(None);
+                            }
+                        } else if recording.is_some() && io.pending_push.is_empty() {
+                            let started = client.data.lock().recovery_ages.global.take();
+                            RecoveryAges::finish(
+                                recording,
+                                started,
+                                &monotonic_now,
+                                "updates.recovery.global.reordered_age",
+                            );
                         }
-                        Err(error) => Err(error),
                     }
-                });
-            if gap_scope.is_some()
-                && let Some(trace) = client.data.lock().global_gap_trace(gap_scope)
-            {
-                trace.observe(resolve.is_ok().then_some(blocked).flatten());
-            }
-            match resolve {
-                Ok(recovery_required) => {
-                    needs_difference = recovery_required;
-                    if recovery_required {
+                    Err(error) => {
+                        // An invalid constructor or malformed packet cannot be
+                        // retried from the reordering queue. Drop it and recover
+                        // from the last committed cursor on a fresh connection.
+                        io.pending_push = Default::default();
+                        mono_proto_runtime::rpc::drop_live_transport();
+                        needs_difference = true;
                         if recording.is_some() {
                             client
                                 .data
@@ -1435,499 +1470,477 @@ fn drain_updates_with_lazy(
                                 .recovery_ages
                                 .start_global(monotonic_now());
                         }
-                        mono_proto_runtime::rpc::set_update_catch_up(io.snapshot.dc_id, None);
-                        if let Some(mux) = mux_handle.as_ref() {
-                            mux.set_updates_caught_up_at(None);
-                        }
-                    } else if recording.is_some() && io.pending_push.is_empty() {
-                        let started = client.data.lock().recovery_ages.global.take();
-                        RecoveryAges::finish(
-                            recording,
-                            started,
-                            &monotonic_now,
-                            "updates.recovery.global.reordered_age",
-                        );
+                        tcp::wait_reconnect(std::time::Duration::from_millis(50))
+                            .map_err(|e| MtprotoError::Message(e.to_string()))?;
+                        let _ = error;
                     }
                 }
-                Err(error) => {
-                    // An invalid constructor or malformed packet cannot be
-                    // retried from the reordering queue. Drop it and recover
-                    // from the last committed cursor on a fresh connection.
-                    io.pending_push = Default::default();
-                    mono_proto_runtime::rpc::drop_live_transport();
-                    needs_difference = true;
-                    if recording.is_some() {
+            }
+            if needs_difference {
+                // Let a waiting interactive RPC take the home lane between
+                // update recovery requests. Keep the cursor unchanged so the
+                // next drain resumes recovery safely.
+                if !global_reserved && interactive_request_pending(&client) {
+                    mono_proto_media::perf::count("updates.defer_difference");
+                    needs_difference = false;
+                }
+            }
+            if needs_difference {
+                if let Some(((candidate, ReservedRecovery::Global), ref identity)) =
+                    reserved_candidate
+                {
+                    let d = client.data.lock();
+                    if !global_admission_allowed(&d, monotonic_now())
+                        || candidate.0 != d.home_session_id
+                        || (
+                            d.user_id,
+                            d.home_dc,
+                            &d.home_auth_key,
+                            d.journal.account_generation,
+                        ) != (identity.0, identity.1, &identity.2, identity.3)
+                    {
+                        return Err(expired_session_lease());
+                    }
+                }
+                sync.start(client.data.lock().is_syncing, &mut events);
+                let _span = mono_proto_media::perf::span("updates.difference");
+                let (page, has_more) = {
+                    let _protected = if global_reserved {
+                        ProtectedRecovery::grant_inner(&client, true)?
+                    } else {
+                        None
+                    };
+                    if global_reserved {
                         client
                             .data
                             .lock()
-                            .recovery_ages
-                            .start_global(monotonic_now());
+                            .global_reservation_age
+                            .observe(None, monotonic_now());
                     }
-                    tcp::wait_reconnect(std::time::Duration::from_millis(50))
-                        .map_err(|e| MtprotoError::Message(e.to_string()))?;
-                    let _ = error;
+                    trace_update_stage("account difference", || {
+                        mono_proto_runtime::rpc::with_rpc_timeout_secs(8, || {
+                            drain_difference(
+                                &mut io.snapshot,
+                                api_id,
+                                &mut peers,
+                                &mut media,
+                                &mut live,
+                                &mut pending_channels,
+                            )
+                        })
+                    })
                 }
-            }
-        }
-        if needs_difference {
-            // Let a waiting interactive RPC take the home lane between
-            // update recovery requests. Keep the cursor unchanged so the
-            // next drain resumes recovery safely.
-            if !global_reserved && interactive_request_pending(&client) {
-                mono_proto_media::perf::count("updates.defer_difference");
-                needs_difference = false;
-            }
-        }
-        if needs_difference {
-            if let Some(((candidate, ReservedRecovery::Global), ref identity)) = reserved_candidate
-            {
-                let d = client.data.lock();
-                if !global_admission_allowed(&d, monotonic_now())
-                    || candidate.0 != d.home_session_id
-                    || (
-                        d.user_id,
-                        d.home_dc,
-                        &d.home_auth_key,
-                        d.journal.account_generation,
-                    ) != (identity.0, identity.1, &identity.2, identity.3)
+                .inspect_err(|error| record_flood_wait(&mut io, error))?;
+                // The difference is authoritative for the cursor. Discard
+                // packets retained behind the gap before using the new state.
+                io.pending_push = Default::default();
+                if gap_scope.is_some()
+                    && client
+                        .data
+                        .lock()
+                        .global_gap_trace(gap_scope)
+                        .is_some_and(|trace| trace.observation.is_some())
                 {
-                    return Err(expired_session_lease());
+                    gap_page = Some(GapPage {
+                        events: events.len()..events.len() + page.len(),
+                        terminal_at: (!has_more).then(&monotonic_now),
+                        contributes: false,
+                    });
+                }
+                events.extend(page);
+                if recording.is_some() && !has_more {
+                    let started = client.data.lock().recovery_ages.global.take();
+                    RecoveryAges::finish(
+                        recording,
+                        started,
+                        &monotonic_now,
+                        "updates.recovery.global.completed_age",
+                    );
+                }
+                let caught_up_val = (!has_more).then(&monotonic_now);
+                mono_proto_runtime::rpc::set_update_catch_up(io.snapshot.dc_id, caught_up_val);
+                if let Some(mux) = mux_handle.as_ref() {
+                    mux.set_updates_caught_up_at(caught_up_val);
                 }
             }
-            sync.start(client.data.lock().is_syncing, &mut events);
-            let _span = mono_proto_media::perf::span("updates.difference");
-            let (page, has_more) = {
-                let _protected = if global_reserved {
-                    ProtectedRecovery::grant_inner(&client, true)?
-                } else {
-                    None
+            let now = wall_now();
+            let pending_channels = route_lazy_channels(
+                pending_channels,
+                open_chat,
+                &lazy_exceptions,
+                lazy_enabled,
+                &mut lazy_queue,
+            );
+            if recording.is_some() && !pending_channels.is_empty() {
+                client.data.lock().recovery_ages.schedule_channels(
+                    &pending_channels,
+                    &lazy_queue,
+                    monotonic_now(),
+                );
+            }
+            pull_priority_channels(
+                &mut lazy_queue,
+                &mut recovery,
+                open_chat,
+                &lazy_exceptions,
+                now,
+            );
+            prepare_channel_recovery(&mut recovery, pending_channels, open_chat, now);
+            // Round robin pages, bounded per poll; a failed channel cannot
+            // prevent the common cursor or another channel from progressing.
+            let recovery_budget = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            for _ in 0..1 {
+                if reserved_candidate
+                    .as_ref()
+                    .is_some_and(|((_, kind), _)| *kind != ReservedRecovery::Channel)
+                    || (reserved_candidate.is_none() && interactive_request_pending(&client))
+                    || Instant::now() >= recovery_budget
+                {
+                    break;
+                }
+                let index = {
+                    let mut d = client.data.lock();
+                    expire_channel_flood_waits(&mut d);
+                    let current_open = d.last_history_chat_id;
+                    recovery.retain(|entry| !entry.watching || entry.chat_id == current_open);
+                    if let Some(((candidate, _), ref identity)) = reserved_candidate {
+                        if due_open_channel_gap(&d, wall_now(), monotonic_now()) != Some(candidate)
+                        {
+                            None
+                        } else if (
+                            d.user_id,
+                            d.home_dc,
+                            &d.home_auth_key,
+                            d.journal.account_generation,
+                        ) != (identity.0, identity.1, &identity.2, identity.3)
+                        {
+                            None
+                        } else {
+                            recovery.iter().position(|entry| {
+                                entry.chat_id == candidate.1
+                                    && !entry.watching
+                                    && entry.due_at <= wall_now()
+                            })
+                        }
+                    } else {
+                        next_channel_recovery(
+                            &recovery,
+                            current_open,
+                            &lazy_exceptions,
+                            lazy_enabled,
+                            now,
+                            |chat_id| !d.channel_flood_waits.contains_key(&chat_id),
+                        )
+                    }
                 };
-                if global_reserved {
+                let Some(index) = index else {
+                    break;
+                };
+                let mut entry = recovery.remove(index).unwrap();
+                if !entry.watching {
+                    sync.start(client.data.lock().is_syncing, &mut events);
+                }
+                let protected = if entry.watching {
+                    None
+                } else {
+                    match ProtectedRecovery::grant_inner(&client, reserved_candidate.is_some())? {
+                        Some(grant) => Some(grant),
+                        None => {
+                            recovery.push_front(entry);
+                            break;
+                        }
+                    }
+                };
+                if reserved_candidate.is_some() {
                     client
                         .data
                         .lock()
-                        .global_reservation_age
+                        .channel_reservation_age
                         .observe(None, monotonic_now());
                 }
-                trace_update_stage("account difference", || {
-                    mono_proto_runtime::rpc::with_rpc_timeout_secs(8, || {
-                        drain_difference(
-                            &mut io.snapshot,
-                            api_id,
-                            &mut peers,
-                            &mut media,
-                            &mut live,
-                            &mut pending_channels,
-                        )
-                    })
-                })
-            }
-            .inspect_err(|error| record_flood_wait(&mut io, error))?;
-            // The difference is authoritative for the cursor. Discard
-            // packets retained behind the gap before using the new state.
-            io.pending_push = Default::default();
-            if gap_scope.is_some()
-                && client
-                    .data
-                    .lock()
-                    .global_gap_trace(gap_scope)
-                    .is_some_and(|trace| trace.observation.is_some())
-            {
-                gap_page = Some(GapPage {
-                    events: events.len()..events.len() + page.len(),
-                    terminal_at: (!has_more).then(&monotonic_now),
-                    contributes: false,
-                });
-            }
-            events.extend(page);
-            if recording.is_some() && !has_more {
-                let started = client.data.lock().recovery_ages.global.take();
-                RecoveryAges::finish(
-                    recording,
-                    started,
-                    &monotonic_now,
-                    "updates.recovery.global.completed_age",
-                );
-            }
-            let caught_up_val = (!has_more).then(&monotonic_now);
-            mono_proto_runtime::rpc::set_update_catch_up(io.snapshot.dc_id, caught_up_val);
-            if let Some(mux) = mux_handle.as_ref() {
-                mux.set_updates_caught_up_at(caught_up_val);
-            }
-        }
-        let now = wall_now();
-        let pending_channels = route_lazy_channels(
-            pending_channels,
-            open_chat,
-            &lazy_exceptions,
-            lazy_enabled,
-            &mut lazy_queue,
-        );
-        if recording.is_some() && !pending_channels.is_empty() {
-            client.data.lock().recovery_ages.schedule_channels(
-                &pending_channels,
-                &lazy_queue,
-                monotonic_now(),
-            );
-        }
-        pull_priority_channels(
-            &mut lazy_queue,
-            &mut recovery,
-            open_chat,
-            &lazy_exceptions,
-            now,
-        );
-        prepare_channel_recovery(&mut recovery, pending_channels, open_chat, now);
-        // Round robin pages, bounded per poll; a failed channel cannot
-        // prevent the common cursor or another channel from progressing.
-        let recovery_budget = std::time::Instant::now() + std::time::Duration::from_secs(8);
-        for _ in 0..1 {
-            if reserved_candidate
-                .as_ref()
-                .is_some_and(|((_, kind), _)| *kind != ReservedRecovery::Channel)
-                || (reserved_candidate.is_none() && interactive_request_pending(&client))
-                || Instant::now() >= recovery_budget
-            {
-                break;
-            }
-            let index = {
-                let mut d = client.data.lock();
-                expire_channel_flood_waits(&mut d);
-                let current_open = d.last_history_chat_id;
-                recovery.retain(|entry| !entry.watching || entry.chat_id == current_open);
+                let chat_id = entry.chat_id;
                 if let Some(((candidate, _), ref identity)) = reserved_candidate {
-                    if due_open_channel_gap(&d, wall_now(), monotonic_now()) != Some(candidate) {
-                        None
-                    } else if (
-                        d.user_id,
-                        d.home_dc,
-                        &d.home_auth_key,
-                        d.journal.account_generation,
-                    ) != (identity.0, identity.1, &identity.2, identity.3)
+                    let d = client.data.lock();
+                    if due_open_channel_gap(&d, wall_now(), monotonic_now()) != Some(candidate)
+                        || (
+                            d.user_id,
+                            d.home_dc,
+                            &d.home_auth_key,
+                            d.journal.account_generation,
+                        ) != (identity.0, identity.1, &identity.2, identity.3)
                     {
-                        None
-                    } else {
-                        recovery.iter().position(|entry| {
-                            entry.chat_id == candidate.1
-                                && !entry.watching
-                                && entry.due_at <= wall_now()
-                        })
+                        return Err(expired_session_lease());
                     }
-                } else {
-                    next_channel_recovery(
-                        &recovery,
-                        current_open,
-                        &lazy_exceptions,
-                        lazy_enabled,
-                        now,
-                        |chat_id| !d.channel_flood_waits.contains_key(&chat_id),
-                    )
                 }
-            };
-            let Some(index) = index else {
-                break;
-            };
-            let mut entry = recovery.remove(index).unwrap();
-            if !entry.watching {
-                sync.start(client.data.lock().is_syncing, &mut events);
-            }
-            let protected = if entry.watching {
-                None
-            } else {
-                match ProtectedRecovery::grant_inner(&client, reserved_candidate.is_some())? {
-                    Some(grant) => Some(grant),
-                    None => {
-                        recovery.push_front(entry);
+                let pts = channel_pts.get(&chat_id).copied().unwrap_or(1);
+                let _span = mono_proto_media::perf::span("updates.channel_diff");
+                let page = {
+                    let _protected = protected;
+                    trace_update_stage("channel difference", || {
+                        mono_proto_runtime::rpc::with_rpc_timeout_secs(8, || {
+                            drain_channel_difference(
+                                &mut io.snapshot,
+                                api_id,
+                                &mut peers,
+                                &mut media,
+                                chat_id,
+                                pts,
+                            )
+                        })
+                    })
+                };
+                match page {
+                    Ok(page) => {
+                        if recording.is_some() && page.final_page && !entry.watching {
+                            let started = client.data.lock().recovery_ages.channel.remove(&chat_id);
+                            RecoveryAges::finish(
+                                recording,
+                                started,
+                                &monotonic_now,
+                                "updates.recovery.channel.completed_age",
+                            );
+                        }
+                        channel_pts.insert(chat_id, page.pts.max(pts));
+                        events.extend(page.events);
+                        finish_channel_recovery(
+                            &mut recovery,
+                            entry,
+                            page.final_page,
+                            page.timeout,
+                            open_chat,
+                            now,
+                        );
+                        let page_pending = route_lazy_channels(
+                            page.pending_channels,
+                            open_chat,
+                            &lazy_exceptions,
+                            lazy_enabled,
+                            &mut lazy_queue,
+                        );
+                        if recording.is_some() && !page_pending.is_empty() {
+                            client.data.lock().recovery_ages.schedule_channels(
+                                &page_pending,
+                                &lazy_queue,
+                                monotonic_now(),
+                            );
+                        }
+                        prepare_channel_recovery(&mut recovery, page_pending, open_chat, now);
+                    }
+                    Err(err) => {
+                        if is_unrecoverable_session(&err) {
+                            return Err(err);
+                        }
+                        if !terminal_channel_error(&err) {
+                            if let Some(wait) = mono_proto_media::download::flood_wait_secs(&err) {
+                                let received = monotonic_now();
+                                let wait = wait.max(5);
+                                let mut d = client.data.lock();
+                                if d.user_id != user_id || !session_lease_valid(&d, session_id) {
+                                    return Err(expired_session_lease());
+                                }
+                                d.channel_flood_waits
+                                    .insert(chat_id, (received, Duration::from_secs(wait)));
+                                d.channel_flood_until
+                                    .insert(chat_id, wall_now().saturating_add(wait));
+                                d.persist_epoch = d.persist_epoch.saturating_add(1);
+                                received_channel_wait = true;
+                                // Only the monotonic gate controls flood retry eligibility.
+                                entry.due_at = 0;
+                            } else {
+                                entry.due_at = wall_now().saturating_add(recovery_wait_secs(&err));
+                            }
+                            recovery.push_back(entry);
+                        } else {
+                            if recording.is_some() {
+                                let mut d = client.data.lock();
+                                let channel = d.recovery_ages.channel.remove(&chat_id);
+                                let lazy = d.recovery_ages.lazy.remove(&chat_id);
+                                drop(d);
+                                RecoveryAges::finish(
+                                    recording,
+                                    channel,
+                                    &monotonic_now,
+                                    "updates.recovery.channel.terminal_age",
+                                );
+                                RecoveryAges::finish(
+                                    recording,
+                                    lazy,
+                                    &monotonic_now,
+                                    "updates.recovery.lazy.terminal_age",
+                                );
+                            }
+                            lazy_queue.remove(&chat_id);
+                            if chat_id == open_chat {
+                                stopped_channel = Some(chat_id);
+                            }
+                        }
+                        mono_proto_runtime::rpc::drop_live_transport();
                         break;
                     }
                 }
-            };
-            if reserved_candidate.is_some() {
-                client
-                    .data
-                    .lock()
-                    .channel_reservation_age
-                    .observe(None, monotonic_now());
             }
-            let chat_id = entry.chat_id;
-            if let Some(((candidate, _), ref identity)) = reserved_candidate {
-                let d = client.data.lock();
-                if due_open_channel_gap(&d, wall_now(), monotonic_now()) != Some(candidate)
-                    || (
-                        d.user_id,
-                        d.home_dc,
-                        &d.home_auth_key,
-                        d.journal.account_generation,
-                    ) != (identity.0, identity.1, &identity.2, identity.3)
-                {
-                    return Err(expired_session_lease());
-                }
-            }
-            let pts = channel_pts.get(&chat_id).copied().unwrap_or(1);
-            let _span = mono_proto_media::perf::span("updates.channel_diff");
-            let page = {
-                let _protected = protected;
-                trace_update_stage("channel difference", || {
-                    mono_proto_runtime::rpc::with_rpc_timeout_secs(8, || {
-                        drain_channel_difference(
-                            &mut io.snapshot,
-                            api_id,
-                            &mut peers,
-                            &mut media,
-                            chat_id,
-                            pts,
-                        )
-                    })
-                })
-            };
-            match page {
-                Ok(page) => {
-                    if recording.is_some() && page.final_page && !entry.watching {
-                        let started = client.data.lock().recovery_ages.channel.remove(&chat_id);
-                        RecoveryAges::finish(
-                            recording,
-                            started,
-                            &monotonic_now,
-                            "updates.recovery.channel.completed_age",
-                        );
-                    }
-                    channel_pts.insert(chat_id, page.pts.max(pts));
-                    events.extend(page.events);
-                    finish_channel_recovery(
-                        &mut recovery,
-                        entry,
-                        page.final_page,
-                        page.timeout,
-                        open_chat,
-                        now,
-                    );
-                    let page_pending = route_lazy_channels(
-                        page.pending_channels,
-                        open_chat,
-                        &lazy_exceptions,
-                        lazy_enabled,
-                        &mut lazy_queue,
-                    );
-                    if recording.is_some() && !page_pending.is_empty() {
-                        client.data.lock().recovery_ages.schedule_channels(
-                            &page_pending,
-                            &lazy_queue,
-                            monotonic_now(),
-                        );
-                    }
-                    prepare_channel_recovery(&mut recovery, page_pending, open_chat, now);
-                }
-                Err(err) => {
-                    if is_unrecoverable_session(&err) {
-                        return Err(err);
-                    }
-                    if !terminal_channel_error(&err) {
-                        if let Some(wait) = mono_proto_media::download::flood_wait_secs(&err) {
-                            let received = monotonic_now();
-                            let wait = wait.max(5);
-                            let mut d = client.data.lock();
-                            if d.user_id != user_id || !session_lease_valid(&d, session_id) {
-                                return Err(expired_session_lease());
-                            }
-                            d.channel_flood_waits
-                                .insert(chat_id, (received, Duration::from_secs(wait)));
-                            d.channel_flood_until
-                                .insert(chat_id, wall_now().saturating_add(wait));
-                            d.persist_epoch = d.persist_epoch.saturating_add(1);
-                            received_channel_wait = true;
-                            // Only the monotonic gate controls flood retry eligibility.
-                            entry.due_at = 0;
-                        } else {
-                            entry.due_at = wall_now().saturating_add(recovery_wait_secs(&err));
-                        }
-                        recovery.push_back(entry);
-                    } else {
-                        if recording.is_some() {
-                            let mut d = client.data.lock();
-                            let channel = d.recovery_ages.channel.remove(&chat_id);
-                            let lazy = d.recovery_ages.lazy.remove(&chat_id);
-                            drop(d);
-                            RecoveryAges::finish(
-                                recording,
-                                channel,
-                                &monotonic_now,
-                                "updates.recovery.channel.terminal_age",
-                            );
-                            RecoveryAges::finish(
-                                recording,
-                                lazy,
-                                &monotonic_now,
-                                "updates.recovery.lazy.terminal_age",
-                            );
-                        }
-                        lazy_queue.remove(&chat_id);
-                        if chat_id == open_chat {
-                            stopped_channel = Some(chat_id);
-                        }
-                    }
-                    mono_proto_runtime::rpc::drop_live_transport();
-                    break;
-                }
-            }
-        }
-        pull_priority_channels(
-            &mut lazy_queue,
-            &mut recovery,
-            if stopped_channel.is_some() {
-                0
-            } else {
-                open_chat
-            },
-            &lazy_exceptions,
-            wall_now(),
-        );
-        let lazy_reserved = reserved_candidate
-            .as_ref()
-            .is_some_and(|((_, kind), _)| *kind == ReservedRecovery::Lazy);
-        let lazy_batch = if (reserved_candidate.is_none() || lazy_reserved)
-            && lazy_retry_due(lazy_retry_at, monotonic_now())
-            && (lazy_reserved || !interactive_request_pending(&client))
-            && !needs_difference
-        {
-            take_lazy_batch(
+            pull_priority_channels(
                 &mut lazy_queue,
-                |chat_id| mono_proto_types::peers::usable_cached_peer(&peers, chat_id).is_some(),
-                LAZY_CHANNEL_BATCH,
-            )
-        } else {
-            Vec::new()
-        };
-        if !lazy_batch.is_empty() {
-            if let Some(((candidate, ReservedRecovery::Lazy), ref identity)) = reserved_candidate {
-                let d = client.data.lock();
-                if due_lazy_candidate(&d, monotonic_now()) != Some(candidate)
-                    || (
-                        d.user_id,
-                        d.home_dc,
-                        &d.home_auth_key,
-                        d.journal.account_generation,
-                    ) != (identity.0, identity.1, &identity.2, identity.3)
-                {
-                    return Err(expired_session_lease());
-                }
-                if lazy_batch.iter().any(|id| {
-                    !d.lazy_channel_recovery.contains(id)
-                        || *id == d.last_history_chat_id
-                        || d.lazy_sync_exceptions.contains(id)
-                        || mono_proto_types::peers::usable_cached_peer(&d.peers, *id).is_none()
-                }) {
-                    return Err(expired_session_lease());
-                }
-            }
-            let _span = mono_proto_media::perf::span("updates.lazy_channels");
-            let result = {
-                let _protected = if lazy_reserved {
-                    ProtectedRecovery::grant_inner(&client, true)?
+                &mut recovery,
+                if stopped_channel.is_some() {
+                    0
                 } else {
-                    None
-                };
-                if lazy_reserved {
-                    client
-                        .data
-                        .lock()
-                        .lazy_reservation_age
-                        .observe(None, monotonic_now());
-                }
-                trace_update_stage("channel dialog previews", || {
-                    mono_proto_runtime::rpc::with_rpc_timeout_secs(8, || {
-                        drain_lazy(
-                            &mut io.snapshot,
-                            api_id,
-                            &mut peers,
-                            &mut media,
-                            &channel_pts,
-                            &lazy_batch,
-                        )
-                    })
-                })
+                    open_chat
+                },
+                &lazy_exceptions,
+                wall_now(),
+            );
+            let lazy_reserved = reserved_candidate
+                .as_ref()
+                .is_some_and(|((_, kind), _)| *kind == ReservedRecovery::Lazy);
+            let lazy_batch = if (reserved_candidate.is_none() || lazy_reserved)
+                && lazy_retry_due(lazy_retry_at, monotonic_now())
+                && (lazy_reserved || !interactive_request_pending(&client))
+                && !needs_difference
+            {
+                take_lazy_batch(
+                    &mut lazy_queue,
+                    |chat_id| {
+                        mono_proto_types::peers::usable_cached_peer(&peers, chat_id).is_some()
+                    },
+                    LAZY_CHANNEL_BATCH,
+                )
+            } else {
+                Vec::new()
             };
-            match result {
-                Ok(page) => {
-                    if recording.is_some() {
-                        for id in lazy_batch.iter().filter(|id| !page.unresolved.contains(id)) {
-                            let started = client.data.lock().recovery_ages.lazy.remove(id);
-                            RecoveryAges::finish(
-                                recording,
-                                started,
-                                &monotonic_now,
-                                "updates.recovery.lazy.completed_age",
-                            );
-                        }
+            if !lazy_batch.is_empty() {
+                if let Some(((candidate, ReservedRecovery::Lazy), ref identity)) =
+                    reserved_candidate
+                {
+                    let d = client.data.lock();
+                    if due_lazy_candidate(&d, monotonic_now()) != Some(candidate)
+                        || (
+                            d.user_id,
+                            d.home_dc,
+                            &d.home_auth_key,
+                            d.journal.account_generation,
+                        ) != (identity.0, identity.1, &identity.2, identity.3)
+                    {
+                        return Err(expired_session_lease());
                     }
-                    lazy_retry_at = Some(lazy_retry_deadline(monotonic_now(), None));
-                    restore_lazy_batch(&mut lazy_queue, &page.unresolved);
-                    events.extend(lazy_dialog_events(page.chats));
+                    if lazy_batch.iter().any(|id| {
+                        !d.lazy_channel_recovery.contains(id)
+                            || *id == d.last_history_chat_id
+                            || d.lazy_sync_exceptions.contains(id)
+                            || mono_proto_types::peers::usable_cached_peer(&d.peers, *id).is_none()
+                    }) {
+                        return Err(expired_session_lease());
+                    }
                 }
-                Err(err) => {
-                    let plan = plan_lazy_failure(is_unrecoverable_session(&err));
-                    if !plan.restore {
-                        return Err(err);
+                let _span = mono_proto_media::perf::span("updates.lazy_channels");
+                let result = {
+                    let _protected = if lazy_reserved {
+                        ProtectedRecovery::grant_inner(&client, true)?
+                    } else {
+                        None
+                    };
+                    if lazy_reserved {
+                        client
+                            .data
+                            .lock()
+                            .lazy_reservation_age
+                            .observe(None, monotonic_now());
                     }
-                    if !terminal_channel_error(&err) {
-                        restore_lazy_batch(&mut lazy_queue, &lazy_batch);
-                    } else if recording.is_some() {
-                        for id in &lazy_batch {
-                            let started = client.data.lock().recovery_ages.lazy.remove(id);
-                            RecoveryAges::finish(
-                                recording,
-                                started,
-                                &monotonic_now,
-                                "updates.recovery.lazy.terminal_age",
-                            );
+                    trace_update_stage("channel dialog previews", || {
+                        mono_proto_runtime::rpc::with_rpc_timeout_secs(8, || {
+                            drain_lazy(
+                                &mut io.snapshot,
+                                api_id,
+                                &mut peers,
+                                &mut media,
+                                &channel_pts,
+                                &lazy_batch,
+                            )
+                        })
+                    })
+                };
+                match result {
+                    Ok(page) => {
+                        if recording.is_some() {
+                            for id in lazy_batch.iter().filter(|id| !page.unresolved.contains(id)) {
+                                let started = client.data.lock().recovery_ages.lazy.remove(id);
+                                RecoveryAges::finish(
+                                    recording,
+                                    started,
+                                    &monotonic_now,
+                                    "updates.recovery.lazy.completed_age",
+                                );
+                            }
                         }
+                        lazy_retry_at = Some(lazy_retry_deadline(monotonic_now(), None));
+                        restore_lazy_batch(&mut lazy_queue, &page.unresolved);
+                        events.extend(lazy_dialog_events(page.chats));
                     }
-                    lazy_retry_at = Some(lazy_retry_deadline(monotonic_now(), Some(&err)));
-                    if plan.drop_transport {
-                        mono_proto_runtime::rpc::drop_live_transport();
+                    Err(err) => {
+                        let plan = plan_lazy_failure(is_unrecoverable_session(&err));
+                        if !plan.restore {
+                            return Err(err);
+                        }
+                        if !terminal_channel_error(&err) {
+                            restore_lazy_batch(&mut lazy_queue, &lazy_batch);
+                        } else if recording.is_some() {
+                            for id in &lazy_batch {
+                                let started = client.data.lock().recovery_ages.lazy.remove(id);
+                                RecoveryAges::finish(
+                                    recording,
+                                    started,
+                                    &monotonic_now,
+                                    "updates.recovery.lazy.terminal_age",
+                                );
+                            }
+                        }
+                        lazy_retry_at = Some(lazy_retry_deadline(monotonic_now(), Some(&err)));
+                        if plan.drop_transport {
+                            mono_proto_runtime::rpc::drop_live_transport();
+                        }
                     }
                 }
             }
-        }
-        let admitted_push_messages = filter_update_events(
-            &mut events,
-            &mut seen_messages,
-            |index| {
-                unsolicited_messages
-                    .get(&index)
-                    .copied()
-                    .unwrap_or(UpdatePacketOrigin::Unspecified)
-            },
-            |index, event| {
-                if let Some(page) = &mut gap_page
-                    && page.events.contains(&index)
-                    && is_durable(event)
-                {
-                    page.contributes = true;
-                }
-            },
-        );
-        Ok((
-            events,
-            Some(AppliedDrain {
-                sync,
-                peers,
-                before_peers,
-                media,
-                before_media,
-                channel_pts,
-                before_channel_pts,
-                recovery,
-                before_recovery,
-                seen_messages,
-                before_seen_messages,
-                admitted_push_messages,
-                lazy_queue,
-                lazy_retry_at,
-                stopped_channel,
-                cursor: Some(live),
-                gap_page,
-            }),
-        ))
+            let admitted_push_messages = filter_update_events(
+                &mut events,
+                &mut seen_messages,
+                |index| {
+                    unsolicited_messages
+                        .get(&index)
+                        .copied()
+                        .unwrap_or(UpdatePacketOrigin::Unspecified)
+                },
+                |index, event| {
+                    if let Some(page) = &mut gap_page
+                        && page.events.contains(&index)
+                        && is_durable(event)
+                    {
+                        page.contributes = true;
+                    }
+                },
+            );
+            Ok((
+                events,
+                Some(AppliedDrain {
+                    sync,
+                    peers,
+                    before_peers,
+                    media,
+                    before_media,
+                    channel_pts,
+                    before_channel_pts,
+                    recovery,
+                    before_recovery,
+                    seen_messages,
+                    before_seen_messages,
+                    admitted_push_messages,
+                    lazy_queue,
+                    lazy_retry_at,
+                    stopped_channel,
+                    cursor: Some(live),
+                    gap_page,
+                }),
+            ))
         })
     });
     let (mut events, applied) = match drained {

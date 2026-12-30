@@ -553,7 +553,15 @@ pub fn load_more_chats_page(
     // the Required pin fetch; one large page serves foreground and folder
     // discovery alike.
     let (limit, pins) = (dialogs::DIALOGS_PAGE, PinnedDialogs::BestEffort);
-    more_chats_page(handle, offset_date, offset_id, offset_peer_id, folder_id, limit, pins)
+    more_chats_page(
+        handle,
+        offset_date,
+        offset_id,
+        offset_peer_id,
+        folder_id,
+        limit,
+        pins,
+    )
 }
 
 fn more_chats_page(
@@ -892,10 +900,7 @@ pub fn get_saved_history(
     })
 }
 
-
-pub fn get_pinned_saved_dialogs(
-    handle: u64,
-) -> Result<SavedDialogsPageDto, MtprotoError> {
+pub fn get_pinned_saved_dialogs(handle: u64) -> Result<SavedDialogsPageDto, MtprotoError> {
     with_client_mut(handle, |state| {
         mono_proto_runtime::rpc::with_rpc_timeout_secs(15, || {
             call_with_migrate(state, |state| {
@@ -1547,9 +1552,7 @@ pub(crate) fn send_with_persisted_receipt(
             ));
         }
         let result = mono_proto_runtime::rpc::with_rpc_timeout_secs(15, || {
-            call_with_migrate(state, |state| {
-                send(state)
-            })
+            call_with_migrate(state, |state| send(state))
         })?;
         let session_id = crate::updates::stage_outgoing_result(
             &client,
@@ -1622,13 +1625,19 @@ fn save_items_with_owner(
         &mono_proto_messages::upload_rpc::UploadBatch,
     ) -> Result<(), MtprotoError>,
 ) -> Result<Vec<UploadStaging>, MtprotoError> {
-    save_items_staged(client, items, expected_owner, None, |snapshot, staging, check| {
-        let width = staging.in_flight();
-        upload_batches(staging, width, |batch| {
-            check()?;
-            accept(snapshot, batch)
-        })
-    })
+    save_items_staged(
+        client,
+        items,
+        expected_owner,
+        None,
+        |snapshot, staging, check| {
+            let width = staging.in_flight();
+            upload_batches(staging, width, |batch| {
+                check()?;
+                accept(snapshot, batch)
+            })
+        },
+    )
 }
 
 fn save_items_staged(
@@ -1682,10 +1691,22 @@ fn save_items_staged(
             request_control::with_shared_binding(request, || {
                 rpc::with_rpc_timeout_secs(timeout, || {
                     scheduler::with_class(class, || {
-                        save_items_on_lane(client, items, &home, true, upload_owner, stopped, |snapshot, staging, check| {
-                            staging.limit_in_flight(mono_proto_messages::upload_rpc::MAX_PARTS_IN_FLIGHT / 2);
-                            mono_proto_messages::upload_rpc::save_streaming(snapshot, api_id, staging, check)
-                        })
+                        save_items_on_lane(
+                            client,
+                            items,
+                            &home,
+                            true,
+                            upload_owner,
+                            stopped,
+                            |snapshot, staging, check| {
+                                staging.limit_in_flight(
+                                    mono_proto_messages::upload_rpc::MAX_PARTS_IN_FLIGHT / 2,
+                                );
+                                mono_proto_messages::upload_rpc::save_streaming(
+                                    snapshot, api_id, staging, check,
+                                )
+                            },
+                        )
                     })
                 })
             })
@@ -1711,10 +1732,13 @@ fn stage_album_pair<T: Sync, U: Send>(
         result
     };
     std::thread::scope(|scope| {
-        let worker = std::thread::Builder::new().spawn_scoped(scope, || run(second, 2))
+        let worker = std::thread::Builder::new()
+            .spawn_scoped(scope, || run(second, 2))
             .map_err(|error| MtprotoError::Message(format!("album staging worker: {error}")))?;
         let first = run(first, 1);
-        let second = worker.join().map_err(|_| MtprotoError::Message("album staging worker panicked".into()))?;
+        let second = worker
+            .join()
+            .map_err(|_| MtprotoError::Message("album staging worker panicked".into()))?;
         if failure.load(Ordering::Acquire) == 2 {
             return second;
         }
@@ -1787,7 +1811,9 @@ fn save_items_on_lane(
                 });
                 if result.is_ok() && measure {
                     measured = true;
-                    if let Ok(Some(rtt)) = mono_proto_runtime::rpc::ping_existing_rtt(&mut io.snapshot) {
+                    if let Ok(Some(rtt)) =
+                        mono_proto_runtime::rpc::ping_existing_rtt(&mut io.snapshot)
+                    {
                         *client.policy.upload_rtt.lock() =
                             Some((dc_id, std::time::Instant::now(), rtt));
                     }
@@ -1907,7 +1933,13 @@ fn replacement_source(
             ));
         }
     };
-    Ok((dto, index.into_owned(), spoiler, ttl, message.invert_media.is_some()))
+    Ok((
+        dto,
+        index.into_owned(),
+        spoiler,
+        ttl,
+        message.invert_media.is_some(),
+    ))
 }
 
 pub fn replace_uploaded_media(
@@ -2090,7 +2122,13 @@ pub fn send_recorded_voice(
     waveform: &[u8],
 ) -> Result<MessageDto, MtprotoError> {
     send_recorded_voice_with_activity(
-        handle, chat_id, item, reply_to_msg_id, top_msg_id, waveform, false,
+        handle,
+        chat_id,
+        item,
+        reply_to_msg_id,
+        top_msg_id,
+        waveform,
+        false,
     )
 }
 
@@ -3104,7 +3142,12 @@ pub fn set_chat_activity(
     with_client_mut(handle, |state| {
         mono_proto_runtime::rpc::with_rpc_timeout_secs(1, || {
             crate::message_ops::set_chat_activity(
-                &mut state.snapshot, state.api_id, &state.peers, peer, topic, action,
+                &mut state.snapshot,
+                state.api_id,
+                &state.peers,
+                peer,
+                topic,
+                action,
             )
         })
     })

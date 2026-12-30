@@ -22,8 +22,8 @@ fn maps_story_albums_and_not_modified() {
     ));
     assert!(empty.is_empty());
 
-    let albums = map_story_albums_response(StoriesAlbums::StoriesAlbums(
-        StoriesAlbumsConstructor {
+    let albums =
+        map_story_albums_response(StoriesAlbums::StoriesAlbums(StoriesAlbumsConstructor {
             hash: 1,
             albums: Box::new(Vector::Vector(VectorConstructor {
                 field_0: 1,
@@ -35,13 +35,14 @@ fn maps_story_albums_and_not_modified() {
                     icon_video: None,
                 }))],
             })),
-        },
-    ));
+        }));
     assert_eq!(albums.len(), 1);
     assert_eq!(albums[0].id, 7);
     assert_eq!(albums[0].title, "Trips");
-    assert!(map_saved_music_response(UsersSavedMusic::UsersSavedMusicNotModified(
-        UsersSavedMusicNotModifiedConstructor { count: 0 },
-    ))
-    .is_empty());
+    assert!(
+        map_saved_music_response(UsersSavedMusic::UsersSavedMusicNotModified(
+            UsersSavedMusicNotModifiedConstructor { count: 0 },
+        ))
+        .is_empty()
+    );
 }

@@ -137,10 +137,15 @@ fn current_origin(data: &ClientData, lease: i64, peer: i64, photo: i64) -> Optio
     }
     let display = media::media_for_download(indexed, media::MediaDownloadKind::Display).ok()?;
     match display.location {
-        ref location @ MediaLocation::Photo { id, dc_id, ref thumb_size, .. }
-            if id == photo && dc_id > 0
-                && (data.user_id == Some(peer) || authorized.is_some())
-                && mono_proto_media::media_thumbs::is_getfile_thumb_size(thumb_size) =>
+        ref location @ MediaLocation::Photo {
+            id,
+            dc_id,
+            ref thumb_size,
+            ..
+        } if id == photo
+            && dc_id > 0
+            && (data.user_id == Some(peer) || authorized.is_some())
+            && mono_proto_media::media_thumbs::is_getfile_thumb_size(thumb_size) =>
         {
             Some(location.clone())
         }
@@ -153,7 +158,11 @@ fn current_origin(data: &ClientData, lease: i64, peer: i64, photo: i64) -> Optio
             ..
         } => {
             let authorized = authorized?;
-            if peer_kind != authorized.kind || peer_id != authorized.id || photo_id != photo || dc_id <= 0 {
+            if peer_kind != authorized.kind
+                || peer_id != authorized.id
+                || photo_id != photo
+                || dc_id <= 0
+            {
                 return None;
             }
             // Use the current full access hash, never a min or stale hash from the index.

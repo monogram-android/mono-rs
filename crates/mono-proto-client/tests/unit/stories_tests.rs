@@ -349,9 +349,7 @@ fn builds_privacy_rules_for_all_modes() {
 fn send_and_edit_story_requests_round_trip_flags_and_entities() {
     let peers = mono_proto_types::collections::HashMap::default();
     let peer = InputPeer::InputPeerSelf(InputPeerSelfConstructor {});
-    let media = InputMedia::InputMediaEmpty(
-        mono_proto::latest::api::InputMediaEmptyConstructor {},
-    );
+    let media = InputMedia::InputMediaEmpty(mono_proto::latest::api::InputMediaEmptyConstructor {});
     let options = SendStoryOptionsDto {
         pinned: true,
         noforwards: true,

@@ -1,12 +1,12 @@
 use crate::{access::with_client_mut, session::call_with_migrate};
 use mono_proto::latest::api::*;
 pub use mono_proto_messages::scheduled_mapping::{map_response, map_update};
+use mono_proto_types::collections::HashSet;
 use mono_proto_types::event_types::ScheduledMessageDto;
 use mono_proto_types::{
     MtprotoError,
     peers::{input_peer_from_cached, require_usable_peer},
 };
-use mono_proto_types::collections::HashSet;
 
 pub fn refresh_media(
     state: &mut crate::state::ClientState,

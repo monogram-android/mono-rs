@@ -14,7 +14,10 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const RPC_RESULT: u32 = 0xf35c_6d01;
-const DRAFT_RPC_IDS: &[u32] = &[MessagesGetAllDraftsRequest::ID, MessagesSaveDraftRequest::ID];
+const DRAFT_RPC_IDS: &[u32] = &[
+    MessagesGetAllDraftsRequest::ID,
+    MessagesSaveDraftRequest::ID,
+];
 
 fn synthetic_client(name: &str, address: &str) -> (u64, Arc<crate::client::Client>, i64) {
     let nanos = SystemTime::now()

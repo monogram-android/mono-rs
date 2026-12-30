@@ -148,7 +148,10 @@ fn bound_peers_preserves_protected_and_evicts_unusable_before_usable() {
     assert!(peers.contains_key(&media_peer_id));
     // All non-protected min_hash peers (100..150) must have been evicted first.
     for n in 100..150 {
-        assert!(!peers.contains_key(&n), "min_hash peer {n} should be evicted first");
+        assert!(
+            !peers.contains_key(&n),
+            "min_hash peer {n} should be evicted first"
+        );
     }
 }
 
@@ -432,7 +435,10 @@ fn legacy_encrypted_json_auto_migrates_and_bounds_on_open() {
     flush_persist(&client);
     let hot_bytes = std::fs::metadata(&path).unwrap().len();
     let cold_bytes = std::fs::metadata(&cache).unwrap().len();
-    assert!(hot_bytes < 4_096, "hot session unexpectedly large: {hot_bytes}");
+    assert!(
+        hot_bytes < 4_096,
+        "hot session unexpectedly large: {hot_bytes}"
+    );
     assert!(
         hot_bytes + cold_bytes < original_disk_bytes / 5,
         "expected >5x shrink: before={original_disk_bytes} after={}",

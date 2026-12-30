@@ -215,10 +215,7 @@ impl Drop for UploadLaneLease<'_> {
 }
 
 #[cfg(test)]
-pub fn lock_upload_lane(
-    client: &Client,
-    pfs: bool,
-) -> Result<UploadLaneLease<'_>, MtprotoError> {
+pub fn lock_upload_lane(client: &Client, pfs: bool) -> Result<UploadLaneLease<'_>, MtprotoError> {
     lock_upload_lane_checked(client, pfs, || Ok(()))
 }
 

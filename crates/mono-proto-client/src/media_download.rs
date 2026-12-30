@@ -41,16 +41,16 @@ mod exact_tgs;
 mod peer_poster;
 mod ready_lane;
 mod web_thumbnail;
+pub use document_poster::download_document_poster;
 pub use exact_photo::ExactPhotoCancellation as ExactTgsCancellation;
 pub use exact_photo::{
     EXACT_PHOTO_VIEWER_CAP, ExactPhotoCancellation, download_exact_photo,
     download_exact_photo_for_viewer, download_inline_photo,
 };
 pub use exact_tgs::download_exact_tgs;
-pub use document_poster::download_document_poster;
-pub use mono_proto_messages::dialogs::DocumentPosterRevision;
 pub use mono_proto_media::download::with_download_byte_limit;
 pub use mono_proto_media::exact_transfer::{sha256_bytes, sha256_file, sha256_file_hex};
+pub use mono_proto_messages::dialogs::DocumentPosterRevision;
 pub use mono_proto_messages::dialogs::{MAX_TGS_BYTES, TgsRevision};
 pub use peer_poster::{download_peer_poster, peer_poster_is_current};
 use ready_lane::lock_ready_download_lane;
@@ -463,11 +463,15 @@ fn download_catalog_media(
             if animated {
                 let allowed = match catalog {
                     ThumbnailCatalog::SavedGifs => true,
-                    ThumbnailCatalog::GifSearch => matches!(media.refresh_source,
-                        Some(media::MediaRefreshSource::InlineBot { .. })),
+                    ThumbnailCatalog::GifSearch => matches!(
+                        media.refresh_source,
+                        Some(media::MediaRefreshSource::InlineBot { .. })
+                    ),
                     ThumbnailCatalog::StickerSet(_) => false,
                 };
-                let size = media.file_size.filter(|size| (1..=MAX_GIF).contains(size))?;
+                let size = media
+                    .file_size
+                    .filter(|size| (1..=MAX_GIF).contains(size))?;
                 return (allowed && media.kind == "gif")
                     .then(|| (media.location.clone(), Some(size as usize)));
             }
@@ -496,10 +500,13 @@ fn download_catalog_media(
         let current = || {
             let data = client.data.lock();
             exact_photo::photo_home_current(&data, session_id, home.as_ref())
-                && locate(&data).is_some_and(|(location, length)| location == origin && length == size)
+                && locate(&data)
+                    .is_some_and(|(location, length)| location == origin && length == size)
         };
         let bytes = match &origin {
-            MediaLocation::Inline { bytes, .. } if !animated && bytes.len() <= MAX_STATIC_STICKER as usize => {
+            MediaLocation::Inline { bytes, .. }
+                if !animated && bytes.len() <= MAX_STATIC_STICKER as usize =>
+            {
                 bytes.clone()
             }
             MediaLocation::Document { id, .. } if *id == document => {

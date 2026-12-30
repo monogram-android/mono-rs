@@ -124,7 +124,9 @@ fn upload_wait_uses_released_lane_and_observes_cancellation_and_shutdown() {
             Ok(())
         }
     });
-    assert!(matches!(&stopped, Err(crate::MtprotoError::Message(reason)) if reason == "album staging stopped"));
+    assert!(
+        matches!(&stopped, Err(crate::MtprotoError::Message(reason)) if reason == "album staging stopped")
+    );
     drop(stopped);
 
     let id = mono_proto_runtime::request_control::create();

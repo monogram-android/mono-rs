@@ -1198,30 +1198,40 @@ fn measure_three_global_recovery_pages_under_continuous_interactive_reads() {
         data.user_id = Some(42);
         data.updates = cursor(100);
     }
-    client.policy.main_session_allowance.store(1, Ordering::Relaxed);
+    client
+        .policy
+        .main_session_allowance
+        .store(1, Ordering::Relaxed);
     super::start_updates(handle).unwrap();
 
     let started = Instant::now();
     let stopping = Arc::new(AtomicBool::new(false));
     let reads = Arc::new(AtomicU64::new(0));
-    let workers = (0..2).map(|_| {
-        let (client, stopping, reads) = (client.clone(), stopping.clone(), reads.clone());
-        std::thread::spawn(move || {
-            let mut samples = vec![];
-            while !stopping.load(Ordering::Acquire) && started.elapsed() < Duration::from_secs(55) {
-                client.interactive_waiters.fetch_add(1, Ordering::AcqRel);
-                let _waiter = InteractiveWaiter(&client.interactive_waiters);
-                let wait_since = Instant::now();
-                let _gate = client.main_gate.acquire(RequestClass::InteractiveRead).unwrap();
-                let granted = Instant::now();
-                samples.push((wait_since, granted));
-                let _io = client.main.lock();
-                reads.fetch_add(1, Ordering::Relaxed);
-                std::thread::sleep(Duration::from_millis(8));
-            }
-            samples
+    let workers = (0..2)
+        .map(|_| {
+            let (client, stopping, reads) = (client.clone(), stopping.clone(), reads.clone());
+            std::thread::spawn(move || {
+                let mut samples = vec![];
+                while !stopping.load(Ordering::Acquire)
+                    && started.elapsed() < Duration::from_secs(55)
+                {
+                    client.interactive_waiters.fetch_add(1, Ordering::AcqRel);
+                    let _waiter = InteractiveWaiter(&client.interactive_waiters);
+                    let wait_since = Instant::now();
+                    let _gate = client
+                        .main_gate
+                        .acquire(RequestClass::InteractiveRead)
+                        .unwrap();
+                    let granted = Instant::now();
+                    samples.push((wait_since, granted));
+                    let _io = client.main.lock();
+                    reads.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_millis(8));
+                }
+                samples
+            })
         })
-    }).collect::<Vec<_>>();
+        .collect::<Vec<_>>();
     while reads.load(Ordering::Relaxed) == 0 && started.elapsed() < Duration::from_secs(2) {
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -1249,7 +1259,8 @@ fn measure_three_global_recovery_pages_under_continuous_interactive_reads() {
                 Ok((vec![message_event(40 + page as i32)], page < 2))
             },
             |_, _, _, _, _, _| panic!("unexpected channel difference"),
-        ).unwrap();
+        )
+        .unwrap();
         for batch in result.batches {
             durable_at.push(Instant::now());
             let persisted = pending_update_batches(handle).unwrap();
@@ -1263,7 +1274,10 @@ fn measure_three_global_recovery_pages_under_continuous_interactive_reads() {
     flush_persist(&client);
     let catch_up = started.elapsed();
     stopping.store(true, Ordering::Release);
-    let samples = workers.into_iter().flat_map(|worker| worker.join().unwrap()).collect::<Vec<_>>();
+    let samples = workers
+        .into_iter()
+        .flat_map(|worker| worker.join().unwrap())
+        .collect::<Vec<_>>();
     assert_eq!(receipts, [101, 102, 103]);
     assert!(pages.windows(2).all(|pair| pair[0].2 < pair[1].2));
     assert!(pending_update_batches(handle).unwrap().is_empty());
@@ -1272,17 +1286,41 @@ fn measure_three_global_recovery_pages_under_continuous_interactive_reads() {
         values.sort_unstable();
         values[(values.len() * 95).div_ceil(100) - 1]
     };
-    let mut waits = samples.iter().map(|(start, end)| end.duration_since(*start).as_micros()).collect::<Vec<_>>();
+    let mut waits = samples
+        .iter()
+        .map(|(start, end)| end.duration_since(*start).as_micros())
+        .collect::<Vec<_>>();
     let overall_p95 = p95(&mut waits);
-    eprintln!("PROBE recovery reads={} gate_p95_us={} gate_max_us={} final_durable_ms={} final_ack_flush_ms={}",
-        waits.len(), overall_p95, waits.last().unwrap(), durable_at.last().unwrap().duration_since(started).as_millis(), catch_up.as_millis());
+    eprintln!(
+        "PROBE recovery reads={} gate_p95_us={} gate_max_us={} final_durable_ms={} final_ack_flush_ms={}",
+        waits.len(),
+        overall_p95,
+        waits.last().unwrap(),
+        durable_at
+            .last()
+            .unwrap()
+            .duration_since(started)
+            .as_millis(),
+        catch_up.as_millis()
+    );
     for (i, ((from, to, _), committed)) in pages.iter().zip(durable_at).enumerate() {
-        let mut overlap = samples.iter().filter(|(wait_from, wait_to)| *wait_from < *to && *wait_to > *from)
-            .map(|(from, to)| to.duration_since(*from).as_micros()).collect::<Vec<_>>();
+        let mut overlap = samples
+            .iter()
+            .filter(|(wait_from, wait_to)| *wait_from < *to && *wait_to > *from)
+            .map(|(from, to)| to.duration_since(*from).as_micros())
+            .collect::<Vec<_>>();
         assert!(!overlap.is_empty());
         let tail = p95(&mut overlap);
-        eprintln!("PROBE page={} start_ms={} rpc_ms={} durable_ms={} overlap_reads={} overlap_p95_us={} overlap_max_us={}",
-            i + 1, from.duration_since(started).as_millis(), to.duration_since(*from).as_millis(), committed.duration_since(started).as_millis(), overlap.len(), tail, overlap.last().unwrap());
+        eprintln!(
+            "PROBE page={} start_ms={} rpc_ms={} durable_ms={} overlap_reads={} overlap_p95_us={} overlap_max_us={}",
+            i + 1,
+            from.duration_since(started).as_millis(),
+            to.duration_since(*from).as_millis(),
+            committed.duration_since(started).as_millis(),
+            overlap.len(),
+            tail,
+            overlap.last().unwrap()
+        );
     }
     destroy_client(handle);
     let _ = std::fs::remove_file(path);

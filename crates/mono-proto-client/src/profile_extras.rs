@@ -145,12 +145,8 @@ pub fn get_saved_music(
         call_with_migrate(state, |state| {
             with_peer_refresh(state, peer_id, |state| {
                 let cached = peers::require_usable_peer(&state.peers, peer_id)?;
-                let req = build_get_saved_music_request(
-                    cached.id,
-                    cached.access_hash,
-                    offset,
-                    limit,
-                );
+                let req =
+                    build_get_saved_music_request(cached.id, cached.access_hash, offset, limit);
                 let resp: UsersSavedMusic =
                     api_invoke::invoke_api(&mut state.snapshot, state.api_id, req)?;
                 Ok(map_saved_music_response(resp))

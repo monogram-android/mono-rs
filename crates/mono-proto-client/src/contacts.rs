@@ -12,9 +12,9 @@ use mono_proto_messages::contacts::{
 };
 use mono_proto_messages::dialogs;
 use mono_proto_runtime::{api_invoke::invoke_api, rpc::with_rpc_timeout_secs};
+use mono_proto_types::collections::{HashMap, HashMapExt, HashSet};
 use mono_proto_types::peers::{PeerKind, peer_chat_id, require_usable_peer, vector_boxed_items};
 use mono_proto_types::{MtprotoError, dto_types::SearchPeerDto};
-use mono_proto_types::collections::{HashMap, HashMapExt, HashSet};
 
 /// Fetches the signed-in account's saved Telegram contacts and caches their peer credentials.
 pub fn get_contacts(handle: u64) -> Result<Vec<SearchPeerDto>, MtprotoError> {

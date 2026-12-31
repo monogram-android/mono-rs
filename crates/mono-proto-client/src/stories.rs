@@ -590,7 +590,7 @@ pub fn download_story_media(
     }
     let client = crate::registry::get_client(handle)?;
     let _policy = mono_proto_runtime::transfer_policy::bind(std::sync::Arc::clone(&client.policy));
-    let fetch = |handle: u64| {
+    let fetch = |handle: u64, prefer_display: bool| {
         with_client_mut(handle, |client| {
             call_with_migrate(client, |client| {
                 with_peer_refresh(client, chat_id, |client| {
@@ -616,30 +616,65 @@ pub fn download_story_media(
                         .ok_or_else(|| {
                             MtprotoError::Message("story has no downloadable media".into())
                         })?;
-                    let kind = if thumb {
-                        mono_proto_media::location::MediaDownloadKind::Thumb
+                    let (media, used_display) = if thumb {
+                        if prefer_display {
+                            if let Ok(display) = mono_proto_media::location::media_for_download(
+                                &media,
+                                mono_proto_media::location::MediaDownloadKind::Display,
+                            ) {
+                                (display, true)
+                            } else {
+                                (
+                                    mono_proto_media::location::media_for_download(
+                                        &media,
+                                        mono_proto_media::location::MediaDownloadKind::Thumb,
+                                    )?,
+                                    false,
+                                )
+                            }
+                        } else {
+                            (
+                                mono_proto_media::location::media_for_download(
+                                    &media,
+                                    mono_proto_media::location::MediaDownloadKind::Thumb,
+                                )?,
+                                false,
+                            )
+                        }
                     } else {
-                        mono_proto_media::location::MediaDownloadKind::Full
+                        (
+                            mono_proto_media::location::media_for_download(
+                                &media,
+                                mono_proto_media::location::MediaDownloadKind::Full,
+                            )?,
+                            false,
+                        )
                     };
-                    let media = mono_proto_media::location::media_for_download(&media, kind)?;
-                    Ok((client.api_id, client.snapshot.clone(), media))
+                    Ok((client.api_id, client.snapshot.clone(), media, used_display))
                 })
             })
         })
     };
-    let (api_id, home, media) = fetch(handle)?;
+    let (api_id, home, media, used_display) = fetch(handle, true)?;
     let dest = std::path::Path::new(dest_path);
-    match crate::media_download::download_media_on_lane(
+    let result = match crate::media_download::download_media_on_lane(
         handle, &client, &home, api_id, &media, dest,
     ) {
         Err(error) if mono_proto_media::location::is_file_reference_error(&error) => {
-            let (api_id, home, media) = fetch(handle)?;
+            let (api_id, home, media, _) = fetch(handle, used_display)?;
             crate::media_download::download_media_on_lane(
                 handle, &client, &home, api_id, &media, dest,
             )
         }
         result => result,
+    };
+    if result.is_err() && thumb && used_display {
+        let (api_id, home, media, _) = fetch(handle, false)?;
+        return crate::media_download::download_media_on_lane(
+            handle, &client, &home, api_id, &media, dest,
+        );
     }
+    result
 }
 
 /// Reply to a story: `messages.sendMessage` with `inputReplyToStory`.

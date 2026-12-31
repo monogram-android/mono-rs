@@ -38,7 +38,7 @@ pub fn download_document_poster(
             .map_err(io::Error::other)
         };
         let origin = lookup()?.ok_or(io::ErrorKind::NotFound)?;
-        let bytes = peer_poster::receive(|offset, limit| {
+        let bytes = peer_poster::receive_capped(256 * 1024, |offset, limit| {
             exact_photo::read_exact_media_chunk(
                 handle,
                 &client,

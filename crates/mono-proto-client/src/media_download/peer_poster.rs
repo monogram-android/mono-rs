@@ -93,8 +93,15 @@ pub fn download_peer_poster<T>(
 }
 
 pub(super) fn receive(fetch: impl FnMut(u64, usize) -> io::Result<Vec<u8>>) -> io::Result<Vec<u8>> {
+    receive_capped(CAP, fetch)
+}
+
+pub(super) fn receive_capped(
+    cap: usize,
+    fetch: impl FnMut(u64, usize) -> io::Result<Vec<u8>>,
+) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    transfer(&mut bytes, fetch)?;
+    transfer_capped(cap, &mut bytes, fetch)?;
     if bytes.is_empty() {
         return Err(io::ErrorKind::InvalidData.into());
     }
@@ -179,7 +186,16 @@ fn current_origin(data: &ClientData, lease: i64, peer: i64, photo: i64) -> Optio
     }
 }
 
+#[cfg(test)]
 fn transfer(
+    out: impl Write,
+    fetch: impl FnMut(u64, usize) -> io::Result<Vec<u8>>,
+) -> io::Result<()> {
+    transfer_capped(CAP, out, fetch)
+}
+
+fn transfer_capped(
+    cap: usize,
     mut out: impl Write,
     mut fetch: impl FnMut(u64, usize) -> io::Result<Vec<u8>>,
 ) -> io::Result<()> {
@@ -188,7 +204,7 @@ fn transfer(
         request_control::check().map_err(io::Error::other)?;
         let bytes = fetch(offset as u64, PART)?;
         request_control::check().map_err(io::Error::other)?;
-        if bytes.len() > PART || bytes.len() > CAP - offset {
+        if bytes.len() > PART || bytes.len() > cap - offset {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "thumbnail exceeds transfer limit",
@@ -199,7 +215,7 @@ fn transfer(
             return Ok(());
         }
         offset += bytes.len();
-        // A full part at CAP is not EOF. Probe once more without writing any excess.
+        // A full part at `cap` is not EOF. Probe once more without writing any excess.
     }
 }
 
